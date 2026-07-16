@@ -1,0 +1,35 @@
+# --- Scraped data: contains real PII (names, home addresses, dates of death) ---
+# Never commit. Fixtures under tests/fixtures/ are anonymized before they land.
+database/
+*.db
+*.sqlite3
+exports/
+*.csv
+!tests/fixtures/**/*.csv
+
+# --- Secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# --- Node / dashboard ---
+node_modules/
+dist/
+.vite/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
