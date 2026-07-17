@@ -139,7 +139,7 @@ def _extract_address(anchor: Tag) -> tuple[str | None, bool]:
     if next_row is None:
         return None, False
     for cell in next_row.find_all("td"):
-        cell_text = cell.get_text().replace("\xa0", " ").strip()
+        cell_text = cell.get_text("\n").replace("\xa0", " ").strip()
         if not cell_text:
             continue
         if "Confidential" in cell_text:
@@ -229,7 +229,7 @@ def _extract_parties(soup: BeautifulSoup) -> list[Party]:
         name_header = soup.select_one(f"th#{name_id}") if name_id and name_id != role_id else None
         if name_header is None:
             continue
-        name_text = name_header.get_text(strip=True)
+        name_text = name_header.get_text(" ", strip=True)
         parties.append(_build_party(role_text, name_text, role_header))
     return parties
 
