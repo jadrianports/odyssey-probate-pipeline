@@ -25,6 +25,14 @@ advances only when the *effective* (post-COALESCE) content genuinely
 differs from what's stored, via `IS DISTINCT FROM`. `first_seen_at` is set
 once, at insert, and never touched again.
 
+Per-party upsert (D-11) is keyed on the stable `(case_number, party_ordinal)`
+pair -- Phase 1 emits parties in document order (D-19), so the ordinal is
+stable across re-runs of the same page. Each party statement is executed
+individually (never `executemany`) so `RETURNING` + `cur.rowcount` can
+distinguish insert / update / no-op per row -- information Plan 06's
+`job_runs` tally needs. A shrunk party count (case had 3 parties, now has 2)
+deletes the orphaned trailing ordinal(s) after the loop.
+
 All values are bound via psycopg parameters (`%(name)s`) -- no f-string or
 `.format()`-built SQL anywhere in this module (threat T-02-01). Every
 table/column identifier is static.
@@ -78,6 +86,28 @@ ON CONFLICT (case_number) DO UPDATE SET
 RETURNING (xmax = 0) AS inserted, updated_at
 """
 
+_PARTY_UPSERT_SQL = """
+INSERT INTO parties
+    (case_number, party_ordinal, role, name, address, is_confidential, gender, dod, attorney, attorney_phone, updated_at)
+VALUES
+    (%(case_number)s, %(party_ordinal)s, %(role)s, %(name)s, %(address)s, %(is_confidential)s,
+     %(gender)s, %(dod)s, %(attorney)s, %(attorney_phone)s, %(ts)s)
+ON CONFLICT (case_number, party_ordinal) DO UPDATE SET
+    role = EXCLUDED.role, name = EXCLUDED.name, address = EXCLUDED.address,
+    is_confidential = EXCLUDED.is_confidential, gender = EXCLUDED.gender, dod = EXCLUDED.dod,
+    attorney = EXCLUDED.attorney, attorney_phone = EXCLUDED.attorney_phone, updated_at = %(ts)s
+WHERE (parties.role, parties.name, parties.address, parties.is_confidential,
+       parties.gender, parties.dod, parties.attorney, parties.attorney_phone)
+      IS DISTINCT FROM
+      (EXCLUDED.role, EXCLUDED.name, EXCLUDED.address, EXCLUDED.is_confidential,
+       EXCLUDED.gender, EXCLUDED.dod, EXCLUDED.attorney, EXCLUDED.attorney_phone)
+RETURNING (xmax = 0) AS inserted
+"""
+
+_PARTY_ORPHAN_DELETE_SQL = """
+DELETE FROM parties WHERE case_number = %(case_number)s AND party_ordinal > %(max_ordinal)s
+"""
+
 
 @dataclass(frozen=True)
 class CaseUpsertResult:
@@ -87,6 +117,18 @@ class CaseUpsertResult:
 
     status: ChangeStatus
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class PartyUpsertTally:
+    """Per-party change counts for one case's party list, plus any orphaned
+    trailing ordinals pruned this call (a shrunk party count, D-11).
+    """
+
+    inserted: int
+    updated: int
+    unchanged: int
+    deleted: int
 
 
 def _log_db_failure(table: str, case_id: str, exc: Exception) -> None:
@@ -145,3 +187,61 @@ def upsert_case(conn: Connection, case: ValidatedCase) -> CaseUpsertResult:
         "ts": ts,
     }
     return _run_case_upsert(conn, params)
+
+
+def upsert_parties(conn: Connection, case: ValidatedCase) -> PartyUpsertTally:
+    """Guarded per-party upsert on `(case_number, party_ordinal)` with
+    orphan-delete on shrink (D-11), one `execute()` per party -- never
+    `executemany` (RESEARCH.md Anti-Patterns) -- so insert/update/no-op is
+    distinguishable per row.
+    """
+    ts = datetime.now(timezone.utc)
+    inserted = updated = unchanged = 0
+    max_ordinal = -1
+
+    with conn.cursor() as cur:
+        for ordinal, party in enumerate(case.parties):
+            max_ordinal = ordinal
+            params = {
+                "case_number": case.case_number,
+                "party_ordinal": ordinal,
+                "role": party.role,
+                "name": party.name,
+                "address": party.address,
+                "is_confidential": party.is_confidential,
+                "gender": party.gender,
+                "dod": party.dod,
+                "attorney": party.attorney,
+                "attorney_phone": party.attorney_phone,
+                "ts": ts,
+            }
+            try:
+                cur.execute(_PARTY_UPSERT_SQL, params)
+            except psycopg.Error as exc:
+                _log_db_failure("parties", case.case_id, exc)
+                raise
+
+            if cur.rowcount == 0:
+                # ON CONFLICT DO UPDATE's WHERE was unsatisfied -- the
+                # incoming row is identical to what's stored (RESEARCH.md
+                # Pattern 4): nothing written, no RETURNING row to fetch.
+                unchanged += 1
+            else:
+                (party_inserted,) = cur.fetchone()
+                if party_inserted:
+                    inserted += 1
+                else:
+                    updated += 1
+
+        try:
+            cur.execute(
+                _PARTY_ORPHAN_DELETE_SQL,
+                {"case_number": case.case_number, "max_ordinal": max_ordinal},
+            )
+        except psycopg.Error as exc:
+            _log_db_failure("parties", case.case_id, exc)
+            raise
+        deleted = cur.rowcount
+
+    conn.commit()
+    return PartyUpsertTally(inserted=inserted, updated=updated, unchanged=unchanged, deleted=deleted)
