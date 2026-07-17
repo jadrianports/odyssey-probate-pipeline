@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from src.data.migrate import run as run_migrations
 from src.data.pool import build_pool
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -25,10 +26,12 @@ SCENARIOS_DIR = FIXTURES_DIR / "scenarios"
 # Default matches docker-compose.yml's postgres service (host port 5433).
 _TEST_DATABASE_URL_DEFAULT = "postgresql://odyssey:odyssey@localhost:5433/odyssey"
 
-# Phase 2 tables truncated between `requires_postgres` tests. Plan 03 creates
-# these; until then this list is checked against information_schema rather
-# than assumed to exist, so the fixture no-ops cleanly (RESEARCH.md Wave 0
-# Gaps; 02-01-PLAN.md Task 3 acceptance criteria).
+# Phase 2 tables truncated between `requires_postgres` tests. Plan 03's
+# migrations create these; the truncate is checked against
+# information_schema rather than assumed to exist, so it still no-ops
+# cleanly for any DB test that runs before the schema fixture applies
+# migrations (RESEARCH.md Wave 0 Gaps; 02-01-PLAN.md Task 3 acceptance
+# criteria).
 _PHASE2_TABLES = ("parties", "cases", "job_runs")
 
 
@@ -38,10 +41,13 @@ def pg_pool():
 
     Points at `TEST_DATABASE_URL`, defaulting to the compose Postgres service.
     This is the one pool every `requires_postgres`-marked test shares -- see
-    DATA-03 and `src/data/pool.py`.
+    DATA-03 and `src/data/pool.py`. Applies pending migrations once, at
+    session start, via `src.data.migrate.run` (DATA-02) so the schema exists
+    for every DB test in the run.
     """
     dsn = os.environ.get("TEST_DATABASE_URL", _TEST_DATABASE_URL_DEFAULT)
     pool = build_pool(dsn=dsn)
+    run_migrations(pool)
     yield pool
     pool.close()
 
