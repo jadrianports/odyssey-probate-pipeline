@@ -12,12 +12,14 @@ same 10 CaseDetail pages) from three fixed variants to N engines x N runs:
 `ids = load_benchmark_caseids()` once (D-04: a committed pinned list, not a
 live pull -- "pull the ids once, then time every approach over the same
 ids" is `spike_sessions.py:63-64`'s own pattern, just backed by a file
-instead of a fresh search), then `time.perf_counter()` around a
-`ThreadPoolExecutor(workers)` loop that fetches every pinned CaseID's detail
-page through `workers` independent per-worker `OdysseySource` instances --
-mirroring the spike's winning "8 sessions, 8 threads" configuration exactly,
-generalized to any `--engine`/`--workers`/`--runs` value via `build_source`
-(Plan 09's single dispatch choke point).
+instead of a fresh search), then `workers` persistent per-worker
+`threading.Thread`s (see `_run_engine`'s own docstring for why not a plain
+`ThreadPoolExecutor.map()` -- Playwright's thread-affinity requirement)
+each fetch their own statically-assigned share of the pinned CaseIDs'
+detail pages through their own independent per-worker `OdysseySource`
+instance -- mirroring the spike's winning "8 sessions, 8 threads"
+configuration exactly, generalized to any `--engine`/`--workers`/`--runs`
+value via `build_source` (Plan 09's single dispatch choke point).
 
 **Equal concurrency, both tuned well (D-03).** The same `workers` value
 builds `workers` instances for whichever engine is under test -- httpx gets
@@ -94,9 +96,9 @@ import argparse
 import json
 import statistics
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib import metadata
@@ -328,6 +330,43 @@ def _run_engine(
     build_source_fn: Callable[..., OdysseySource],
     measure_rss: bool,
 ) -> EngineBenchResult:
+    """Time `runs` passes of `workers` concurrent workers each fetching their
+    statically-assigned share of `case_ids`'s detail pages.
+
+    **Persistent, per-worker OS threads -- not a generic thread-pool `.map`
+    call.** `PlaywrightOdysseySource` is thread-affine (Plan 09's own
+    docstring, confirmed experimentally there): an instance must be
+    constructed, used, and closed from the *same* OS thread for its entire
+    lifetime, or Playwright's sync API raises a `greenlet` cross-thread
+    error. A `ThreadPoolExecutor.map()` over a flat list of tasks (this
+    module's first implementation, and `spike_sessions.py`'s own pattern)
+    lets the pool hand any task to any of its worker threads -- fine for
+    `httpx.Client` (documented thread-safe/shareable) but not for
+    Playwright. Each of the `workers` `threading.Thread`s below is bound to
+    exactly one instance for the whole engine leg -- construction happens in
+    the main thread (harmless: both engines' constructors are lazy and touch
+    no network/browser API), but every `fetch_detail` call and the final
+    `close()` happen on that instance's one dedicated thread. Applying this
+    uniformly to httpx too (not only Playwright) keeps both engines'
+    execution shape identical (D-03) rather than giving one engine a
+    different concurrency mechanism than the other.
+
+    **`threading.Barrier`-synchronized per-run timing.** Case IDs are
+    statically assigned to workers round-robin, once, before any run starts
+    -- not re-partitioned per run -- so each worker's own thread always
+    touches the same case IDs. A `start_barrier`/`end_barrier` pair (each
+    sized `workers`) brackets every run: every worker thread blocks at
+    `start_barrier.wait()` until all `workers` threads are ready, then does
+    its own share of fetches, then blocks at `end_barrier.wait()` until
+    every worker has finished. Because `Barrier.wait()` only returns once
+    every party has arrived, all `workers` threads exit `end_barrier.wait()`
+    at essentially the same instant regardless of how unevenly `case_ids`
+    divides across them -- so any single thread's own
+    `end_barrier`-exit-time minus `start_barrier`-exit-time is an accurate
+    wall-clock measurement of that run's *parallel* duration, the same
+    quantity `spike_sessions.py`'s single `time.perf_counter()` wrapped
+    around its whole `ThreadPoolExecutor` block measured.
+    """
     transport = None
     if replay:
         transport = FixtureReplayTransport(_build_replay_fixtures())
@@ -339,26 +378,51 @@ def _run_engine(
             kwargs["transport"] = transport
         instances.append(build_source_fn(engine, **kwargs))
 
-    try:
-        durations: list[float] = []
-        for _ in range(runs):
-            start = time.perf_counter()
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(
-                    pool.map(
-                        lambda item: instances[item[0] % workers].fetch_detail(item[1]),
-                        enumerate(case_ids),
-                    )
-                )
-            durations.append(time.perf_counter() - start)
-        peak_rss = _sample_peak_rss(engine) if measure_rss else NotMeasured("peak RSS sampling disabled for this run")
-    finally:
-        for instance in instances:
+    assignments: list[list[str]] = [[] for _ in range(workers)]
+    for i, case_id in enumerate(case_ids):
+        assignments[i % workers].append(case_id)
+
+    start_barrier = threading.Barrier(workers)
+    end_barrier = threading.Barrier(workers)
+    run_durations: list[float] = [0.0] * runs
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def _worker_body(idx: int) -> None:
+        instance = instances[idx]
+        try:
+            for run_idx in range(runs):
+                start_barrier.wait()
+                started_at = time.perf_counter() if idx == 0 else None
+                for case_id in assignments[idx]:
+                    instance.fetch_detail(case_id)
+                end_barrier.wait()
+                if idx == 0:
+                    run_durations[run_idx] = time.perf_counter() - started_at
+        except BaseException as exc:  # noqa: BLE001 - surfaced via errors, never swallowed
+            with errors_lock:
+                errors.append(exc)
+            # A thread that raises mid-loop must not leave its siblings
+            # blocked forever on a barrier nobody else will ever reach.
+            start_barrier.abort()
+            end_barrier.abort()
+        finally:
             close = getattr(instance, "close", None)
             if callable(close):
                 close()
 
-    warmup_duration, *measured = durations
+    threads = [threading.Thread(target=_worker_body, args=(idx,)) for idx in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    if errors:
+        raise errors[0]
+
+    peak_rss = _sample_peak_rss(engine) if measure_rss else NotMeasured("peak RSS sampling disabled for this run")
+
+    warmup_duration, *measured = run_durations
     median = statistics.median(measured)
     case_count = len(case_ids)
     return EngineBenchResult(
