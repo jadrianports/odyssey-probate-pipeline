@@ -1,0 +1,6 @@
+# The DATA-08 golden CSV is a byte-parity contract (see tools/capture_golden_csv.py
+# and 02-RESEARCH.md). Its `\r\n` line terminators come from Python's csv.writer
+# (RFC 4180 dialect) and must never be touched by git's CRLF/LF normalization --
+# on any machine's core.autocrlf setting, dev or CI -- or the committed file would
+# silently stop matching what a fresh capture/export run produces.
+tests/fixtures/golden/*.csv -text
