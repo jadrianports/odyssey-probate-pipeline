@@ -1,0 +1,45 @@
+<!--
+  SYNTHETIC FIXTURE -- hand-authored, not captured from the live portal.
+  A copy of case_detail_three_party.html with every role-header id attribute
+  removed, leaving the rest of the page (including the
+  role/name header text and the ssTableHeaderLabel metadata rows) intact.
+
+  This is the parser-drift case: the page is authenticated and returned
+  (HTTP 200, real content), but the id-based structural scaffolding the
+  parser depends on is gone. D-14: the structural-anchor check must raise
+  ParserDriftError here regardless of what field values the page still
+  carries -- even though the loud fallback (D-18) can still recover role and
+  name text from the plain th.ssTableHeader elements below.
+-->
+<html>
+<body>
+<table>
+  <tr><th class="ssTableHeaderLabel">Date Filed:</th><td><b>06/01/2026</b></td></tr>
+  <tr><th class="ssTableHeaderLabel">Case Type:</th><td>Probate - Dependent Administration</td></tr>
+  <tr>
+    <th class="ssTableHeader">Applicant</th>
+    <th class="ssTableHeader">ASHWORTH, AUGUSTINE</th>
+    <td></td>
+    <td></td>
+    <td>Al T. Attorney<br>Retained<br>936-555-0100(W)</td>
+  </tr>
+  <tr><td>1420 WHISPERING PINE LN, PORT ASHDOWN TX 77301</td></tr>
+  <tr>
+    <th class="ssTableHeader">Decedent</th>
+    <th class="ssTableHeader">BRANNIGAN, BRENNA</th>
+    <td></td>
+    <td>Female<br>DOD: 03/14/2019</td>
+    <td></td>
+  </tr>
+  <tr><td>2288 COBBLESTONE CT,&nbsp;LAKE BRAMBLEWOOD TX 77304</td></tr>
+  <tr>
+    <th class="ssTableHeader">Other/Unknown</th>
+    <th class="ssTableHeader">CROSSFIELD, CASSIUS</th>
+    <td></td>
+    <td></td>
+    <td></td>
+  </tr>
+  <tr><td>375 MAGNOLIA HOLLOW DR, NEW CALDER TX 77316</td></tr>
+</table>
+</body>
+</html>
