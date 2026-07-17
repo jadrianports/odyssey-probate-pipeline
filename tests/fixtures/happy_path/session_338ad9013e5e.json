@@ -1,0 +1,10 @@
+{
+  "captured_at": "2026-07-17T14:30:51Z",
+  "request_url": "https://odyssey.mctx.org/County/default.aspx",
+  "semantic_key": {
+    "fields": {},
+    "method": "GET",
+    "url": "https://odyssey.mctx.org/County/default.aspx"
+  },
+  "served_viewstate": ""
+}
