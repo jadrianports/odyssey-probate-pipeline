@@ -9,10 +9,11 @@ import logging
 
 import pytest
 
+from src.anonymize.ci_scan import scan_path
 from src.sources.odyssey import metrics
 from src.sources.odyssey.errors import ParserDriftError
 from src.sources.odyssey.parser import _parse_name, parse_case_detail
-from tests.conftest import load_fixture
+from tests.conftest import fixture_path, load_fixture
 
 CASE_INFO = {
     "case_id": "CID-1001",
@@ -44,17 +45,17 @@ def test_three_party_case_metadata_and_field_values():
 
     applicant, decedent, other = case.parties
     assert applicant.attorney == "Al T. Attorney"
-    assert applicant.attorney_phone == "555-201-0199"
-    assert applicant.address == "100 Fixture Ln, Faketown TX 77000"
+    assert applicant.attorney_phone == "936-555-0100"
+    assert applicant.address == "1420 WHISPERING PINE LN, PORT ASHDOWN TX 77301"
 
     assert decedent.gender == "Female"
     assert decedent.dod == "03/14/2019"
     # \xa0 inside the address cell must become a plain space, and internal
     # whitespace collapses -- matching the legacy address cleaner exactly.
-    assert decedent.address == "200 Fixture Ln, Faketown TX 77001"
+    assert decedent.address == "2288 COBBLESTONE CT, LAKE BRAMBLEWOOD TX 77304"
     assert "\xa0" not in decedent.address
 
-    assert other.address == "300 Fixture Ln, Faketown TX 77002"
+    assert other.address == "375 MAGNOLIA HOLLOW DR, NEW CALDER TX 77316"
 
 
 def test_duplicate_role_both_kept():
@@ -151,15 +152,12 @@ def test_parse_name_standard_format():
 
 
 def test_ci_scan_reports_zero_findings_over_synthetic_fixtures():
-    """FIX-03's CI scan must find zero real-PII patterns in these hand-built,
-    provably-synthetic fixtures. Skipped when the anonymizer module (Plan 03,
-    a separate parallel plan) has not been merged into this checkout yet --
-    the scan is exercised directly via `python -m src.anonymize.ci_scan` in
-    this plan's <verify> block once Plan 03 lands.
+    """FIX-03's CI scan must find zero real-PII patterns in these fixtures.
+
+    These fixtures draw every name, address, and phone from the anonymizer's
+    synthetic pools -- that is what lets the scan prove they are PII-free.
+    The scan fails closed, so a value outside the pools is reported exactly
+    like real PII would be; keep new fixture values pool-derived.
     """
-    ci_scan = pytest.importorskip(
-        "src.anonymize.ci_scan",
-        reason="src/anonymize/ci_scan.py is owned by Plan 03 (parallel wave)",
-    )
-    result = ci_scan.scan_directory("tests/fixtures/synthetic")
-    assert result == [] or result is None or not result
+    findings = scan_path(fixture_path("synthetic"))
+    assert findings == [], f"synthetic fixtures tripped the PII scan: {findings}"
