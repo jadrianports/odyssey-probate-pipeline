@@ -125,8 +125,14 @@ CITIES: tuple[str, ...] = (
 
 STATES: tuple[str, ...] = ("TX", "OK", "LA", "AR", "NM")
 
-# Includes at least one leading-zero ZIP so Phase 2's DATA-09 Excel-mangling test has a
-# fixture to bite on (a leading zero silently dropped by naive numeric handling).
+# All Montgomery-shaped (77xxx) or otherwise non-leading-zero TX ZIPs, by design (DATA-08
+# D-04: "real Montgomery data is 77xxx ZIPs ... zero cells fire on real/anonymized
+# fixtures"). A prior revision of this pool included two non-Montgomery, leading-zero
+# entries (06510, 08540) "for diversity" -- that broke the D-04 assumption for this
+# specific anonymized fixture set, since `harden_cell(is_zip_field=True)` (DATA-09,
+# correctly) escapes a leading-zero ZIP but legacy's DATA-08 golden never does. Leading-
+# zero-ZIP hardening itself stays proven independently by `tests/test_csv_hardening.py`'s
+# own adversarial literal ("00501"), which does not read from this pool.
 ZIPS: tuple[str, ...] = (
     "77301",
     "77304",
@@ -134,8 +140,8 @@ ZIPS: tuple[str, ...] = (
     "77354",
     "77380",
     "77385",
-    "06510",
-    "08540",
+    "77302",
+    "77386",
     "78701",
     "75201",
 )

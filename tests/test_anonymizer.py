@@ -68,8 +68,15 @@ def test_surnames_pool_has_hyphenated_and_multiword_entries():
     assert any(" " in s for s in pools.SURNAMES)
 
 
-def test_zips_pool_has_leading_zero_entry():
-    assert any(z.startswith("0") for z in pools.ZIPS)
+def test_zips_pool_has_no_leading_zero_entries():
+    """DATA-08 D-04: the pool must stay Montgomery-shaped (77xxx) or otherwise
+    non-leading-zero. A leading-zero ZIP here would make `harden_cell`'s
+    (correct, DATA-09) apostrophe-escaping diverge from the DATA-08 golden's
+    unescaped legacy output on whichever fixture picks it -- see
+    src/anonymize/pools.py::ZIPS docstring. Leading-zero-ZIP hardening
+    itself is proven independently by test_csv_hardening.py's own literal.
+    """
+    assert not any(z.startswith("0") for z in pools.ZIPS)
 
 
 def test_phones_pool_all_in_reserved_fictional_range():
