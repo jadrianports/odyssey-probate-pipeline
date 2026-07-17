@@ -29,18 +29,24 @@ zero-socket replay run.
 
 from __future__ import annotations
 
+import socket
 import threading
 from collections.abc import Mapping
+from urllib.parse import parse_qsl
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
 
 from src.replay.keys import SemanticKey, semantic_key
 from src.replay.transport import FixtureReplayTransport, build_replay_client
-from src.sources.odyssey.errors import UnmatchedFixtureError
+from src.sources.odyssey.errors import ParserDriftError, UnmatchedFixtureError
+from src.sources.odyssey.forms import serialize_form
 from src.sources.odyssey.httpx_source import SEARCH, HttpxOdysseySource
+from src.sources.odyssey.parser import parse_case_detail
 from src.throttle.interface import InProcessTokenBucket
-from tests.conftest import load_happy_path_fixtures
+from src.validation.completeness import ValidatedCase
+from tests.conftest import load_fixture, load_happy_path_fixtures
 
 DEFAULT_DATE_FROM = "06/01/2026"
 DEFAULT_DATE_TO = "06/30/2026"
@@ -233,3 +239,144 @@ def test_replay_client_drives_source_construction_unmodified():
     source.new_session()
     assert "ASP.NET_SessionId" in source.client.cookies
     assert ".ASPXFORMSPUBLICACCESS" in source.client.cookies
+
+
+# -- Task 2: end-to-end replay run with zero sockets ----------------------------
+
+
+def _run_full_flow(
+    fixtures: dict[SemanticKey, httpx.Response], case_id: str = PRIMARY_CASE_ID
+) -> tuple[str, str, ValidatedCase]:
+    """Session GET -> node-select POST -> search POST -> detail GET -> parse,
+    driven through `HttpxOdysseySource` exactly as production would construct
+    and call it -- only the transport is swapped for a replay one.
+    """
+    transport = FixtureReplayTransport(fixtures)
+    source = HttpxOdysseySource(transport=transport, throttle=fast_replay_throttle())
+    source.new_session()
+    search_html = source.fetch_search(DEFAULT_DATE_FROM, DEFAULT_DATE_TO)
+    detail_html = source.fetch_detail(case_id)
+    case = parse_case_detail(detail_html, {"case_id": case_id})
+    return search_html, detail_html, case
+
+
+def test_full_flow_runs_end_to_end_with_zero_sockets(monkeypatch):
+    """TRAN-12's actual claim, asserted structurally: `socket.socket` and
+    `socket.create_connection` are monkeypatched to raise, and the full
+    session->node->search->detail->parse run must still complete. A test that
+    merely observes fixture hits would still pass if some code path quietly
+    reached out to the network -- this would not.
+    """
+
+    def _raise(*args: object, **kwargs: object) -> None:
+        raise AssertionError("replay mode must not open a socket")
+
+    monkeypatch.setattr(socket, "socket", _raise)
+    monkeypatch.setattr(socket, "create_connection", _raise)
+
+    fixtures = build_full_flow_fixtures()
+    _, _, case = _run_full_flow(fixtures)
+    assert isinstance(case, ValidatedCase)
+    assert case.case_id == PRIMARY_CASE_ID
+    assert case.parties
+
+
+def test_node_select_date_field_check_is_real_not_stubbed():
+    """D-08: the node-select step's structural check (`DateFiledOnAfter`
+    present) must be the *actual* check `HttpxOdysseySource._select_node`
+    runs, not a stub that always passes. Corrupting the captured node-select
+    fixture's `DateFiledOnAfter` field name turns this check red -- proving a
+    replay run's success elsewhere isn't a stubbed pass-through.
+    """
+    fixtures = build_full_flow_fixtures()
+    nodeselect_key = next(
+        key
+        for key in fixtures
+        if key[0] == "POST" and "NodeID" in dict(key[2]) and "SearchBy" not in dict(key[2])
+    )
+    nodeselect_response = fixtures[nodeselect_key]
+    # The real portal markup spells the attribute `id="DateFiledOnAfter"
+    # Name="DateFiledOnAfter"` (capital N) -- `_select_node`'s selector
+    # (`input[name="DateFiledOnAfter"], #DateFiledOnAfter`) matches via
+    # EITHER half, so both must be corrupted for this to be a genuine check.
+    corrupted_html = (
+        nodeselect_response.text.replace('id="DateFiledOnAfter"', 'id="Corrupted"')
+        .replace('Name="DateFiledOnAfter"', 'Name="Corrupted"')
+        .replace('name="DateFiledOnAfter"', 'name="Corrupted"')
+    )
+    fixtures[nodeselect_key] = httpx.Response(
+        200, request=nodeselect_response.request, text=corrupted_html
+    )
+
+    transport = FixtureReplayTransport(fixtures)
+    source = HttpxOdysseySource(transport=transport, throttle=fast_replay_throttle())
+    source.new_session()
+    with pytest.raises(ParserDriftError):
+        source.fetch_search(DEFAULT_DATE_FROM, DEFAULT_DATE_TO)
+
+
+def test_search_body_built_by_real_serialize_form_over_captured_node_select_page():
+    """D-08: the search POST's hidden fields must come from the real
+    `serialize_form` run over the real captured node-select page -- a
+    serialization bug fails this test, not a stub standing in for it.
+    """
+    fixtures = build_full_flow_fixtures()
+    nodeselect_response = next(
+        response
+        for key, response in fixtures.items()
+        if key[0] == "POST" and "NodeID" in dict(key[2]) and "SearchBy" not in dict(key[2])
+    )
+    expected = serialize_form(BeautifulSoup(nodeselect_response.text, "lxml"))
+
+    transport = _RecordingReplayTransport(fixtures)
+    source = HttpxOdysseySource(transport=transport, throttle=fast_replay_throttle())
+    source.new_session()
+    source.fetch_search(DEFAULT_DATE_FROM, DEFAULT_DATE_TO)
+
+    search_requests = [r for r in transport.recorded_requests if b"SearchBy" in r.content]
+    assert len(search_requests) == 1
+    sent = dict(parse_qsl(search_requests[0].content.decode()))
+    assert sent["__VIEWSTATE"] == expected["__VIEWSTATE"]
+    assert sent["__EVENTVALIDATION"] == expected["__EVENTVALIDATION"]
+    assert sent["__VIEWSTATEGENERATOR"] == expected["__VIEWSTATEGENERATOR"]
+    assert sent["SortBy"] == expected["SortBy"]
+
+
+def test_missing_fixture_fails_fast_by_name_not_a_hang():
+    """D-11's whole value: dropping one fixture must turn the run red with
+    `UnmatchedFixtureError` naming the missing request -- not a timeout,
+    not a hang against an IP-filtered portal.
+    """
+    fixtures = build_full_flow_fixtures()
+    detail_key = next(
+        key
+        for key in fixtures
+        if key[1].endswith("CaseDetail.aspx") and dict(key[2]).get("CaseID") == PRIMARY_CASE_ID
+    )
+    del fixtures[detail_key]
+
+    transport = FixtureReplayTransport(fixtures)
+    source = HttpxOdysseySource(transport=transport, throttle=fast_replay_throttle())
+    source.new_session()
+    source.fetch_search(DEFAULT_DATE_FROM, DEFAULT_DATE_TO)
+    with pytest.raises(UnmatchedFixtureError) as exc_info:
+        source.fetch_detail(PRIMARY_CASE_ID)
+    message = str(exc_info.value)
+    assert PRIMARY_CASE_ID in message
+    assert "CaseDetail.aspx" in message
+
+
+def test_replay_parsed_output_matches_direct_parse_of_same_fixture():
+    """Replay adds no distortion: parsing through the replay flow must
+    produce the same `ValidatedCase` as parsing the fixture file directly
+    (`tests/test_real_fixture_parity.py`'s own approach, applied here to one
+    fixture end-to-end through the transport).
+    """
+    fixtures = build_full_flow_fixtures()
+    _, detail_html, replay_case = _run_full_flow(fixtures, case_id=PRIMARY_CASE_ID)
+
+    direct_html = load_fixture("happy_path", PRIMARY_DETAIL_FIXTURE)
+    direct_case = parse_case_detail(direct_html, {"case_id": PRIMARY_CASE_ID})
+
+    assert detail_html == direct_html
+    assert replay_case == direct_case
