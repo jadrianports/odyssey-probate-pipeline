@@ -10,13 +10,67 @@ two different responses for the same request) is defeated by accident.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import httpx
+import pytest
+
+from src.data.pool import build_pool
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 HAPPY_PATH_DIR = FIXTURES_DIR / "happy_path"
 SCENARIOS_DIR = FIXTURES_DIR / "scenarios"
+
+# Default matches docker-compose.yml's postgres service (host port 5433).
+_TEST_DATABASE_URL_DEFAULT = "postgresql://odyssey:odyssey@localhost:5433/odyssey"
+
+# Phase 2 tables truncated between `requires_postgres` tests. Plan 03 creates
+# these; until then this list is checked against information_schema rather
+# than assumed to exist, so the fixture no-ops cleanly (RESEARCH.md Wave 0
+# Gaps; 02-01-PLAN.md Task 3 acceptance criteria).
+_PHASE2_TABLES = ("parties", "cases", "job_runs")
+
+
+@pytest.fixture(scope="session")
+def pg_pool():
+    """Session-scoped `psycopg_pool.ConnectionPool` for `requires_postgres` tests.
+
+    Points at `TEST_DATABASE_URL`, defaulting to the compose Postgres service.
+    This is the one pool every `requires_postgres`-marked test shares -- see
+    DATA-03 and `src/data/pool.py`.
+    """
+    dsn = os.environ.get("TEST_DATABASE_URL", _TEST_DATABASE_URL_DEFAULT)
+    pool = build_pool(dsn=dsn)
+    yield pool
+    pool.close()
+
+
+@pytest.fixture
+def db(pg_pool):
+    """Function-scoped connection with truncate-between-tests isolation.
+
+    Transaction-rollback isolation is rejected (RESEARCH.md Pattern 3 /
+    Pitfall 2): `REFRESH MATERIALIZED VIEW CONCURRENTLY` (Plan 05) cannot run
+    inside a transaction block, so tests need a committed, clean table state
+    between runs rather than a wrapping rollback. Teardown truncates only the
+    Phase 2 tables that actually exist yet (`information_schema` lookup), so
+    it is a clean no-op before Plan 03's migrations create them.
+    """
+    with pg_pool.connection() as conn:
+        try:
+            yield conn
+        finally:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_name = ANY(%s)",
+                    (list(_PHASE2_TABLES),),
+                )
+                existing = [row[0] for row in cur.fetchall()]
+                if existing:
+                    cur.execute(f"TRUNCATE {', '.join(existing)} RESTART IDENTITY CASCADE")
+            conn.commit()
 
 
 def fixture_path(*parts: str) -> Path:
