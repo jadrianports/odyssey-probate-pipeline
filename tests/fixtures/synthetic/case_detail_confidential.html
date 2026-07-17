@@ -1,0 +1,39 @@
+<!--
+  SYNTHETIC FIXTURE -- hand-authored, not captured from the live portal.
+  Every name below is drawn from the anonymizer's synthetic pools
+  (src/anonymize/pools.py), so src/anonymize/ci_scan.py can prove them
+  PII-free rather than take a comment's word for it.
+
+  This is a UNIT-TEST fixture, not a replay fixture; see
+  case_detail_three_party.html's header comment for the full rationale.
+  Plan 07 adds the real captured (anonymized) fixtures and a parity test.
+
+  Exercises D-16's three-valued address: one party's address cell is the
+  literal "** Confidential Address **" (the court redacted it deliberately,
+  montgomery_probate_odyssey_mctx_org.py:624), and the other party's address
+  cell is empty (genuinely absent). The two states must be distinguishable
+  without string-matching the address.
+-->
+<html>
+<body>
+<table>
+  <tr><th class="ssTableHeaderLabel">Date Filed:</th><td><b>06/02/2026</b></td></tr>
+  <tr>
+    <th class="ssTableHeader" id="PIr01">Decedent</th>
+    <th class="ssTableHeader" id="PIr11">DUNMORE, DELPHINE</th>
+    <td></td>
+    <td>DOD: 05/20/2020</td>
+    <td></td>
+  </tr>
+  <tr><td>** Confidential Address **</td></tr>
+  <tr>
+    <th class="ssTableHeader" id="PIr02">Applicant</th>
+    <th class="ssTableHeader" id="PIr12">ELDRIDGE, EZRA</th>
+    <td></td>
+    <td></td>
+    <td></td>
+  </tr>
+  <tr><td></td></tr>
+</table>
+</body>
+</html>

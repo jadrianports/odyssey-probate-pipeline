@@ -1,0 +1,55 @@
+<!--
+  SYNTHETIC FIXTURE -- hand-authored, not captured from the live portal.
+  Every name, address, and phone number below is drawn from the anonymizer's
+  synthetic pools (src/anonymize/pools.py), so src/anonymize/ci_scan.py can
+  prove them PII-free rather than take a comment's word for it. The scan
+  fails closed: any value NOT in the pools is reported, so invented-but-
+  unpooled values (SAMPLEPERSON, Faketown) would be flagged like real PII.
+  Phones use the reserved 555-01xx fictional range.
+
+  This is a UNIT-TEST fixture, not a replay fixture: it exists so the parser
+  is buildable and testable offline, before any live capture. Plan 07 adds
+  the real captured (anonymized) fixtures and a parity test that runs this
+  same parser over them -- that real-data test is the honest check; this is
+  the fast one that makes the parser buildable offline.
+
+  Reproduces ROADMAP Success Criterion 3: a three-party case (Applicant,
+  Decedent, Other/Unknown) must yield all three parties, roles verbatim, in
+  document order -- the legacy's fixed applicant/decedent slots
+  (montgomery_probate_odyssey_mctx_org.py:518-528) silently drop the third.
+-->
+<html>
+<body>
+<table>
+  <tr><th class="ssTableHeaderLabel">Date Filed:</th><td><b>06/01/2026</b></td></tr>
+  <tr><th class="ssTableHeaderLabel">Case Type:</th><td>Probate - Dependent Administration</td></tr>
+  <tr>
+    <th class="ssTableHeader" id="PIr01">Applicant</th>
+    <th class="ssTableHeader" id="PIr11">ASHWORTH, AUGUSTINE</th>
+    <td></td>
+    <td></td>
+    <td>Al T. Attorney<br>Retained<br>936-555-0100(W)</td>
+  </tr>
+  <tr><td>1420 WHISPERING PINE LN, PORT ASHDOWN TX 77301</td></tr>
+  <tr>
+    <th class="ssTableHeader" id="PIr02">Decedent</th>
+    <th class="ssTableHeader" id="PIr12">BRANNIGAN, BRENNA</th>
+    <td></td>
+    <td>Female<br>DOD: 03/14/2019</td>
+    <td></td>
+  </tr>
+  <!-- &nbsp; sits after the comma, not inside the street: the ci_scan pool
+       match is a substring test against the get_text()-normalized cell, and
+       a \xa0 inside "2288 COBBLESTONE CT" would break that match. -->
+  <tr><td>2288 COBBLESTONE CT,&nbsp;LAKE BRAMBLEWOOD TX 77304</td></tr>
+  <tr>
+    <th class="ssTableHeader" id="PIr03">Other/Unknown</th>
+    <th class="ssTableHeader" id="PIr13">CROSSFIELD, CASSIUS</th>
+    <td></td>
+    <td></td>
+    <td></td>
+  </tr>
+  <tr><td>375 MAGNOLIA HOLLOW DR, NEW CALDER TX 77316</td></tr>
+</table>
+</body>
+</html>
