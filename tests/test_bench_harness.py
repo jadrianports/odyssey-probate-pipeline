@@ -18,12 +18,15 @@ Runs entirely offline -- no live portal access, no VPN, no Docker required.
 
 from __future__ import annotations
 
+import json
 import statistics
+import tempfile
 from pathlib import Path
 
 import pytest
 
-from src.bench.runner import NotMeasured, run_benchmark
+from src.bench import runner as bench_runner
+from src.bench.runner import BenchResult, EngineBenchResult, NotMeasured, run_benchmark
 from src.sources.odyssey.errors import OdysseyError
 from src.throttle.interface import InProcessTokenBucket
 
@@ -326,3 +329,166 @@ def test_no_literal_spike_or_recalled_figures_in_bench_source():
     assert not banned.search(source)
 
 
+
+
+# -- Task 2: report.py / images.py -----------------------------------------
+
+
+def _engine_result(
+    engine: str,
+    *,
+    median_s: float = 1.0,
+    min_s: float | None = None,
+    max_s: float | None = None,
+    peak_rss_mb: object = 10.0,
+    image_size_mb: object = 5.0,
+    case_count: int = 3,
+    workers: int = 2,
+) -> EngineBenchResult:
+    return EngineBenchResult(
+        engine=engine,
+        workers=workers,
+        case_count=case_count,
+        warmup_duration_s=median_s,
+        run_durations_s=(median_s,),
+        median_s=median_s,
+        min_s=min_s if min_s is not None else median_s,
+        max_s=max_s if max_s is not None else median_s,
+        ms_per_case=(median_s / case_count) * 1000.0,
+        peak_rss_mb=peak_rss_mb,
+        image_size_mb=image_size_mb,
+    )
+
+
+def _bench_result(engines: tuple[EngineBenchResult, ...], *, leg: str = "live") -> BenchResult:
+    return BenchResult(
+        leg=leg,
+        run_date="20260718T000000Z",
+        case_ids=("1", "2", "3"),
+        workers=2,
+        throttle_rate_per_sec=4.0,
+        throttle_burst=4,
+        engine_versions={"python": "3.12.10", "httpx": "0.28.1"},
+        engines=engines,
+    )
+
+
+def test_render_table_ties_render_explicit_1_0x():
+    from src.bench.report import render_table
+
+    result = _bench_result(
+        (_engine_result("httpx", median_s=2.0), _engine_result("playwright", median_s=2.0))
+    )
+    table = render_table(result)
+    assert "1.0x" in table
+
+
+def test_render_table_not_measured_cell_renders_explicit_marker_never_zero_or_blank():
+    from src.bench.report import render_table
+
+    result = _bench_result(
+        (
+            _engine_result("httpx", peak_rss_mb=NotMeasured("resource unavailable")),
+            _engine_result("playwright", image_size_mb=NotMeasured("docker not found")),
+        )
+    )
+    table = render_table(result)
+    assert "not measured" in table.lower()
+    # No column renders an unmeasured cell as a bare 0.
+    for line in table.splitlines():
+        if "httpx" in line or "playwright" in line:
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            assert "0" not in cells
+            assert "" not in cells
+
+
+def test_render_table_replay_leg_carries_qualifier_live_does_not():
+    from src.bench.report import render_table
+
+    replay_result = _bench_result((_engine_result("httpx"),), leg="replay")
+    live_result = _bench_result((_engine_result("httpx"), _engine_result("playwright")), leg="live")
+
+    replay_table = render_table(replay_result)
+    live_table = render_table(live_result)
+
+    assert "parse" in replay_table.lower() and "not the portal" in replay_table.lower()
+    assert "not the portal" not in live_table.lower()
+
+
+def test_render_table_zero_median_ratio_renders_not_computable_not_raises():
+    from src.bench.report import render_table
+
+    result = _bench_result(
+        (_engine_result("httpx", median_s=0.0), _engine_result("playwright", median_s=0.0))
+    )
+    table = render_table(result)  # must not raise ZeroDivisionError
+    assert "not-computable" in table
+
+
+def test_render_table_engine_rows_in_fixed_declared_order_regardless_of_run_order():
+    from src.bench.report import render_table
+
+    reversed_result = _bench_result((_engine_result("playwright"), _engine_result("httpx")))
+    table = render_table(reversed_result)
+    assert table.index("httpx") < table.index("playwright")
+
+
+def test_write_artifact_round_trips_every_raw_run_duration():
+    from src.bench.report import write_artifact
+
+    engine_result = EngineBenchResult(
+        engine="httpx",
+        workers=2,
+        case_count=3,
+        warmup_duration_s=1.5,
+        run_durations_s=(1.1, 1.2, 1.3, 1.05),
+        median_s=1.15,
+        min_s=1.05,
+        max_s=1.3,
+        ms_per_case=383.3,
+        peak_rss_mb=42.0,
+        image_size_mb=NotMeasured("docker not found"),
+    )
+    result = _bench_result((engine_result,), leg="replay")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = write_artifact(result, Path(tmp))
+        assert path.exists()
+        data = json.loads(path.read_text(encoding="utf-8"))
+
+    assert data["leg"] == "replay"
+    assert data["workers"] == 2
+    assert len(data["engines"]) == 1
+    httpx_entry = data["engines"][0]
+    assert httpx_entry["run_durations_s"] == [1.1, 1.2, 1.3, 1.05]
+    assert httpx_entry["warmup_duration_s"] == 1.5
+    assert httpx_entry["median_s"] == 1.15
+    assert httpx_entry["image_size_mb"]["measured"] is False
+    assert "docker not found" in httpx_entry["image_size_mb"]["reason"]
+
+
+def test_measure_image_size_returns_not_measured_when_docker_cli_absent(monkeypatch):
+    from src.bench import images as bench_images
+
+    monkeypatch.setattr(bench_images.shutil, "which", lambda _name: None)
+    result = bench_images.measure_image_size("httpx")
+    assert isinstance(result, NotMeasured)
+    assert "docker" in result.reason.lower()
+
+
+def test_measure_image_size_returns_not_measured_when_dockerfile_missing(tmp_path, monkeypatch):
+    """Docker CLI present but no Dockerfile at the expected path (Phase 6's
+    scope, not yet written in this phase) -- must return `NotMeasured`, not
+    raise and not fabricate a size."""
+    from src.bench import images as bench_images
+
+    monkeypatch.setattr(bench_images.shutil, "which", lambda _name: "/usr/bin/docker")
+    monkeypatch.setattr(bench_images, "_REPO_ROOT", tmp_path)
+    result = bench_images.measure_image_size("httpx")
+    assert isinstance(result, NotMeasured)
+
+
+def test_bench_runner_module_reference():
+    # Sanity: the module under test really is src.bench.runner (guards
+    # against an accidental import-path typo silently testing nothing).
+    assert bench_runner.__name__ == "src.bench.runner"
