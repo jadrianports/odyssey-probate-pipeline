@@ -1,0 +1,21 @@
+<!--
+  SCENARIO FIXTURE -- auth-expired, evidence 1 of 2 (TRAN-07, AuthExpiredError).
+
+  CONSTRUCTED, not captured. This reproduces the well-known, publicly-documented
+  ASP.NET redirect-stub response body ("Object moved") an anonymous forms-auth
+  session lands on when the portal bounces an expired/invalid session toward its
+  login handler -- the exact literal substring errors.py's classify_response()
+  checks for ("Login.aspx" appearing in the response body) is what this fixture
+  exists to exercise. It is constructed rather than captured live because
+  triggering a genuine session-TTL expiry requires 20+ minutes of continuous
+  wall-clock session hold (see .planning/phases/.../01-RECON.md's Session TTL
+  section, deliberately left unmeasured this run) -- out of this plan's scope.
+  This page carries no PII: it is a generic, unauthenticated redirect stub with
+  no case, party, or session-identifying data of any kind.
+-->
+<html>
+<head><title>Object moved</title></head>
+<body>
+<h2>Object moved to <a href="/County/Login.aspx?ReturnUrl=%2fCounty%2fSearch.aspx%3fID%3d200">here</a>.</h2>
+</body>
+</html>

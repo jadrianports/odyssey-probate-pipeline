@@ -1,0 +1,17 @@
+{
+  "captured_at": "2026-07-17T14:31:06Z",
+  "request_url": "https://odyssey.mctx.org/County/Search.aspx?ID=200",
+  "semantic_key": {
+    "fields": {
+      "DateFiledOnAfter": "01/01/2015",
+      "DateFiledOnBefore": "12/31/2026",
+      "NodeID": "100,105,110,120,130,140,150,160,180",
+      "SearchBy": "6",
+      "SearchMode": "FILED",
+      "SearchType": "CASE"
+    },
+    "method": "POST",
+    "url": "https://odyssey.mctx.org/County/Search.aspx"
+  },
+  "served_viewstate": ""
+}

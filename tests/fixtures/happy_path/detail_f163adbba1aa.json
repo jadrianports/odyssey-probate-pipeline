@@ -1,0 +1,12 @@
+{
+  "captured_at": "2026-07-17T14:30:54Z",
+  "request_url": "https://odyssey.mctx.org/County/CaseDetail.aspx?CaseID=2876825",
+  "semantic_key": {
+    "fields": {
+      "CaseID": "2876825"
+    },
+    "method": "GET",
+    "url": "https://odyssey.mctx.org/County/CaseDetail.aspx"
+  },
+  "served_viewstate": ""
+}

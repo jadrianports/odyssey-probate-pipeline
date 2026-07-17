@@ -1,0 +1,47 @@
+{
+  "scenarios": {
+    "auth-expired": {
+      "description": "A CaseDetail request that lands on a session-expired bounce (TRAN-07's auth-expired error code, src/sources/odyssey/errors.py's AuthExpiredError). Two independent evidence fixtures, each satisfying one of classify_response()'s two auth-expired markers. Neither carries PII.",
+      "kind": "sequence",
+      "sequence": [
+        {
+          "fixture": "auth_expired_login_bounce.html",
+          "marker": "Login.aspx",
+          "note": "Constructed (not captured) -- the generic ASP.NET redirect-stub body; see the fixture's own header comment for why."
+        },
+        {
+          "fixture": "auth_expired_detail_as_search_form.html",
+          "marker": "name=\"DateFiledOnAfter\"",
+          "note": "Copied from the real, already-anonymized node-select fixture (tests/fixtures/happy_path/nodeselect_99d9802a977f.html) -- a detail fetch that got the search form back."
+        }
+      ]
+    },
+    "parser-drift": {
+      "description": "A detail page with the role/name id convention stripped -- TRAN-07's parser-drift error code (src/sources/odyssey/errors.py's ParserDriftError). Derived from a real captured, already-anonymized detail fixture (tests/fixtures/happy_path/detail_2799b4b06a11.html) by removing every id-token value the convention uses, in both id=\"...\" attributes and headers=\"...\" ARIA cross-references. The header/role text is left intact so the loud fallback (D-18) still finds it, but validate()'s structural anchor check must still raise.",
+      "kind": "single",
+      "fixture": "parser_drift_detail.html"
+    },
+    "blocked": {
+      "description": "TRAN-07's blocked error code (src/sources/odyssey/errors.py's BlockedError) is a transport signal -- a timeout or dropped connection -- not an HTML response body. The portal drops packets rather than refusing when source-IP-filtered, which is why this has no fixture: there is no page to capture for a connection that never completed.",
+      "kind": "transport-directive",
+      "directive": "raise a transport-level exception (e.g. httpx.ConnectTimeout or httpx.TransportError) -- no HTML body exists for a dropped/timed-out connection"
+    },
+    "session-expiry-then-success": {
+      "description": "TRAN-06/D-28: the in-flight request for one CaseID returns the Login bounce once, then the real page on retry -- the fixture evidence Plan 10 needs to prove the retry-not-lost contract (the work item must not be dropped just because the session expired mid-flight).",
+      "kind": "sequence",
+      "case_id": "2876734",
+      "sequence": [
+        {
+          "fixture": "auth_expired_login_bounce.html",
+          "marker": "Login.aspx",
+          "note": "First response for CaseID 2876734: the expired-session bounce."
+        },
+        {
+          "fixture": "../happy_path/detail_2799b4b06a11.html",
+          "marker": null,
+          "note": "Second response (after retry) for the same CaseID: the real, already-anonymized detail page -- referenced from happy_path/ rather than duplicated, since this is CaseID 2876734's own actual detail fixture."
+        }
+      ]
+    }
+  }
+}
