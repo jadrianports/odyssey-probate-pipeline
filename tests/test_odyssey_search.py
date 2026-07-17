@@ -119,11 +119,18 @@ def test_fetch_search_invalid_date_raises_and_issues_zero_requests():
     assert calls == []
 
 
-def test_fetch_next_page_raises_not_implemented():
+def test_fetch_next_page_returns_none_for_html_with_no_pager():
+    """`fetch_next_page` is implemented in Plan 10 (TRAN-04) against
+    `01-RECON.md`'s measured evidence -- see `tests/test_odyssey_pagination.py`
+    for the full pager/chunking behavior. This smoke test only confirms the
+    seam this file's `_handler` HTML exercises: no pager present -> None,
+    zero extra requests.
+    """
     calls: list = []
     source = HttpxOdysseySource(transport=httpx.MockTransport(_handler(calls)))
-    with pytest.raises(NotImplementedError):
-        source.fetch_next_page("<html></html>")
+    result = source.fetch_next_page("<html></html>")
+    assert result is None
+    assert calls == []
 
 
 def test_isinstance_protocol_check():
