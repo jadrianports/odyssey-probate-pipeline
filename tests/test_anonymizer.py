@@ -8,11 +8,30 @@ put real PII in a test file.
 
 from __future__ import annotations
 
+import difflib
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from src.anonymize import pools
+from src.anonymize.anonymizer import anonymize_html, fake_name_for
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# A single party row, name cell id="PIr11" paired with role id="PIr01" (the
+# spike-verified PIr0X role / PIr1X name convention), followed by the address row.
+NAME_CELL_TEMPLATE = (
+    "<table><tr>"
+    '<th class="ssTableHeader" id="PIr01">Decedent</th>'
+    '<th class="ssTableHeader" id="PIr11">{name}</th>'
+    "<td></td><td></td><td></td>"
+    "</tr>"
+    "<tr><td>{address}</td></tr>"
+    "</table>"
+)
 
 # --- Task 1: pools.py --------------------------------------------------------------
 
@@ -68,3 +87,189 @@ def test_pools_module_does_not_use_builtin_hash():
 def test_faker_is_not_installed():
     with pytest.raises(ImportError):
         import faker  # noqa: F401
+
+
+# --- Task 2: anonymizer.py ----------------------------------------------------------
+
+
+def _name_cell(out: str) -> str:
+    m = re.search(r'id="PIr11">([^<]*)</th>', out)
+    assert m is not None, out
+    return m.group(1)
+
+
+def test_anonymize_html_reverses_last_first_shape_and_removes_real_values():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="")
+    out = anonymize_html(html)
+    assert "SMITH" not in out
+    assert "JOHN" not in out
+    cell = _name_cell(out)
+    assert cell.count(",") == 1
+
+
+def test_anonymize_html_preserves_also_known_as_suffix_and_replaces_both_names():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN Also Known As JOHNNY SMITH", address="")
+    out = anonymize_html(html)
+    assert "Also Known As" in out
+    assert "SMITH" not in out
+    assert "JOHNNY" not in out
+    cell = _name_cell(out)
+    assert cell.count(",") == 1
+
+
+def test_anonymize_html_preserves_hyphenated_surname_shape():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH-JONES, MARY", address="")
+    out = anonymize_html(html)
+    surname = _name_cell(out).split(",")[0].strip()
+    assert "-" in surname
+
+
+def test_anonymize_html_preserves_no_comma_shape():
+    html = NAME_CELL_TEMPLATE.format(name="MARY SMITH", address="")
+    out = anonymize_html(html)
+    cell = _name_cell(out)
+    assert "," not in cell
+    assert len(cell.split()) == 2
+
+
+def test_anonymize_html_maps_repeated_name_to_same_synthetic_value_in_one_document():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="") + NAME_CELL_TEMPLATE.format(
+        name="SMITH, JOHN", address=""
+    ).replace('id="PIr01"', 'id="PIr02"').replace('id="PIr11"', 'id="PIr12"')
+    out = anonymize_html(html)
+    cells = re.findall(r'id="PIr1[12]">([^<]*)</th>', out)
+    assert len(cells) == 2
+    assert cells[0] == cells[1]
+
+
+def test_anonymize_html_deterministic_across_two_calls():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="")
+    assert anonymize_html(html) == anonymize_html(html)
+
+
+def test_anonymize_html_deterministic_across_processes():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="")
+    out_here = anonymize_html(html)
+    code = (
+        "from src.anonymize.anonymizer import anonymize_html\n"
+        f"print(anonymize_html({html!r}), end='')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    assert result.stdout == out_here
+
+
+def test_anonymize_html_leaves_whitespace_only_address_cell_byte_identical():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="\xa0")
+    out = anonymize_html(html)
+    assert "<td>\xa0</td>" in out
+
+
+def test_anonymize_html_leaves_confidential_marker_byte_identical():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="** Confidential Address **")
+    out = anonymize_html(html)
+    assert "<td>** Confidential Address **</td>" in out
+
+
+def test_anonymize_html_preserves_xa0_adjacent_to_replaced_name():
+    html = NAME_CELL_TEMPLATE.format(name="\xa0SMITH, JOHN\xa0", address="")
+    out = anonymize_html(html)
+    assert "\xa0" in out
+    assert "SMITH" not in out
+
+
+def test_anonymize_html_changes_only_the_substituted_span():
+    html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="")
+    out = anonymize_html(html)
+    prefix, _, suffix = html.partition('id="PIr11">')
+    out_prefix, _, out_suffix_and_rest = out.partition('id="PIr11">')
+    assert prefix == out_prefix
+    # Everything after the name cell's closing </th> is byte-identical too.
+    real_after = suffix.split("</th>", 1)[1]
+    out_after = out_suffix_and_rest.split("</th>", 1)[1]
+    assert real_after == out_after
+    diff = list(difflib.ndiff(html, out))
+    assert any(not d.startswith("  ") for d in diff)
+
+
+def test_anonymize_html_preserves_case_number_caseid_filing_date_type_status():
+    html = (
+        '<span id="CaseNumber">123456-P</span>'
+        '<span id="CaseID">98765</span>'
+        '<span id="FilingDate">01/02/2020</span>'
+        '<span id="CaseType">Probate</span>'
+        '<span id="CaseStatus">Open</span>'
+    ) + NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="")
+    out = anonymize_html(html)
+    assert "123456-P" in out
+    assert "98765" in out
+    assert "01/02/2020" in out
+    assert "Probate" in out
+    assert "Open" in out
+
+
+def test_anonymize_html_replaces_dod_preserving_label_and_mmddyyyy_shape():
+    html = (
+        "<table><tr>"
+        '<th class="ssTableHeader" id="PIr01">Decedent</th>'
+        '<th class="ssTableHeader" id="PIr11">SMITH, JOHN</th>'
+        "<td>Male DOD: 03/14/2019</td><td></td><td></td>"
+        "</tr>"
+        "<tr><td></td></tr>"
+        "</table>"
+    )
+    out = anonymize_html(html)
+    assert "DOD: " in out
+    assert "03/14/2019" not in out
+    m = re.search(r"DOD: (\d{2}/\d{2}/\d{4})", out)
+    assert m is not None
+
+
+def test_anonymize_html_never_reserializes_preserves_odd_attribute_formatting():
+    # Single-quoted attributes and irregular inter-attribute spacing: bs4's str(soup)/
+    # .decode() would normalize both. Their survival proves substitution happened on
+    # the original string, not a re-serialized copy (D-22).
+    html = (
+        "<table><tr>"
+        "<th class='ssTableHeader'   id='PIr01'>Decedent</th>"
+        "<th class='ssTableHeader' id='PIr11'>SMITH, JOHN</th>"
+        "</tr></table>"
+    )
+    out = anonymize_html(html)
+    assert "class='ssTableHeader'   id='PIr01'" in out
+    assert "SMITH" not in out
+
+
+def test_fake_name_for_empty_returns_empty_string():
+    assert fake_name_for("") == ""
+    assert fake_name_for("   ") == ""
+
+
+def test_fake_name_for_deterministic():
+    assert fake_name_for("SMITH, JOHN") == fake_name_for("SMITH, JOHN")
+
+
+def test_shape_preservation():
+    """Pinned by RESEARCH.md's validation map for FIX-01/02: LAST,FIRST reversal,
+    Also Known As suffixes, and hyphenated surnames all survive anonymization."""
+    reversed_html = anonymize_html(NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address=""))
+    assert _name_cell(reversed_html).count(",") == 1
+
+    aka_html = anonymize_html(
+        NAME_CELL_TEMPLATE.format(name="SMITH, JOHN Also Known As JOHNNY SMITH", address="")
+    )
+    assert "Also Known As" in aka_html
+    assert "SMITH" not in aka_html
+    assert "JOHNNY" not in aka_html
+
+    hyphen_html = anonymize_html(NAME_CELL_TEMPLATE.format(name="SMITH-JONES, MARY", address=""))
+    surname = _name_cell(hyphen_html).split(",")[0].strip()
+    assert "-" in surname
+
+    no_comma_html = anonymize_html(NAME_CELL_TEMPLATE.format(name="MARY SMITH", address=""))
+    assert "," not in _name_cell(no_comma_html)
