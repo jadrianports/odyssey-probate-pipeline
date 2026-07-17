@@ -60,10 +60,25 @@ def anonymize_html(html: str) -> str:
     types, case statuses, an empty/whitespace-only value (a true absence is real data
     under D-16's three-valued model, not something to synthesize a fake value for), and
     the literal `** Confidential Address **` court-redaction marker.
+
+    Replacement pairs are applied **longest find-string first**, not in
+    collection order. A shorter `find` value that happens to be a prefix (or any
+    other substring) of a longer, not-yet-applied `find` value -- e.g. a party
+    with two "Also Known As" segments sharing the same real surname and given
+    name but differing only by a trailing middle initial or suffix, confirmed
+    present in real captured portal data (Plan 07's live capture run) -- would
+    otherwise have its shorter occurrence's replacement silently consume part of
+    the longer occurrence's raw text first, leaving a corrupted mix of a fake
+    prefix followed by an un-redacted real suffix on the page once the longer
+    pair's own (now no-longer-matching) `find` fails to locate anything.
+    Descending-length ordering guarantees the most specific match for any given
+    location is always applied before a shorter, broader one that could
+    partially overlap it.
     """
     replacements = _collect_replacements(html)
+    ordered = sorted(replacements, key=lambda pair: len(pair[0]), reverse=True)
     out = html
-    for find, replace in replacements:
+    for find, replace in ordered:
         if find:
             out = out.replace(find, replace)
     return out
@@ -179,21 +194,69 @@ def _fake_address_for(real_address: str) -> str:
     return f"{street}, {city}, {state} {zip_code}"
 
 
-def _queue_name(text: str, replacements: list[tuple[str, str]]) -> None:
-    stripped = text.strip()
-    if not stripped:
-        return
-    replacements.append((stripped, fake_name_for(stripped)))
+# A standalone "Also Known As" connector that ended up on its OWN text node
+# (physically separated from both the primary name and the alias by an embedded
+# tag, e.g. a <br>) is a fixed, non-PII label -- see _queue_name's docstring.
+_AKA_LABEL_ONLY_RE = re.compile(r"^\s*[Aa]lso\s+[Kk]nown\s+[Aa]s\s*$")
+
+# Attorney-cell text nodes that are pure boilerplate, never a name -- see
+# _queue_attorney's docstring.
+_ATTORNEY_LABEL_ONLY = frozenset({"Retained", "Attorney", "Attorneys"})
+
+# The case-caption heading ("Estate of: <decedent name>") -- see
+# _queue_case_caption's docstring for why this is a SEPARATE PII surface from the
+# PIr0/PIr1 role-header rows the rest of this module walks.
+_ESTATE_CAPTION_LABEL_RE = re.compile(r"^\s*Estate of:\s*")
 
 
-def _queue_address(text: str, replacements: list[tuple[str, str]]) -> None:
-    stripped = text.strip()
-    if not stripped or _CONFIDENTIAL_MARKER in stripped:
-        # Empty/whitespace-only: a true absence is real data (D-16), leave untouched.
-        # Confidential marker: a court redaction, not PII -- the parser's confidential
-        # branch must still fire against the anonymized fixture.
-        return
-    replacements.append((stripped, _fake_address_for(stripped)))
+def _queue_name(tag, replacements: list[tuple[str, str]]) -> None:
+    """Queue a same-shape synthetic replacement for every non-empty text node
+    inside a name-bearing element (a role/name `<th>`, or an attorney `<td>`
+    calling in for its own name-shaped node).
+
+    **Operates per text node, never on the element's merged `get_text()`
+    value.** A name split across an embedded tag -- e.g. a `<br>` physically
+    separating a primary name from an "Also Known As <alias>" line, confirmed
+    present in real captured portal data (Plan 07's live capture) -- produces a
+    merged string that is NOT a contiguous span of the raw HTML. A literal
+    `str.replace` against that merged string silently finds nothing and leaves
+    the real name sitting on the page untouched -- exactly the kind of failure
+    D-23 exists to make structurally impossible. Each `bs4.NavigableString`, by
+    construction, always IS such a contiguous span, so per-node replacement
+    always finds something to replace.
+
+    `fake_name_for` already handles an "Also Known As" suffix correctly when it
+    shares a single text node with the primary name (the common, single-line
+    case `test_anonymizer.py::test_shape_preservation` exercises) -- this
+    function does not change that path. It only adds coverage for the
+    multi-node case by skipping a text node that is the AKA connector alone.
+    """
+    for node in tag.find_all(string=True):
+        stripped = str(node).strip()
+        if not stripped or _AKA_LABEL_ONLY_RE.match(stripped):
+            continue
+        replacements.append((stripped, fake_name_for(stripped)))
+
+
+def _queue_address(tag, replacements: list[tuple[str, str]]) -> None:
+    """Per-text-node address replacement -- see `_queue_name`'s docstring for the
+    general "merged get_text() is not a raw-HTML-contiguous span" reasoning.
+
+    A real address cell frequently splits street and city/state/zip across an
+    embedded `<br>` (measured against live captures, Plan 07's capture run);
+    each non-empty text node gets its own independently-computed synthetic
+    replacement, so both lines are scrubbed regardless of how many nodes the
+    cell's markup happens to split the value across.
+    """
+    for node in tag.find_all(string=True):
+        stripped = str(node).strip()
+        if not stripped or _CONFIDENTIAL_MARKER in stripped:
+            # Empty/whitespace-only: a true absence is real data (D-16), leave
+            # untouched. Confidential marker: a court redaction, not PII -- the
+            # parser's confidential branch must still fire against the
+            # anonymized fixture.
+            continue
+        replacements.append((stripped, _fake_address_for(stripped)))
 
 
 def _queue_dates(text: str, replacements: list[tuple[str, str]]) -> None:
@@ -202,16 +265,76 @@ def _queue_dates(text: str, replacements: list[tuple[str, str]]) -> None:
         replacements.append((real_date, fake_date_for(real_date)))
 
 
-def _queue_attorney(text: str, replacements: list[tuple[str, str]]) -> None:
-    lines = [line.strip() for line in text.split("\n") if line.strip()]
-    if lines:
-        atty_name = lines[0]
-        if atty_name and not _DATE_LABEL_RE.search(atty_name):
-            replacements.append((atty_name, _fake_primary_name(atty_name)))
-    phone_match = _PHONE_RE.search(text)
-    if phone_match:
-        real_phone = phone_match.group(0)
-        replacements.append((real_phone, pools.pick(pools.PHONES, real_phone)))
+def _queue_attorney(tag, replacements: list[tuple[str, str]]) -> None:
+    """Per-text-node attorney-cell replacement -- see `_queue_name`'s docstring
+    for the general reasoning.
+
+    A real attorney cell typically renders as several `<br>`-separated lines
+    (name, retention status, phone). Every phone-shaped run in every node is
+    replaced with a pooled fictional number (this already worked correctly
+    even before this fix, since a phone number's own digits are never split by
+    an embedded tag). The first node whose text is not pure boilerplate
+    (`Retained`/`Attorney`/`Attorneys`) and is not itself a DOD/DOB label is
+    treated as the attorney's name and replaced with a synthetic one --
+    matching the single-node case's existing, already-tested behavior exactly
+    when the whole cell is one text node, and extending it correctly when the
+    cell is split across several.
+    """
+    named = False
+    for node in tag.find_all(string=True):
+        stripped = str(node).strip()
+        if not stripped:
+            continue
+        for phone_match in _PHONE_RE.finditer(stripped):
+            real_phone = phone_match.group(0)
+            replacements.append((real_phone, pools.pick(pools.PHONES, real_phone)))
+        remainder = _PHONE_RE.sub("", stripped).strip()
+        if not remainder or remainder in _ATTORNEY_LABEL_ONLY:
+            continue
+        if not named and not _DATE_LABEL_RE.search(stripped):
+            replacements.append((stripped, _fake_primary_name(stripped)))
+            named = True
+
+
+def _queue_case_caption(soup, replacements: list[tuple[str, str]]) -> None:
+    """Queue a same-shape synthetic replacement for the case-caption heading
+    (`Estate of: <decedent name>`) -- a party name that lives OUTSIDE the
+    `PIr0`/`PIr1` role-header rows every other function in this module walks.
+
+    **Confirmed present, and confirmed entirely unscrubbed before this fix, on
+    every real captured probate detail page** (Plan 07's live capture run --
+    11/11 fixtures had it). This is not a variant of the earlier `<br>`-merge
+    bug; it is a second PII surface the role-header traversal never visits at
+    all, because the caption sits in the page's title area, not inside a
+    `PIr0`-anchored table row. D-23's guarantee only holds if every surface is
+    covered, so this function is called unconditionally by `_collect_replacements`
+    rather than folded into the role-header loop.
+
+    The literal `"Estate of: "` label is left untouched (it is boilerplate, not
+    PII); only the name portion is replaced. Operates per text node -- for the
+    same "merged get_text() may not be a raw-HTML-contiguous span" reason
+    `_queue_name` documents -- so a caption whose AKA suffix is split across an
+    embedded tag is still fully covered, not just the common single-node case.
+    """
+    for text_node in soup.find_all(string=_ESTATE_CAPTION_LABEL_RE):
+        raw = str(text_node)
+        label_match = _ESTATE_CAPTION_LABEL_RE.match(raw)
+        if label_match is None:
+            continue
+        remainder_stripped = raw[label_match.end() :].strip()
+        if remainder_stripped and not _AKA_LABEL_ONLY_RE.match(remainder_stripped):
+            replacements.append((remainder_stripped, fake_name_for(remainder_stripped)))
+
+        parent = text_node.parent
+        if parent is None:
+            continue
+        for node in parent.find_all(string=True):
+            if node is text_node:
+                continue
+            stripped = str(node).strip()
+            if not stripped or _AKA_LABEL_ONLY_RE.match(stripped):
+                continue
+            replacements.append((stripped, fake_name_for(stripped)))
 
 
 def _collect_replacements(html: str) -> list[tuple[str, str]]:
@@ -225,12 +348,14 @@ def _collect_replacements(html: str) -> list[tuple[str, str]]:
     soup = BeautifulSoup(html, "lxml")
     replacements: list[tuple[str, str]] = []
 
+    _queue_case_caption(soup, replacements)
+
     for role_header in soup.select(_ROLE_SELECTOR):
         role_id = role_header.get("id") or ""
         name_id = role_id.replace("PIr0", "PIr1")
         name_header = soup.find(id=name_id)
         if name_header is not None:
-            _queue_name(name_header.get_text(), replacements)
+            _queue_name(name_header, replacements)
 
         parent_row = role_header.find_parent("tr")
         if parent_row is None:
@@ -246,14 +371,14 @@ def _collect_replacements(html: str) -> list[tuple[str, str]]:
             elif _PHONE_RE.search(stripped_cell) or "Retained" in stripped_cell or (
                 "Attorney" in stripped_cell
             ):
-                _queue_attorney(cell_text, replacements)
+                _queue_attorney(cell, replacements)
 
         next_row = parent_row.find_next_sibling("tr")
         if next_row is not None:
             for addr_cell in next_row.find_all("td"):
                 addr_text = addr_cell.get_text()
                 if addr_text.strip():
-                    _queue_address(addr_text, replacements)
+                    _queue_address(addr_cell, replacements)
                     break
 
     return replacements

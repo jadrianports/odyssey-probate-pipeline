@@ -48,6 +48,27 @@ _DATE_LABEL_RE = re.compile(r"(?:DOD|DOB):\s*(\d{2}/\d{2}/\d{4})")
 
 _AKA_SPLIT_RE = re.compile(r"\s+[Aa]lso\s+[Kk]nown\s+[Aa]s\b")
 
+# The case-caption heading ("Estate of: <decedent name>") -- a name-bearing surface
+# OUTSIDE the th.ssTableHeader[id^='PIr1'] role-header rows _scan_names below walks.
+# Measured (Plan 07's live capture): present, and unscrubbed before anonymizer.py's
+# matching fix, on every real captured probate detail page. Scanned here too (not
+# just fixed in anonymizer.py) so this surface has the same two independent D-23
+# layers as every other PII field -- a scanner that only re-checked what the
+# anonymizer already claims to cover would be defense in depth in name only.
+_ESTATE_CAPTION_RE = re.compile(r"Estate of:\s*([^<\n]+)")
+
+# Two non-phone contexts where a 7/10-digit phone-CANDIDATE match is structural, not
+# PII (D-20 explicitly keeps CaseIDs and case numbers -- neither carries personal
+# detail). Measured against real captured detail pages (Plan 07's live capture): every
+# non-reserved-range phone-shaped match that survives anonymization falls into one of
+# these two categories -- a `CaseID=NNNNNNN` cross-reference in a related-case href, or
+# the portal's own `YYYY-NNNNNNN` cause-number format -- never an actual undetected
+# attorney phone number. Neither of the two patterns synthetic fixtures (Plan 03/04)
+# ever exercised, since a hand-authored fixture had no reason to include a
+# cross-reference link or a full cause-number string.
+_CASE_ID_QUERY_RE = re.compile(r"CaseID=$")
+_CAUSE_NUMBER_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}-$")
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -69,6 +90,7 @@ def scan_text(text: str, source: str = "<text>") -> list[Finding]:
     findings: list[Finding] = []
     findings.extend(_scan_phones(text, source))
     findings.extend(_scan_names(text, source))
+    findings.extend(_scan_case_caption(text, source))
     findings.extend(_scan_addresses(text, source))
     findings.extend(_scan_dates(text, source))
     return findings
@@ -146,6 +168,16 @@ def _is_reserved_fictional_phone(matched: str) -> bool:
     return False
 
 
+def _is_structural_identifier_context(text: str, start: int) -> bool:
+    """True if the phone-shaped match starting at `start` is immediately preceded by
+    a known non-phone structural-identifier context -- see the module-level comment
+    above `_CASE_ID_QUERY_RE` for what these two contexts are and why they are
+    D-20-permitted rather than PII.
+    """
+    context = text[max(0, start - 12) : start]
+    return bool(_CASE_ID_QUERY_RE.search(context) or _CAUSE_NUMBER_YEAR_RE.search(context))
+
+
 def _scan_phones(text: str, source: str) -> list[Finding]:
     findings = []
     for match in _PHONE_CANDIDATE_RE.finditer(text):
@@ -153,6 +185,8 @@ def _scan_phones(text: str, source: str) -> list[Finding]:
         if len(digits) not in (7, 10):
             continue
         if _is_reserved_fictional_phone(match.group(0)):
+            continue
+        if _is_structural_identifier_context(text, match.start()):
             continue
         findings.append(
             Finding(
@@ -206,6 +240,30 @@ def _scan_names(text: str, source: str) -> list[Finding]:
                 line=_line_number(text, start),
                 pattern="name",
                 span=(start, end),
+            )
+        )
+    return findings
+
+
+def _scan_case_caption(text: str, source: str) -> list[Finding]:
+    """Scan the `Estate of: <decedent name>` case-caption heading -- see the
+    module-level comment above `_ESTATE_CAPTION_RE` for why this is checked
+    separately from `_scan_names`.
+    """
+    findings = []
+    pool_words = _name_pool_words()
+    for match in _ESTATE_CAPTION_RE.finditer(text):
+        raw = match.group(1).strip()
+        if not raw:
+            continue
+        if _name_is_synthetic(raw, pool_words):
+            continue
+        findings.append(
+            Finding(
+                file=source,
+                line=_line_number(text, match.start(1)),
+                pattern="case-caption-name",
+                span=(match.start(1), match.end(1)),
             )
         )
     return findings
