@@ -549,4 +549,16 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # `python -m src.bench.runner` loads this file twice under two different
+    # module names: once as `__main__` (defining a *second*, distinct
+    # `NotMeasured` class), and again -- lazily, inside `main()` -- as
+    # `src.bench.runner` when `report.py`/`images.py` import from it.
+    # `isinstance(value, NotMeasured)` in `report.py` would then compare
+    # against the WRONG class object and silently fail. Importing `main`
+    # via its proper dotted path here forces every module involved to share
+    # the single canonical `src.bench.runner` module (and its one
+    # `NotMeasured` class), rather than running application logic directly
+    # inside the ephemeral `__main__` module.
+    from src.bench.runner import main as _main
+
+    raise SystemExit(_main())
