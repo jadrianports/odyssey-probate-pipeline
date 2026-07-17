@@ -14,32 +14,6 @@ reimplementation reading from the normalized `cases`/`parties` schema via
 the `crm_export` pivot. A divergence between the Phase 1 parser path and
 legacy's own extraction surfaces here as a failing test, not a shared blind
 spot.
-
-CURRENT STATUS -- xfail (strict), not skip: the golden test DID its job. It
-caught two real, pre-existing bugs in the Phase 1 BeautifulSoup parser
-(`src/sources/odyssey/parser.py`, out of this plan's `files_modified`
-scope) that legacy's Playwright `inner_text()` never had, PLUS one policy
-interaction between DATA-08 and DATA-09 in this specific anonymized fixture
-set. See `.planning/phases/02-.../deferred-items.md` and
-`02-07-SUMMARY.md` for full root-cause analysis. Left `strict=True`
-deliberately: the moment the upstream parser bug is fixed this becomes an
-XPASS failure, forcing whoever fixes it to notice and remove this marker
-rather than an already-fixed bug silently going unnoticed.
-
-1. `.get_text()`/`.get_text(strip=True)` calls in `_extract_address` and
-   `_extract_parties` join adjacent text fragments with NO separator, so a
-   `<br />` tag boundary inside an address cell, or an `<i>Also Known
-   As</i>` tag inside a name cell, collapses to nothing instead of the
-   space/comma legacy's Playwright `inner_text()` renders there. 9/11 rows
-   lose a comma inside a concatenated address; 3/11 rows retain an
-   un-stripped "Also Known As ..." suffix in the name.
-2. `harden_cell(is_zip_field=True)` (correctly, per DATA-09) prefixes an
-   apostrophe on the two anonymization-pool ZIPs that carry a leading zero
-   (`06510`, `08540` -- `src/anonymize/pools.py::ZIPS`), which legacy never
-   escapes. D-04 assumed "real Montgomery data is 77xxx ZIPs ... zero cells
-   fire on real/anonymized fixtures" -- true for real Montgomery data, but
-   this specific anonymization pool includes non-Montgomery ZIPs for
-   diversity, so that assumption doesn't hold for 2/11 rows here.
 """
 
 from __future__ import annotations
@@ -81,18 +55,6 @@ def _first_differing_line(actual: str, expected: str) -> str:
     return "byte content differs but no differing line was found (line-ending mismatch?)"
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Blocked by two pre-existing Phase 1 parser bugs (get_text() calls "
-        "missing a separator, dropping a comma/space at <br>/<i> tag "
-        "boundaries -- see module docstring and deferred-items.md) plus one "
-        "DATA-08/DATA-09 policy interaction on two leading-zero anonymized "
-        "ZIPs. Not an src/export/ bug -- csv_writer.py's row-building was "
-        "manually verified to differ from the golden ONLY on the exact "
-        "cells those two upstream issues touch."
-    ),
-    strict=True,
-)
 def test_exported_csv_is_byte_identical_to_golden(pg_pool, db, tmp_path):
     ingest_fixtures(pg_pool, engine="replay")
     assert refresh_crm_export(pg_pool) is True
