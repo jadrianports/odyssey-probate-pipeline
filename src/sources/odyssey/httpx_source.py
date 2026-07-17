@@ -3,7 +3,8 @@
 Ports the spike-proven flow (`.planning/spikes/spike_httpx.py`, measured 200
 rows / 138 probate / 3.87s, zero browser) into a real module: session
 establishment via the Login.aspx bounce, the node-select POST, the
-VIEWSTATE-echoing Date-Filed search POST, and case-detail fetch.
+VIEWSTATE-echoing Date-Filed search POST, pagination, reactive session
+renewal, and case-detail fetch.
 
 **One `httpx.Client` per instance, created once at construction and reused
 for that instance's lifetime — this is the single most consequential design
@@ -22,16 +23,39 @@ A design that shares one client across worker threads would measure no gain
 and wrongly conclude the portal itself is slow. Phase 3's worker pool
 (QUEUE-05) must create one `HttpxOdysseySource` instance per worker thread;
 nothing in this module holds shared client state that would undermine that.
+
+**Pagination (TRAN-04) implements what `01-RECON.md` measured, not what
+RESEARCH.md hypothesized.** The Date-Filed search does not paginate via a
+WebForms pager at all — it hard-caps at 200 rows and serves a truncation
+warning instead (see `src/sources/odyssey/pager.py`'s module docstring for
+the full measured evidence). `collect_all_pages` therefore chunks the date
+range against that signal; `fetch_next_page`/`find_next_page` retain a
+generic WebForms-pager fallback that is defensive, not the primary
+mechanism, and will always return `None` for this search type.
+
+**Reactive session renewal (TRAN-06, D-28).** `AuthExpiredError` is the only
+trigger for re-authentication — nothing in this module runs ahead of time on
+its own clock, because a time-based renewal assumes absolute TTL semantics
+and would discard warm sessions under sliding ones (`01-RECON.md` § Session
+TTL was deliberately left unmeasured this run; the reactive design does not
+depend on the answer). A fetch that hits the auth-expired signal
+re-establishes the session, refreshes the node-select page if one had been
+selected, and retries the same request exactly once — see
+`_with_reauth_retry`/`_reauth`.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import TypeVar
 
 import httpx
 from bs4 import BeautifulSoup
+from tenacity import Retrying, RetryCallState, retry_if_exception_type, stop_after_attempt
 
-from src.common.dates import parse_court_date
+from src.common.dates import CHICAGO, parse_court_date
 from src.common.logging import get_logger, log_failure
 from src.sources.odyssey.config import OdysseyConfig
 from src.sources.odyssey.errors import (
@@ -42,7 +66,16 @@ from src.sources.odyssey.errors import (
     classify_response,
 )
 from src.sources.odyssey.forms import serialize_form
+from src.sources.odyssey.pager import PaginationLoopError, find_next_page, is_truncated
 from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC, InProcessTokenBucket, RateLimiter
+
+_T = TypeVar("_T")
+
+# T-01-05: a chunk-narrowing recursion or a WebForms pager-follow loop must
+# never grow unbounded against a public server. 30 chunks covers even a
+# pathological every-other-day-over-11-years split many times over; hitting
+# it means something is genuinely wrong, not merely a wide date range.
+_MAX_PAGINATION_DEPTH = 30
 
 BASE = "https://odyssey.mctx.org"
 SEARCH = f"{BASE}/County/Search.aspx?ID=200"
@@ -57,6 +90,26 @@ NODE = {
 }
 
 _CASE_ID_PATTERN = re.compile(r"^\d+$")
+_DATE_FORMAT = "%m/%d/%Y"
+
+
+def _split_date_range(date_from: str, date_to: str) -> tuple[str, str]:
+    """Split an inclusive `[date_from, date_to]` range at its midpoint into
+    two non-overlapping, gap-free halves: `(first_half_end, second_half_start)`.
+
+    Both `DateFiledOnAfter`/`DateFiledOnBefore` are inclusive of their
+    boundary day (`01-RECON.md` § Date-Boundary Inclusivity), so the split
+    must land on adjacent days — `second_half_start` is exactly
+    `first_half_end + 1 day` — or the recursive chunking in
+    `HttpxOdysseySource._collect_range` would either double-count or skip a
+    filing day. Caller guarantees `date_from != date_to`.
+    """
+    start = datetime.strptime(date_from, _DATE_FORMAT).replace(tzinfo=CHICAGO)
+    end = datetime.strptime(date_to, _DATE_FORMAT).replace(tzinfo=CHICAGO)
+    midpoint_days = (end - start).days // 2
+    first_half_end = start + timedelta(days=midpoint_days)
+    second_half_start = first_half_end + timedelta(days=1)
+    return first_half_end.strftime(_DATE_FORMAT), second_half_start.strftime(_DATE_FORMAT)
 
 _SESSION_COOKIE_NAMES = ("ASP.NET_SessionId", ".ASPXFORMSPUBLICACCESS")
 
@@ -183,6 +236,66 @@ class HttpxOdysseySource:
         if not self._session_established:
             self.new_session()
 
+    # -- reactive re-auth with in-flight retry (TRAN-06, D-28) -------------
+
+    def _reauth(self, retry_state: RetryCallState) -> None:
+        """Re-establish this instance's session, refresh the node-select
+        page if one had been selected, and log the event without ever
+        leaking a session id (T-01-01).
+
+        Called only by `_with_reauth_retry`'s `before_sleep` hook — i.e.
+        only in reaction to a caught `AuthExpiredError` — never on any
+        clock- or interval-driven trigger (D-28 explicitly rejects renewing
+        ahead of an actual failure: that approach assumes absolute TTL
+        semantics and would discard warm sessions under sliding ones;
+        reactive is correct under both, which is why it was chosen over
+        guessing at `01-RECON.md`'s unmeasured TTL kind).
+
+        Refreshing the node-select page matters even though `fetch_detail`
+        never needs it: the search POST echoes hidden fields (including
+        `__VIEWSTATE`) from *that specific* node-select response, and a new
+        session's VIEWSTATE will not validate against an old session's
+        node-select page. Skipped when no node-select had happened yet —
+        forcing one for a pure detail-fetch retry would be an unrequested
+        extra request against a public server.
+        """
+        outcome = retry_state.outcome
+        exc = outcome.exception() if outcome is not None else None
+        case_id = getattr(exc, "case_id", None)
+        self._logger.warning(
+            "session re-authenticated",
+            extra={"trigger": "auth-expired", "case_id": case_id},
+        )
+        had_node_selected = self._node_soup is not None
+        self._session_established = False
+        self._node_soup = None
+        self.new_session()
+        if had_node_selected:
+            self._select_node()
+
+    def _with_reauth_retry(self, fn: Callable[[], _T]) -> _T:
+        """Call `fn`, catching `AuthExpiredError` once: re-authenticate via
+        `_reauth` and retry `fn` exactly one more time.
+
+        `stop_after_attempt(2)` + `reraise=True` is the whole contract: a
+        second consecutive `AuthExpiredError` after a fresh re-auth means
+        something other than a TTL expiry is happening, and retrying
+        forever would hammer a public server with a request that will never
+        succeed — the original `AuthExpiredError` is raised, not wrapped in
+        a `RetryError`. Composed with `tenacity` (CLAUDE.md-mandated)
+        rather than a hand-rolled loop — RESEARCH.md's Don't Hand-Roll notes
+        that hand-rolled retry loops miss jitter and retry non-idempotent
+        operations by accident; every fetch this wraps (search, detail) is
+        an idempotent GET/read POST.
+        """
+        retrying = Retrying(
+            retry=retry_if_exception_type(AuthExpiredError),
+            stop=stop_after_attempt(2),
+            before_sleep=self._reauth,
+            reraise=True,
+        )
+        return retrying(fn)
+
     # -- node select (TRAN-02) --------------------------------------------
 
     def _select_node(self) -> None:
@@ -222,12 +335,21 @@ class HttpxOdysseySource:
         Validates both dates via `parse_court_date` before any request is
         issued — a malformed date reaching the portal would produce a
         confusing response the D-27 error taxonomy would then misclassify.
+        Wrapped in `_with_reauth_retry` (TRAN-06): an auth-expired signal on
+        either the node-select POST or the search POST itself re-authenticates
+        and retries this whole method body once, re-selecting the node fresh
+        so the retried search POST echoes a VIEWSTATE that matches the new
+        session.
         """
         parse_court_date(date_from)
         parse_court_date(date_to)
+        self._ensure_session()
+        return self._with_reauth_retry(lambda: self._fetch_search_once(date_from, date_to))
 
-        self._ensure_node_selected()
-        assert self._node_soup is not None  # guaranteed by _ensure_node_selected
+    def _fetch_search_once(self, date_from: str, date_to: str) -> str:
+        if self._node_soup is None:
+            self._select_node()
+        assert self._node_soup is not None  # guaranteed by the check above
 
         form = serialize_form(self._node_soup)
         form.update(NODE)
@@ -249,21 +371,97 @@ class HttpxOdysseySource:
         )
         return response.text
 
-    # -- pagination (deferred to Plan 10) ------------------------------------
+    # -- pagination (TRAN-04) -------------------------------------------------
 
     def fetch_next_page(self, current_html: str) -> str | None:
-        """Not implemented in this plan.
+        """Fetch the next results page given the current page's HTML, or
+        `None` when `find_next_page` finds no pager Next link.
 
-        No spike in this phase exercised a multi-page result set, and
-        RESEARCH.md rates the `__doPostBack` prior as LOW confidence and
-        portal-unconfirmed. Plan 06's live recon settles the pager's request
-        shape; Plan 10 implements against the confirmed answer.
+        `01-RECON.md` confirms the Date-Filed search never presents one, so
+        this returns `None` in every production call for this phase — see
+        `src/sources/odyssey/pager.py`'s module docstring. Retained as the
+        generic WebForms-pager mechanism (defensive, portal-agnostic) rather
+        than removed, per the `OdysseySource` Protocol's declared seam.
         """
-        raise NotImplementedError(
-            "fetch_next_page is not implemented in Phase 1 Plan 2 — pagination "
-            "mechanics are portal-unconfirmed. See Plan 06's live recon and "
-            "Plan 10's implementation."
+        next_page = find_next_page(current_html)
+        if next_page is None:
+            return None
+        soup = BeautifulSoup(current_html, "lxml")
+        form = serialize_form(soup)
+        form["__EVENTTARGET"] = next_page.event_target
+        form["__EVENTARGUMENT"] = next_page.event_argument
+        response = self._do_request(
+            "POST", SEARCH, data=form, headers={"Referer": SEARCH}, expect_search_form=True
         )
+        return response.text
+
+    def collect_all_pages(self, date_from: str, date_to: str) -> list[str]:
+        """Collect every result page's HTML for a Date-Filed search range.
+
+        `01-RECON.md` § Pagination Mechanics: this search type has no
+        WebForms pager — a result set wider than the portal's 200-row
+        display cap serves the literal truncation warning instead of a
+        pager. The actual TRAN-04 mechanism is therefore date-range
+        chunking against `is_truncated`, not pager-following: a truncated
+        chunk is split at its midpoint into two non-overlapping,
+        gap-free sub-ranges (both `DateFiledOnAfter`/`DateFiledOnBefore`
+        are inclusive per `01-RECON.md` § Date-Boundary Inclusivity, so the
+        split must not double-count or skip the midpoint day) and each half
+        is collected recursively. A chunk that is still truncated at a
+        single day's width cannot be narrowed further and raises
+        `PaginationLoopError` rather than looping forever (T-01-05).
+
+        A result set exactly filling the cap with no truncation warning, a
+        zero-result search, and a single-page-under-cap search all return
+        exactly one page and issue zero extra pagination requests — no
+        phantom next-page request is ever made speculatively.
+        """
+        pages: list[str] = []
+        self._collect_range(date_from, date_to, pages, depth=0)
+        return pages
+
+    def _collect_range(self, date_from: str, date_to: str, pages: list[str], depth: int) -> None:
+        if depth > _MAX_PAGINATION_DEPTH:
+            raise PaginationLoopError(
+                f"date-range narrowing exceeded {_MAX_PAGINATION_DEPTH} chunks "
+                f"without clearing the truncation cap ({date_from}..{date_to})"
+            )
+        html = self.fetch_search(date_from, date_to)
+        if is_truncated(html):
+            if date_from == date_to:
+                raise PaginationLoopError(
+                    f"cannot narrow further: {date_from} alone exceeds the display cap"
+                )
+            first_half_end, second_half_start = _split_date_range(date_from, date_to)
+            self._collect_range(date_from, first_half_end, pages, depth + 1)
+            self._collect_range(second_half_start, date_to, pages, depth + 1)
+            return
+        pages.append(html)
+        self._follow_generic_pager(html, pages)
+
+    def _follow_generic_pager(self, first_page_html: str, pages: list[str]) -> None:
+        """Follow a genuine WebForms pager, if one is ever present.
+
+        Defensive-only for the search type this phase covers (never
+        exercised in production per `01-RECON.md`); guards against a
+        non-terminating pager by raising `PaginationLoopError` when a
+        next-page response equals the page that produced it.
+        """
+        current = first_page_html
+        seen = {current}
+        while True:
+            next_page = find_next_page(current)
+            if next_page is None:
+                return
+            next_html = self.fetch_next_page(current)
+            if next_html is None or next_html in seen:
+                raise PaginationLoopError(
+                    "pager's next-page response repeated a page already seen — "
+                    "refusing to loop forever"
+                )
+            seen.add(next_html)
+            pages.append(next_html)
+            current = next_html
 
     # -- detail fetch (fetch half of TRAN-05) --------------------------------
 
@@ -272,13 +470,19 @@ class HttpxOdysseySource:
 
         `case_id` must match `^\\d+$` before URL interpolation (T-01-04) —
         validated before any request is issued, raising a typed error and
-        touching the network zero times on failure.
+        touching the network zero times on failure. Wrapped in
+        `_with_reauth_retry` (TRAN-06): a Login-bounce response
+        re-authenticates and retries this same detail fetch once — the work
+        item is never lost.
         """
         if not _CASE_ID_PATTERN.match(case_id):
             err = OdysseyError(f"invalid case_id (must match ^\\d+$): {case_id!r}", case_id=case_id)
             log_failure(self._logger, err)
             raise err
         self._ensure_session()
+        return self._with_reauth_retry(lambda: self._fetch_detail_once(case_id))
+
+    def _fetch_detail_once(self, case_id: str) -> str:
         url = f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"
         response = self._do_request("GET", url, case_id=case_id)
         return response.text
