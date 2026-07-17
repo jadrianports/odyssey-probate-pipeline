@@ -142,10 +142,39 @@ def test_scan_path_walks_html_files_and_is_deterministic(tmp_path: Path):
     assert not any(f.file.endswith("b.html") for f in first)
 
 
-def test_scan_path_empty_fixture_tree_yields_no_findings():
+def test_scan_path_over_committed_fixture_tree_yields_no_findings():
+    """Every .html committed under tests/fixtures/ must survive the scan clean.
+
+    This is the gate that keeps a public repo publishable, so it is deliberately
+    tree-wide rather than scoped to one directory: a fixture added later is caught
+    here without anyone remembering to extend a list.
+    """
     fixtures_dir = Path(__file__).parent / "fixtures"
     findings = scan_path(fixtures_dir)
-    assert findings == []
+    assert findings == [], f"committed fixtures tripped the PII scan: {findings}"
+
+
+def test_entity_encoded_address_span_locates_the_address_not_the_file_head():
+    """A finding's span must point at the bytes that tripped the scan.
+
+    `Finding` carries no matched value by design, so the span is the reviewer's
+    only pointer -- and real portal HTML is dense with `&nbsp;`. `get_text()`
+    resolves that to `\\xa0`, so an exact source lookup misses; the span must fall
+    back to a whitespace-flexible match rather than silently blaming offset 0.
+    """
+    address = "4471&nbsp;Larkspur Hollow Dr, Pinehaven, TX 77384"
+    html = NAME_CELL_TEMPLATE.format(
+        # A pooled name so only the address trips, isolating what is asserted.
+        name="ASHWORTH, AUGUSTINE",
+        gender_dod="",
+        attorney="",
+        address=address,
+    )
+    findings = [f for f in scan_text(html) if f.pattern == "street-address"]
+    assert len(findings) == 1
+    start, end = findings[0].span
+    assert start > 0, "span fell back to the file head instead of locating the address"
+    assert html[start:end] == address
 
 
 def test_finding_is_a_frozen_dataclass_without_a_value_field():

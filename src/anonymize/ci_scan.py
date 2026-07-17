@@ -114,6 +114,29 @@ def _line_number(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
+def _locate_span(text: str, raw: str) -> tuple[int, int]:
+    """Locate `raw` within the *source* `text`, as a `(start, end)` offset pair.
+
+    `Tag.get_text()` resolves entities (`&nbsp;` -> `\\xa0`) and collapses nothing,
+    while callers strip -- so an extracted value frequently does not appear verbatim
+    in the source, and a plain `str.find` returns -1. A `Finding` deliberately
+    carries no matched value, so its span is the reviewer's only pointer to what
+    tripped the scan; reporting offset 0 on a failed lookup silently blames the top
+    of the file. Retry with a whitespace-flexible pattern, and admit `(-1, -1)`
+    rather than invent a location.
+    """
+    pos = text.find(raw)
+    if pos != -1:
+        return pos, pos + len(raw)
+    parts = [re.escape(part) for part in raw.split()]
+    if parts:
+        separator = r"(?:\s|&nbsp;|&#160;|&#xa0;)+"
+        match = re.search(separator.join(parts), text, re.IGNORECASE)
+        if match:
+            return match.start(), match.end()
+    return -1, -1
+
+
 def _is_reserved_fictional_phone(matched: str) -> bool:
     digits = re.sub(r"\D", "", matched)
     if len(digits) == 7:
@@ -176,13 +199,13 @@ def _scan_names(text: str, source: str) -> list[Finding]:
             continue
         if _name_is_synthetic(raw, pool_words):
             continue
-        pos = text.find(raw)
+        start, end = _locate_span(text, raw)
         findings.append(
             Finding(
                 file=source,
-                line=_line_number(text, pos),
+                line=_line_number(text, start),
                 pattern="name",
-                span=(max(pos, 0), max(pos, 0) + len(raw)),
+                span=(start, end),
             )
         )
     return findings
@@ -209,13 +232,13 @@ def _scan_addresses(text: str, source: str) -> list[Finding]:
                 continue
             if _address_is_synthetic(raw):
                 break
-            pos = text.find(raw)
+            start, end = _locate_span(text, raw)
             findings.append(
                 Finding(
                     file=source,
-                    line=_line_number(text, pos),
+                    line=_line_number(text, start),
                     pattern="street-address",
-                    span=(max(pos, 0), max(pos, 0) + len(raw)),
+                    span=(start, end),
                 )
             )
             break
