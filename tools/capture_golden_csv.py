@@ -23,12 +23,30 @@ Re-running reproduces the committed golden byte-for-byte, because the
 "Date Pulled" column below is pinned to a fixed constant rather than
 `datetime.now()` (02-RESEARCH.md Pitfall 5). Plan 07's golden test must pin
 the SAME `DATE_PULLED` value.
+
+Plan 07 correction: `case_info["case_number"]` used to be left as `""` for
+every fixture (legacy's `_extract_case_detail` just echoes back whatever
+`case_info` was handed -- montgomery_probate_odyssey_mctx_org.py:511 --  it
+never derives a case number from the page itself), so column 0 of the golden
+came out blank in every row. That was a harness gap, not a faithful legacy
+output: `_export_csv` writes `case_number` verbatim as CSV column 0
+(`:1255-1256`), and legacy's real flat schema always had a populated
+`case_number` by the time a case reached export. `src/data/ingest.py`
+(Plan 06) hit the same gap for the *real* ingest path and fixed it by
+extracting the case number straight from the CaseDetail page's own
+"Case No. <span>...</span>" header. This harness now does the SAME
+extraction, byte-for-byte identical regex, so the golden's Case Number
+column agrees with what the shipped exporter (reading `case_number` off the
+`crm_export` MV, itself populated by that same `src/data/ingest.py`
+extraction) will produce. This is the ONLY change to legacy's row-building --
+`_export_csv`'s own logic is still driven completely unmodified.
 """
 
 from __future__ import annotations
 
 import csv
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -41,6 +59,22 @@ from montgomery_probate_odyssey_mctx_org import (  # noqa: E402 (path insert mus
     OdysseyProbateApp,
     OdysseyProbatePipeline,
 )
+
+# Identical to src/data/ingest.py's `_CASE_NUMBER_RE` -- the CaseDetail page's
+# own case-number header. Kept as a literal duplicate (not an import) so this
+# harness's only src/ dependency stays zero, per the module docstring above.
+_CASE_NUMBER_RE = re.compile(r"Case No\.\s*<span[^>]*>([^<]+)</span>")
+
+
+def _extract_case_number(html: str) -> str:
+    """Pull the `26-NNNNN-P`-shaped case number from the CaseDetail page header.
+
+    Mirrors `src/data/ingest.py::_extract_case_number` exactly -- same regex,
+    same "" fallback -- so the golden and the shipped ingest path agree on
+    every case number byte-for-byte.
+    """
+    match = _CASE_NUMBER_RE.search(html)
+    return match.group(1).strip() if match else ""
 
 HAPPY_PATH_DIR = REPO_ROOT / "tests" / "fixtures" / "happy_path"
 GOLDEN_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "crm_export_golden.csv"
@@ -87,9 +121,10 @@ def _extract_raw_cases() -> list[dict]:
             for html_path in sorted(HAPPY_PATH_DIR.glob("detail_*.html")):
                 sidecar = json.loads(html_path.with_suffix(".json").read_text(encoding="utf-8"))
                 case_id = sidecar["semantic_key"]["fields"]["CaseID"]
+                html_text = html_path.read_text(encoding="utf-8")
                 page.goto(html_path.resolve().as_uri())
                 case_info = {
-                    "case_number": "",
+                    "case_number": _extract_case_number(html_text),
                     "case_id": case_id,
                     "url": sidecar["request_url"],
                     "filing_date": "",
