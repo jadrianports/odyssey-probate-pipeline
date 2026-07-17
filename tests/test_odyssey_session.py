@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from src.sources.odyssey.errors import OdysseyError, ParserDriftError
-from src.sources.odyssey.httpx_source import BASE, SEARCH, HttpxOdysseySource
+from src.sources.odyssey.httpx_source import SEARCH, HttpxOdysseySource
 
 SESSION_LANDING_HTML = "<html><body>Montgomery County District Clerk</body></html>"
 
