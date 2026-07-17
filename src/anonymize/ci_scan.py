@@ -1,0 +1,254 @@
+"""CI PII pattern scan (FIX-03) -- D-23's second, defense-in-depth layer.
+
+**This is defense in depth, not the primary control.** CI runs *after* `git commit`, so
+by the time this scan sees a fixture it is already sitting in local history, and one
+`git push` publishes it. The scan protects `main`, not history. The primary guarantee is
+D-23 layer 1: the capture path (a later plan) anonymizes in-memory before the first file
+write, so no code path exists that can put an unscrubbed file on disk in the first
+place. Pre-commit hooks were rejected as a third layer -- they are not tracked in git,
+do not survive a fresh clone, and `--no-verify` skips them.
+
+**Positive allowlist by construction, not a blocklist.** The name and street-address
+checks below ask "is every component of this value a known *synthetic* pool entry?"
+rather than "does this match a list of known real values?" -- a blocklist would need
+real names/addresses to compare against, i.e. exactly the PII file this whole design
+exists to avoid ever creating. The phone check is a structural range split instead (the
+555-01xx reserved fictional range vs. everything else), for the same reason: it needs no
+list of real numbers, only a fixed, published, un-real range.
+
+Per RESEARCH.md's Pitfall 3, every pattern here is validated against BOTH a
+known-real-shaped corpus (must fail) and the anonymizer's own synthetic output (must
+pass) -- see tests/test_pii_scan.py. A scan tuned only against real data risks
+false-positive CI failures on the anonymizer's own pool that eventually get suppressed,
+quietly defeating the point.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from bs4 import BeautifulSoup
+
+from src.anonymize import pools
+
+_CONFIDENTIAL_MARKER = "** Confidential Address **"
+
+# Matches a 10-digit (area-code) or 7-digit (local) phone shape -- the legacy attorney-
+# phone regex (montgomery_probate_odyssey_mctx_org.py:650) only covers the 10-digit
+# form; the 7-digit form is added here specifically so the reserved-range exclusion
+# below has something concrete to exclude (pools.PHONES entries are 7-digit).
+_PHONE_CANDIDATE_RE = re.compile(r"\b(?:\d{3}[-.]?)?\d{3}[-.]?\d{4}\b")
+
+# Same DOD/DOB label + MM/DD/YYYY value shape as the legacy regex
+# (montgomery_probate_odyssey_mctx_org.py:638, :748).
+_DATE_LABEL_RE = re.compile(r"(?:DOD|DOB):\s*(\d{2}/\d{2}/\d{4})")
+
+_AKA_SPLIT_RE = re.compile(r"\s+[Aa]lso\s+[Kk]nown\s+[Aa]s\b")
+
+
+@dataclass(frozen=True)
+class Finding:
+    """A suspected real-PII match. Deliberately carries no matched value: a CI log is a
+    public artifact too, and echoing the PII to prove PII was found would republish it.
+    """
+
+    file: str
+    line: int
+    pattern: str
+    span: tuple[int, int]
+
+
+def scan_text(text: str, source: str = "<text>") -> list[Finding]:
+    """Scan `text` for shapes that look like real PII but do not resolve to this
+    module's synthetic pools. Deterministic: identical input always yields an identical,
+    identically-ordered finding list.
+    """
+    findings: list[Finding] = []
+    findings.extend(_scan_phones(text, source))
+    findings.extend(_scan_names(text, source))
+    findings.extend(_scan_addresses(text, source))
+    findings.extend(_scan_dates(text, source))
+    return findings
+
+
+def scan_path(root: Path) -> list[Finding]:
+    """Walk every `.html` file under `root` and aggregate findings, in a stable
+    (sorted-path) order so two runs over the same tree agree exactly.
+    """
+    findings: list[Finding] = []
+    root = Path(root)
+    if not root.exists():
+        return findings
+    for html_file in sorted(root.rglob("*.html")):
+        text = html_file.read_text(encoding="utf-8")
+        findings.extend(scan_text(text, source=str(html_file)))
+    return findings
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python -m src.anonymize.ci_scan <path>` -- exit 0 on a clean tree, non-zero with
+    findings printed to stderr (never the matched value) on a dirty one.
+    """
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        print("usage: python -m src.anonymize.ci_scan <path>", file=sys.stderr)
+        return 2
+    findings = scan_path(Path(args[0]))
+    if findings:
+        for finding in findings:
+            print(
+                f"{finding.file}:{finding.line}: [{finding.pattern}] "
+                f"suspected real PII at offset {finding.span}",
+                file=sys.stderr,
+            )
+        return 1
+    return 0
+
+
+def _line_number(text: str, pos: int) -> int:
+    if pos < 0:
+        return 1
+    return text.count("\n", 0, pos) + 1
+
+
+def _is_reserved_fictional_phone(matched: str) -> bool:
+    digits = re.sub(r"\D", "", matched)
+    if len(digits) == 7:
+        return digits[:3] == "555" and digits[3:5] == "01"
+    if len(digits) == 10:
+        return digits[3:6] == "555" and digits[6:8] == "01"
+    return False
+
+
+def _scan_phones(text: str, source: str) -> list[Finding]:
+    findings = []
+    for match in _PHONE_CANDIDATE_RE.finditer(text):
+        digits = re.sub(r"\D", "", match.group(0))
+        if len(digits) not in (7, 10):
+            continue
+        if _is_reserved_fictional_phone(match.group(0)):
+            continue
+        findings.append(
+            Finding(
+                file=source,
+                line=_line_number(text, match.start()),
+                pattern="phone",
+                span=(match.start(), match.end()),
+            )
+        )
+    return findings
+
+
+def _name_pool_words() -> set[str]:
+    words: set[str] = set()
+    for pool in (pools.SURNAMES, pools.GIVEN_NAMES, pools.MIDDLE_NAMES):
+        for entry in pool:
+            words.add(entry.upper())
+            for token in entry.replace("-", " ").split():
+                words.add(token.upper())
+    return words
+
+
+def _name_is_synthetic(raw_name: str, pool_words: set[str]) -> bool:
+    segments = _AKA_SPLIT_RE.split(raw_name)
+    tokens: list[str] = []
+    for segment in segments:
+        for piece in segment.split(","):
+            for token in piece.strip().split():
+                cleaned = token.strip(".,").upper()
+                if cleaned:
+                    tokens.append(cleaned)
+    if not tokens:
+        return True
+    return all(token in pool_words for token in tokens)
+
+
+def _scan_names(text: str, source: str) -> list[Finding]:
+    findings = []
+    soup = BeautifulSoup(text, "lxml")
+    pool_words = _name_pool_words()
+    for name_header in soup.select("th.ssTableHeader[id^='PIr1']"):
+        raw = name_header.get_text().strip()
+        if not raw:
+            continue
+        if _name_is_synthetic(raw, pool_words):
+            continue
+        pos = text.find(raw)
+        findings.append(
+            Finding(
+                file=source,
+                line=_line_number(text, pos),
+                pattern="name",
+                span=(max(pos, 0), max(pos, 0) + len(raw)),
+            )
+        )
+    return findings
+
+
+def _address_is_synthetic(raw_address: str) -> bool:
+    upper = raw_address.upper()
+    return any(street.upper() in upper for street in pools.STREETS)
+
+
+def _scan_addresses(text: str, source: str) -> list[Finding]:
+    findings = []
+    soup = BeautifulSoup(text, "lxml")
+    for role_header in soup.select("th.ssTableHeader[id^='PIr0']"):
+        parent_row = role_header.find_parent("tr")
+        if parent_row is None:
+            continue
+        next_row = parent_row.find_next_sibling("tr")
+        if next_row is None:
+            continue
+        for cell in next_row.find_all("td"):
+            raw = cell.get_text().strip()
+            if not raw or _CONFIDENTIAL_MARKER in raw:
+                continue
+            if _address_is_synthetic(raw):
+                break
+            pos = text.find(raw)
+            findings.append(
+                Finding(
+                    file=source,
+                    line=_line_number(text, pos),
+                    pattern="street-address",
+                    span=(max(pos, 0), max(pos, 0) + len(raw)),
+                )
+            )
+            break
+    return findings
+
+
+def _date_in_synthetic_output_space(date_str: str) -> bool:
+    # Matches fake_date_for's exact production range (anonymizer.py): month 1-12,
+    # day 1-28 (never 29-31 -- fake_date_for cannot produce those), year 1990-2029.
+    try:
+        month_str, day_str, year_str = date_str.split("/")
+        month, day, year = int(month_str), int(day_str), int(year_str)
+    except ValueError:
+        return False
+    return 1 <= month <= 12 and 1 <= day <= 28 and 1990 <= year <= 2029
+
+
+def _scan_dates(text: str, source: str) -> list[Finding]:
+    findings = []
+    for match in _DATE_LABEL_RE.finditer(text):
+        date_str = match.group(1)
+        if _date_in_synthetic_output_space(date_str):
+            continue
+        findings.append(
+            Finding(
+                file=source,
+                line=_line_number(text, match.start(1)),
+                pattern="dod",
+                span=(match.start(1), match.end(1)),
+            )
+        )
+    return findings
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
