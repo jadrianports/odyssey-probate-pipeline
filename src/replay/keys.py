@@ -87,6 +87,11 @@ def semantic_key(request: httpx.Request) -> SemanticKey:
         if name in SEMANTIC_FIELDS:
             fields[name] = value
 
+    # A request built and sent by a real httpx.Client (as opposed to one
+    # constructed directly, as in tests) may not have materialized its body yet
+    # -- `.read()` is idempotent and safe to call even when the content is
+    # already available (e.g. a directly-constructed httpx.Request in a test).
+    request.read()
     body = request.content
     if body:
         decoded = body.decode("utf-8", errors="replace")

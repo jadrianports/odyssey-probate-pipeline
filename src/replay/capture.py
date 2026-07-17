@@ -50,7 +50,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from src.anonymize.anonymizer import anonymize_html
-from src.bench.caseids import load_benchmark_caseids
+from src.bench.caseids import DEFAULT_CASEIDS_PATH, load_benchmark_caseids
 from src.replay.keys import SemanticKey, semantic_key
 from src.sources.odyssey.config import OdysseyConfig
 from src.sources.odyssey.forms import serialize_form
@@ -155,6 +155,42 @@ def _send(
     return client.request(method, url, **kwargs)  # type: ignore[arg-type]
 
 
+def _load_benchmark_additions() -> list[dict[str, str]]:
+    """Read the `additions` provenance list from the pinned benchmark CaseID file
+    (D-04's single source of truth) -- entries whose filing date falls outside the
+    primary `date_range` and therefore need their own separate search context
+    before their detail page can be fetched.
+
+    **Why a CaseID can need its own search context.** Measured directly (Plan 07's
+    live capture run): the portal scopes a `CaseDetail.aspx` request to the
+    *currently active* search's result set, not merely to "any valid CaseID the
+    session has rights to see" -- fetching a CaseID that was never part of the most
+    recent search POST's returned rows bounces to `ErrorOccured.aspx`, even for a
+    real, valid CaseID. The original 10 pinned CaseIDs (all filed within
+    `06/01/2026`-`06/30/2026`) share one search context; a CaseID added later
+    (e.g. to cover a shape none of the original 10 had -- see this plan's SUMMARY)
+    may fall outside that window and needs a second, separate search+fetch pass.
+
+    Returns `[]` when the file has no `additions` key (the common case, and every
+    prior plan's pinned-list shape).
+    """
+    if not DEFAULT_CASEIDS_PATH.exists():
+        return []
+    raw = json.loads(DEFAULT_CASEIDS_PATH.read_text(encoding="utf-8"))
+    additions = raw.get("additions") or []
+    resolved: list[dict[str, str]] = []
+    for entry in additions:
+        date_range = entry.get("date_range") or {}
+        resolved.append(
+            {
+                "case_id": str(entry["case_id"]),
+                "date_from": date_range.get("from", ""),
+                "date_to": date_range.get("to", ""),
+            }
+        )
+    return resolved
+
+
 def run_capture(
     *,
     date_from: str = "06/01/2026",
@@ -162,15 +198,18 @@ def run_capture(
     wide_date_from: str = "01/01/2015",
     wide_date_to: str = "12/31/2026",
     case_ids: list[str] | None = None,
+    extra_cases: list[dict[str, str]] | None = None,
     out_dir: Path | None = None,
     client: httpx.Client | None = None,
     throttle: RateLimiter | None = None,
 ) -> list[Path]:
     """Run the live capture flow: session, node-select, a within-cap search, a
-    wide-range search that hits the portal's 200-row truncation cap, and one
-    detail fetch per pinned CaseID. Every request is throttled through
-    `RateLimiter.acquire("odyssey")` (T-01-05); one `httpx.Client` for the whole
-    run, sequential, matching PROJECT.md's politeness constraint.
+    detail fetch per pinned CaseID, any `extra_cases` (each with its own separate
+    search+fetch pass -- see `_load_benchmark_additions`), and finally a wide-range
+    search that hits the portal's 200-row truncation cap. Every request is
+    throttled through `RateLimiter.acquire("odyssey")` (T-01-05); one
+    `httpx.Client` for the whole run, sequential, matching PROJECT.md's politeness
+    constraint.
 
     **No multi-page/pager fixture.** `.planning/phases/.../01-RECON.md` measured
     that the Date-Filed search does not paginate at all -- it hard-caps at 200 rows
@@ -189,6 +228,9 @@ def run_capture(
     )
     active_throttle = throttle or InProcessTokenBucket(ODYSSEY_RATE_PER_SEC, ODYSSEY_BURST)
     resolved_case_ids = case_ids if case_ids is not None else load_benchmark_caseids()
+    resolved_extras = extra_cases if extra_cases is not None else _load_benchmark_additions()
+    extra_ids = {extra["case_id"] for extra in resolved_extras}
+    primary_case_ids = [cid for cid in resolved_case_ids if cid not in extra_ids]
 
     captured: list[Path] = []
     try:
@@ -229,10 +271,89 @@ def run_capture(
         )
         captured.append(capture_response(r3.request, r3, out_dir=out_dir))
 
-        # 4. wide-range search hitting the 200-row truncation cap -- see docstring
+        # 4. one detail fetch per pinned CaseID -- MUST run immediately after the
+        #    within-cap search and BEFORE any other search POST. The portal scopes
+        #    a CaseDetail request to the *currently active* search result context
+        #    server-side (measured: issuing a second, different-range search POST
+        #    between the search and the detail fetch bounces CaseDetail.aspx to
+        #    ErrorOccured.aspx for the earlier search's CaseIDs, even though the
+        #    CaseID itself is valid) -- so the wide-range search below runs last.
+        #    Referer is the search-results page itself (`r3.url`), matching what a
+        #    browser actually sends when following a CaseDetail link from a
+        #    results page -- a bare Referer of the search *form* URL was measured
+        #    to be insufficient and also triggers the same error bounce.
+        for case_id in primary_case_ids:
+            url = f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"
+            rd = _send(active_client, active_throttle, "GET", url, headers={"Referer": str(r3.url)})
+            captured.append(capture_response(rd.request, rd, out_dir=out_dir))
+
+        # 4b. any pinned CaseID outside the primary window (`extra_cases`) needs its
+        #     own separate search (its own date_range) immediately followed by its
+        #     own detail fetch -- see `_load_benchmark_additions`'s docstring for
+        #     why. Each pass starts with its own FRESH node-select POST (rather than
+        #     reusing the primary search-results page's VIEWSTATE) -- measured:
+        #     re-serializing the form from a *search-results* page's VIEWSTATE
+        #     produces a POST the server silently treats as a no-op re-render (the
+        #     response comes back byte-identical in size to the plain node-select
+        #     form, with no results and no truncation notice), so the subsequent
+        #     detail fetch has no valid search context to depend on. Starting fresh
+        #     from a node-select response every time -- exactly the state the
+        #     primary search itself started from -- is what reliably works.
+        for extra in resolved_extras:
+            extra_node_response = _send(
+                active_client,
+                active_throttle,
+                "POST",
+                SEARCH,
+                data=NODE,
+                headers={"Referer": f"{BASE}/County/default.aspx"},
+            )
+            captured.append(
+                capture_response(extra_node_response.request, extra_node_response, out_dir=out_dir)
+            )
+            extra_soup = BeautifulSoup(extra_node_response.text, "lxml")
+            extra_form = serialize_form(extra_soup)
+            extra_form.update(NODE)
+            extra_form.update(
+                {
+                    "SearchBy": "6",
+                    "SearchType": "CASE",
+                    "SearchMode": "FILED",
+                    "DateFiledOnAfter": extra["date_from"],
+                    "DateFiledOnBefore": extra["date_to"],
+                    "CaseStatusType": "0",
+                    "StatusType": "true",
+                    "AllStatusTypes": "true",
+                    "SearchSubmit": "Search",
+                }
+            )
+            r_extra = _send(
+                active_client,
+                active_throttle,
+                "POST",
+                SEARCH,
+                data=extra_form,
+                headers={"Referer": SEARCH},
+            )
+            captured.append(capture_response(r_extra.request, r_extra, out_dir=out_dir))
+
+            extra_url = f"{BASE}/County/CaseDetail.aspx?CaseID={extra['case_id']}"
+            rd_extra = _send(
+                active_client,
+                active_throttle,
+                "GET",
+                extra_url,
+                headers={"Referer": str(r_extra.url)},
+            )
+            captured.append(capture_response(rd_extra.request, rd_extra, out_dir=out_dir))
+
+        # 5. wide-range search hitting the 200-row truncation cap -- see docstring.
+        #    Runs last: it is a boundary-evidence fixture only, and (per the finding
+        #    above) would otherwise invalidate the search-result context the detail
+        #    fetches above depend on.
         wide_form = dict(form)
         wide_form.update({"DateFiledOnAfter": wide_date_from, "DateFiledOnBefore": wide_date_to})
-        r4 = _send(
+        r5 = _send(
             active_client,
             active_throttle,
             "POST",
@@ -240,13 +361,7 @@ def run_capture(
             data=wide_form,
             headers={"Referer": SEARCH},
         )
-        captured.append(capture_response(r4.request, r4, out_dir=out_dir))
-
-        # 5. one detail fetch per pinned CaseID
-        for case_id in resolved_case_ids:
-            url = f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"
-            rd = _send(active_client, active_throttle, "GET", url)
-            captured.append(capture_response(rd.request, rd, out_dir=out_dir))
+        captured.append(capture_response(r5.request, r5, out_dir=out_dir))
     finally:
         if owns_client:
             active_client.close()

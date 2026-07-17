@@ -247,6 +247,7 @@ def test_run_capture_writes_one_fixture_per_step_offline(tmp_path):
 
     captured = run_capture(
         case_ids=["1111111", "2222222"],
+        extra_cases=[],
         out_dir=tmp_path,
         client=client,
         throttle=_NoopThrottle(),
@@ -263,6 +264,62 @@ def test_run_capture_writes_one_fixture_per_step_offline(tmp_path):
 class _NoopThrottle:
     def acquire(self, host_key: str) -> None:  # pragma: no cover - trivial
         del host_key
+
+
+def test_run_capture_gives_each_extra_case_its_own_search_and_fetch(tmp_path):
+    """A pinned CaseID outside the primary date window gets its own separate
+    search POST (its own date_range) immediately followed by its own detail GET --
+    see `_load_benchmark_additions`'s docstring for why a shared search context
+    cannot cover both windows at once (measured against the live portal, Plan 07).
+    """
+    requests_seen: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("CaseDetail.aspx"):
+            requests_seen.append(("detail", dict(request.url.params)))
+            return httpx.Response(
+                200,
+                request=request,
+                text=_DETAIL_HTML_TEMPLATE.format(name="MCFADDEN, GARSTON", address=""),
+            )
+        request.read()
+        from urllib.parse import parse_qsl
+
+        body_fields = dict(parse_qsl(request.content.decode("utf-8"), keep_blank_values=True))
+        if "SearchBy" in body_fields:
+            requests_seen.append(("search", body_fields))
+        return httpx.Response(200, request=request, text=_SEARCH_FORM_HTML.format(viewstate="VS-1"))
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.Client(transport=transport, follow_redirects=True)
+
+    captured = run_capture(
+        case_ids=["1111111"],
+        extra_cases=[{"case_id": "9999999", "date_from": "01/01/2020", "date_to": "01/31/2020"}],
+        out_dir=tmp_path,
+        client=client,
+        throttle=_NoopThrottle(),
+    )
+
+    # session GET + node POST + primary search POST + primary detail GET
+    # + extra node POST + extra search POST + extra detail GET + wide-range search POST
+    assert len(captured) == 8
+
+    search_calls = [fields for kind, fields in requests_seen if kind == "search"]
+    detail_calls = [fields for kind, fields in requests_seen if kind == "detail"]
+    assert len(search_calls) == 3  # primary, extra, wide-range
+    assert any(f.get("DateFiledOnAfter") == "01/01/2020" for f in search_calls)
+    assert any(f.get("CaseID") == "9999999" for f in detail_calls)
+    assert any(f.get("CaseID") == "1111111" for f in detail_calls)
+
+
+def test_load_benchmark_additions_returns_empty_list_when_no_additions_key(tmp_path, monkeypatch):
+    fixture_path = tmp_path / "benchmark_caseids.json"
+    fixture_path.write_text(json.dumps({"case_ids": ["1"]}), encoding="utf-8")
+    monkeypatch.setattr("src.replay.capture.DEFAULT_CASEIDS_PATH", fixture_path)
+    from src.replay.capture import _load_benchmark_additions
+
+    assert _load_benchmark_additions() == []
 
 
 # --------------------------------------------------------------------------------
