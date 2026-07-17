@@ -1,0 +1,75 @@
+{
+  "leg": "live",
+  "run_date": "20260717T163207Z",
+  "case_ids": [
+    "2876734",
+    "2876791",
+    "2876825",
+    "2876993",
+    "2877478",
+    "2877171",
+    "2877182",
+    "2877445",
+    "2877458",
+    "2877533",
+    "2836386"
+  ],
+  "workers": 8,
+  "throttle_rate_per_sec": 4.0,
+  "throttle_burst": 4,
+  "engine_versions": {
+    "python": "3.12.10",
+    "httpx": "0.28.1",
+    "playwright": "1.60.0"
+  },
+  "engines": [
+    {
+      "engine": "httpx",
+      "workers": 8,
+      "case_count": 11,
+      "warmup_duration_s": 4.157933699985733,
+      "run_durations_s": [
+        2.752890200004913,
+        2.746271499985596,
+        2.8086661999986973,
+        2.702160599990748
+      ],
+      "median_s": 2.7495808499952545,
+      "min_s": 2.702160599990748,
+      "max_s": 2.8086661999986973,
+      "ms_per_case": 249.96189545411403,
+      "peak_rss_mb": {
+        "measured": false,
+        "reason": "peak RSS not measured: 'resource' module unavailable on this platform (win32) and psutil is not installed"
+      },
+      "image_size_mb": {
+        "measured": false,
+        "reason": "image size not measured for this run (pass --images)"
+      }
+    },
+    {
+      "engine": "playwright",
+      "workers": 8,
+      "case_count": 11,
+      "warmup_duration_s": 6.637950299977092,
+      "run_durations_s": [
+        2.8433403999952134,
+        3.1535119999898598,
+        3.0696786000044085,
+        2.832772299996577
+      ],
+      "median_s": 2.956509499999811,
+      "min_s": 2.832772299996577,
+      "max_s": 3.1535119999898598,
+      "ms_per_case": 268.77359090907373,
+      "peak_rss_mb": {
+        "measured": false,
+        "reason": "peak RSS not measured: 'resource' module unavailable on this platform (win32) and psutil is not installed"
+      },
+      "image_size_mb": {
+        "measured": false,
+        "reason": "image size not measured for this run (pass --images)"
+      }
+    }
+  ]
+}
