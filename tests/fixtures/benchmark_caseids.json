@@ -1,0 +1,34 @@
+{
+  "case_ids": [
+    "2876734",
+    "2876791",
+    "2876825",
+    "2876993",
+    "2877478",
+    "2877171",
+    "2877182",
+    "2877445",
+    "2877458",
+    "2877533",
+    "2836386"
+  ],
+  "date_range": {
+    "from": "06/01/2026",
+    "to": "06/30/2026"
+  },
+  "captured_at": "2026-07-17T12:06:10Z",
+  "count": 11,
+  "filter": "-P probate case numbers",
+  "source": "odyssey.mctx.org Civil & Probate, NodeID 100,105,110,120,130,140,150,160,180",
+  "additions": [
+    {
+      "case_id": "2836386",
+      "reason": "01-07-PLAN.md requires the detail fixture set to cover a confidential-address party (D-16's three-valued address state). None of the original 10 pinned CaseIDs (all filed 06/2026) had one -- checked all 138 probate cases in that month live. A confidential-address probate case was found by widening the search to 01/01/2026-07/17/2026 and checking candidates sequentially.",
+      "date_range": {
+        "from": "01/01/2026",
+        "to": "07/17/2026"
+      },
+      "added_at": "2026-07-17T14:30:00Z"
+    }
+  ]
+}
