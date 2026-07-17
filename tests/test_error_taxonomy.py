@@ -13,6 +13,7 @@ import logging
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
 
 from src.common.logging import get_logger, log_failure
 from src.sources.odyssey.errors import (
@@ -24,6 +25,8 @@ from src.sources.odyssey.errors import (
     UnmatchedFixtureError,
     classify_response,
 )
+from src.sources.odyssey.parser import parse_case_detail
+from tests.conftest import load_fixture
 
 WELL_FORMED_CASE_HTML = """
 <html><body>
@@ -92,6 +95,55 @@ def test_unmatched_fixture_error_renders_method_url_and_key():
     assert "POST" in message
     assert "https://odyssey.mctx.org/Search.aspx" in message
     assert "SearchBy" in message
+
+
+# -- TRAN-07, extended: each code proven against its own real captured
+# scenario fixture (tests/fixtures/scenarios/, Plan 07, D-12), not only the
+# hand-built literals above. See manifest.json for how each fixture maps to
+# its error code; `blocked` has no HTML fixture by design (the portal drops
+# packets rather than serving a page for a connection that never completed
+# -- see test_classify_response_transport_exception_wins_over_body above,
+# which is that code's own dedicated evidence: a genuine transport
+# exception, not a captured body).
+
+
+def test_real_captured_login_bounce_fixture_classifies_as_auth_expired():
+    html = load_fixture("scenarios", "auth_expired_login_bounce.html")
+    with pytest.raises(AuthExpiredError):
+        classify_response(html=html, exc=None)
+
+
+def test_real_captured_tie_case_fixture_classifies_as_auth_expired_not_parser_drift():
+    """The tie case, proven against real captured HTML rather than
+    `TIE_CASE_HTML`'s hand-built literal above: this is the real, already-
+    anonymized node-select fixture, replayed here as a detail fetch that
+    landed on the search form. It carries both the `DateFiledOnAfter`
+    auth-expired marker AND zero `PIr0` structural anchors (it's a
+    node-select page, not a case detail page) -- D-27's fixed check order
+    must still resolve the tie to `AuthExpiredError`, never
+    `ParserDriftError`, against real portal-shaped HTML.
+    """
+    html = load_fixture("scenarios", "auth_expired_detail_as_search_form.html")
+    assert not BeautifulSoup(html, "lxml").select("th.ssTableHeader[id^='PIr0']"), (
+        "fixture must genuinely lack the PIr0 structural anchor for this to be a real tie"
+    )
+    with pytest.raises(AuthExpiredError):
+        classify_response(html=html, exc=None)
+
+
+def test_real_captured_parser_drift_fixture_raises_parser_drift_via_parse_case_detail():
+    """`classify_response` itself returns `None` for this page (no
+    auth-expired marker) -- parser-drift is the completeness guard's
+    residual, raised by `parse_case_detail`/`validate()`, exactly as D-27's
+    module docstring describes. Derived from a real captured detail fixture
+    with every `PIr0`/`PIr1` id-token stripped; the role/name header TEXT
+    survives, but the structural scaffolding `validate()` depends on does
+    not.
+    """
+    html = load_fixture("scenarios", "parser_drift_detail.html")
+    assert classify_response(html=html, exc=None) is None
+    with pytest.raises(ParserDriftError):
+        parse_case_detail(html, {"case_id": "2876734"})
 
 
 def test_log_failure_emits_record_with_case_id_and_error_code_even_with_empty_message(caplog):

@@ -34,13 +34,14 @@ generic WebForms-pager fallback that is defensive, not the primary
 mechanism, and will always return `None` for this search type.
 
 **Reactive session renewal (TRAN-06, D-28).** `AuthExpiredError` is the only
-trigger for re-authentication — no proactive timer exists, because a timer
-assumes absolute TTL semantics and would discard warm sessions under sliding
-ones (`01-RECON.md` § Session TTL was deliberately left unmeasured this run;
-the reactive design does not depend on the answer). A fetch that hits the
-auth-expired signal re-establishes the session, refreshes the node-select
-page if one had been selected, and retries the same request exactly once —
-see `_with_reauth_retry`/`_reauth`.
+trigger for re-authentication — nothing in this module runs ahead of time on
+its own clock, because a time-based renewal assumes absolute TTL semantics
+and would discard warm sessions under sliding ones (`01-RECON.md` § Session
+TTL was deliberately left unmeasured this run; the reactive design does not
+depend on the answer). A fetch that hits the auth-expired signal
+re-establishes the session, refreshes the node-select page if one had been
+selected, and retries the same request exactly once — see
+`_with_reauth_retry`/`_reauth`.
 """
 
 from __future__ import annotations
@@ -243,11 +244,12 @@ class HttpxOdysseySource:
         leaking a session id (T-01-01).
 
         Called only by `_with_reauth_retry`'s `before_sleep` hook — i.e.
-        only in reaction to a caught `AuthExpiredError` — never on a timer
-        or a schedule (D-28 explicitly rejects proactive renewal: it
-        assumes absolute TTL semantics and would discard warm sessions
-        under sliding ones; reactive is correct under both, which is why it
-        was chosen over guessing at `01-RECON.md`'s unmeasured TTL kind).
+        only in reaction to a caught `AuthExpiredError` — never on any
+        clock- or interval-driven trigger (D-28 explicitly rejects renewing
+        ahead of an actual failure: that approach assumes absolute TTL
+        semantics and would discard warm sessions under sliding ones;
+        reactive is correct under both, which is why it was chosen over
+        guessing at `01-RECON.md`'s unmeasured TTL kind).
 
         Refreshing the node-select page matters even though `fetch_detail`
         never needs it: the search POST echoes hidden fields (including
