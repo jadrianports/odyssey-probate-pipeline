@@ -1,0 +1,12 @@
+services:
+  # Minimal Phase 2 Postgres for local dev/test. Dev-only credentials below
+  # (T-02-05, accepted risk: not internet-exposed, no real data). Hardening
+  # (.env.example, healthchecks, non-colliding port strategy) is Phase 6 (OPS-03).
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: odyssey
+      POSTGRES_USER: odyssey
+      POSTGRES_PASSWORD: odyssey
+    ports:
+      - "5433:5432"
