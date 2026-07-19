@@ -9,6 +9,7 @@ dependencies = [
     "lxml>=5.3",
     "tenacity>=9.0",
     "psycopg[binary,pool]>=3.2,<4",
+    "redis==8.0.1",
 ]
 
 [project.optional-dependencies]
@@ -23,6 +24,7 @@ testpaths = ["tests"]
 markers = [
     "live: requires US/VPN egress to odyssey.mctx.org",
     "requires_postgres: requires a running Postgres (docker compose up -d postgres)",
+    "requires_redis: requires a running Redis (docker compose up -d redis)",
 ]
 
 [tool.ruff]

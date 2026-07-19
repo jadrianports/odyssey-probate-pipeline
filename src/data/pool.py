@@ -15,12 +15,12 @@ import os
 
 from psycopg_pool import ConnectionPool
 
-# Sized min=2/max=8 -- tuned down from CLAUDE.md's min=4/max=12 rule of thumb
-# (workers + reaper + API headroom) for Phase 2's single-process ingest load,
-# which has no worker pool or API server contending for connections yet.
-# Revisit the 4/12 sizing once Phase 3 introduces the worker pool.
-_DEFAULT_MIN_SIZE = 2
-_DEFAULT_MAX_SIZE = 8
+# Sized min=4/max=12 per CLAUDE.md's rule of thumb (steady-state concurrent
+# DB users = worker pool + reaper + API headroom; max = burst ceiling). The
+# Phase 3 worker pool this sizing was reserved for now exists, resolving the
+# Phase 2 min=2/max=8 note that used to sit here.
+_DEFAULT_MIN_SIZE = 4
+_DEFAULT_MAX_SIZE = 12
 
 
 def build_pool(dsn: str | None = None) -> ConnectionPool:

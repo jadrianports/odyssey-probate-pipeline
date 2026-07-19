@@ -10,3 +10,12 @@ services:
       POSTGRES_PASSWORD: odyssey
     ports:
       - "5433:5432"
+
+  # Minimal Phase 3 Redis for local dev/test (QUEUE-01 Streams, QUEUE-06 Lua
+  # token bucket). Dev-only, no auth (T-02-05-style accepted risk: not
+  # internet-exposed, no real data). Hardening is Phase 6 (OPS-03), mirroring
+  # the accepted postgres-credentials risk above.
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "6379:6379"
