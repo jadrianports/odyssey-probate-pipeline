@@ -1,0 +1,409 @@
+"""One-Odyssey-session-per-worker `ThreadPoolExecutor` pool (QUEUE-05) that
+claims, throttles, fetches, parses, MCAD-enriches, and upserts `work_items`,
+finalizing the job (D-04) the moment the last item goes terminal.
+
+**QUEUE-05's mechanism, made concrete.** `run_pool` submits one thread per
+worker; each thread calls its OWN `source_builder()` exactly once, before
+entering `worker_loop`'s claim loop -- this IS the one-session-per-worker
+property `.planning/spikes/spike_sessions.py` measured (8 sessions / 8
+threads = 2.8x; 1 session / 8 threads = 1.0x, no gain). `worker_loop` itself
+receives an already-built `source` and never reconstructs it (RESEARCH.md
+§ Worker Loop Composition, copied near-verbatim).
+
+**The per-item body composes Phase 1/2/3's own functions**, exactly as
+RESEARCH.md's composition block shows: `claim_next` -> `bucket.acquire`
+-> `source.fetch_detail` -> `parse_case_detail` -> (best-effort MCAD, D-03)
+-> `upsert_case`/`upsert_parties` -> `complete_item` (fenced) ->
+`maybe_finalize`. `claim_next` and `complete_item`/`fail_item_*` are each
+their own short `pool.connection()` -- no Postgres connection is ever held
+across `fetch_detail` or `bucket.acquire` (QUEUE-02 at the pool level, not
+merely the transaction level).
+
+**Error mapping (D-09).** `ParserDriftError`/`IncompleteCaseError` (structural
+page failures) go straight to `fail_item_terminal` -- no retry budget, D-09.
+`BlockedError` (a transport failure -- the portal's only refusal signal)
+goes to `fail_item_retryable`, which requeues with backoff under the shared
+retry budget. `AuthExpiredError` is handled transparently INSIDE
+`source.fetch_detail` (Phase 1 D-28) and never reaches this module as an
+exception to classify. `bucket.acquire("odyssey")` runs at the top of every
+attempt -- attempt 1 through attempt N -- so even a retry storm cannot
+exceed the polite per-host ceiling (prohibition, T-03-03).
+
+**MCAD enrichment (D-03/D-16) never fails an otherwise-good item.** The
+decedent slot is found using the SAME role-substring rule
+`crm_export` uses (`ILIKE '%decedent%' OR '%deceased%'`, last match in
+document order wins) so the enrichment target agrees with the export pivot
+by construction. `needs_enrichment` (Plan 05) skips a confidential address
+and a present one. An MCAD failure (`OdysseyError` subclass -- token,
+request, or response error) is caught, logged, and counted right here --
+the case still upserts with whatever the court page gave it. A successful
+lookup's property/mailing fields are written to `cases`' eight MCAD columns
+(`0001_create_cases.sql`: "populated only in Phase 3") via a small
+module-local `UPDATE` -- no other module writes these columns, and
+`src/data/upsert.py` (out of this plan's file scope) intentionally does not
+touch them.
+
+**`case_number`.** A `work_items` row carries only `case_id` (the portal's
+internal id) -- the real `26-NNNNN-P` case number lives in the CaseDetail
+page's own "Case No." header, exactly as `src/data/ingest.py::_extract_case_number`
+already established for the fixture-ingest path. This module keeps its own
+copy of that small regex rather than importing a same-package private
+helper across an unrelated module boundary (`src/data/ingest.py` is not in
+this plan's declared file scope) -- see 03-07-SUMMARY.md.
+
+No case-level data (party name, address, DOD, attorney phone) is ever
+logged -- every log call below carries only `case_id`/`job_id`/`error_code`
+(threat T-03-04, V7). All SQL is bound via `%(name)s` parameters, never
+f-string-built (threat T-03-05, V5).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import socket
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
+
+import httpx
+import redis as redis_module
+
+from src.common.logging import get_logger, log_failure
+from src.data.migrate import run_migrations
+from src.data.pool import build_pool
+from src.data.upsert import upsert_case, upsert_parties
+from src.queue.claims import (
+    WorkItem,
+    claim_next,
+    complete_item,
+    fail_item_retryable,
+    fail_item_terminal,
+)
+from src.queue.finalize import all_terminal, maybe_finalize
+from src.sources.mcad.enricher import McadEnricher, needs_enrichment
+from src.sources.mcad.token import McadTokenAccessor
+from src.sources.odyssey.errors import (
+    BlockedError,
+    IncompleteCaseError,
+    OdysseyError,
+    ParserDriftError,
+)
+from src.sources.odyssey.factory import DEFAULT_ENGINE, build_source
+from src.sources.odyssey.parser import parse_case_detail
+from src.throttle.interface import MCAD_BURST, MCAD_RATE_PER_SEC, ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC
+from src.throttle.redis_bucket import RedisTokenBucket
+from src.validation.completeness import Party, ValidatedCase
+
+if TYPE_CHECKING:
+    from psycopg_pool import ConnectionPool
+
+    from src.sources.odyssey.protocol import OdysseySource
+    from src.throttle.interface import RateLimiter
+
+logger = get_logger(__name__)
+
+# D-16: 8 workers by default; overridable via WORKER_CONCURRENCY for a
+# smaller/larger deployment without a code change.
+WORKER_CONCURRENCY_ENV = "WORKER_CONCURRENCY"
+_DEFAULT_CONCURRENCY = 8
+
+_DEFAULT_POLL_INTERVAL_SECONDS = 1.0
+
+# Same header regex as src/data/ingest.py::_CASE_NUMBER_RE -- see module
+# docstring for why this module keeps its own copy rather than importing it.
+_CASE_NUMBER_RE = re.compile(r"Case No\.\s*<span[^>]*>([^<]+)</span>")
+
+# Same role-substring rule crm_export's role_slots CTE uses
+# (migrations/0004_create_crm_export_mv.sql) -- last match in document
+# order wins, so the MCAD enrichment target agrees with the CSV pivot.
+_DECEDENT_ROLE_RE = re.compile(r"decedent|deceased", re.IGNORECASE)
+
+# The eight MCAD columns (0001_create_cases.sql) -- populated only here.
+_MCAD_UPDATE_SQL = """
+UPDATE cases
+SET prop_street = %(prop_street)s, prop_city = %(prop_city)s,
+    prop_state = %(prop_state)s, prop_zip = %(prop_zip)s,
+    mailing_street = %(mailing_street)s, mailing_city = %(mailing_city)s,
+    mailing_state = %(mailing_state)s, mailing_zip = %(mailing_zip)s
+WHERE case_number = %(case_number)s
+"""
+
+
+def _extract_case_number(html: str) -> str:
+    """Pull the `26-NNNNN-P`-shaped case number from the CaseDetail page
+    header. Returns `""` if absent -- a missing case number is a data gap,
+    not a reason to fail the item (mirrors `src/data/ingest.py`)."""
+    match = _CASE_NUMBER_RE.search(html)
+    return match.group(1).strip() if match else ""
+
+
+def _find_decedent(parties: list[Party]) -> Party | None:
+    """Last party (document order) whose role matches decedent/deceased, or
+    `None` -- exactly the `crm_export` role_slots + `DISTINCT ON ... ORDER
+    BY party_ordinal DESC` rule (last match in document order wins, D-03)."""
+    decedent: Party | None = None
+    for party in parties:
+        if party.role and _DECEDENT_ROLE_RE.search(party.role):
+            decedent = party
+    return decedent
+
+
+def _apply_mcad_enrichment(conn, case_number: str, enrichment: dict) -> None:
+    """Persist a successful MCAD lookup's property/mailing fields onto the
+    already-upserted `cases` row. Runs on the SAME connection/transaction as
+    the case/party upsert it follows -- no extra `pool.connection()` round
+    trip, no separate commit."""
+    conn.execute(
+        _MCAD_UPDATE_SQL,
+        {
+            "case_number": case_number,
+            "prop_street": enrichment.get("prop_street") or "",
+            "prop_city": enrichment.get("prop_city") or "",
+            "prop_state": enrichment.get("prop_state") or "",
+            "prop_zip": enrichment.get("prop_zip") or "",
+            "mailing_street": enrichment.get("mailing_street") or "",
+            "mailing_city": enrichment.get("mailing_city") or "",
+            "mailing_state": enrichment.get("mailing_state") or "",
+            "mailing_zip": enrichment.get("mailing_zip") or "",
+        },
+    )
+
+
+def _maybe_enrich(case: ValidatedCase, enricher: "McadEnricher", bucket: "RateLimiter") -> dict | None:
+    """Best-effort MCAD lookup for the case's decedent (D-03/D-16): `None`
+    when there is no decedent, the decedent's address is already known, the
+    address is confidential, or the MCAD call itself fails -- never raises."""
+    decedent = _find_decedent(case.parties)
+    if decedent is None or not needs_enrichment(decedent):
+        return None
+    try:
+        bucket.acquire("mcad")
+        return enricher.lookup(decedent.name, case_number=case.case_number)
+    except OdysseyError as exc:
+        log_failure(logger, exc)
+        return None
+
+
+def _process_item(
+    item: WorkItem,
+    source: "OdysseySource",
+    enricher: "McadEnricher",
+    pool: "ConnectionPool",
+    bucket: "RateLimiter",
+) -> None:
+    """Run one claimed item's fetch -> parse -> (MCAD) -> upsert -> complete
+    body, mapping errors per D-09 (see module docstring)."""
+    try:
+        bucket.acquire("odyssey")
+        html = source.fetch_detail(item.case_id)
+        case_info = {"case_id": item.case_id, "case_number": _extract_case_number(html)}
+        case = parse_case_detail(html, case_info)
+
+        enrichment = _maybe_enrich(case, enricher, bucket)
+
+        with pool.connection() as conn:
+            upsert_case(conn, case)
+            upsert_parties(conn, case)
+            if enrichment:
+                _apply_mcad_enrichment(conn, case.case_number, enrichment)
+
+        complete_item(pool, item.id, item.lease_token)
+    except (ParserDriftError, IncompleteCaseError) as exc:
+        fail_item_terminal(pool, item.id, item.lease_token, exc)
+    except BlockedError as exc:
+        fail_item_retryable(pool, item.id, item.lease_token, exc)
+    # AuthExpiredError is handled INSIDE source.fetch_detail (Phase 1 D-28,
+    # httpx_source.py) -- transparent re-auth + retry once, never surfaces here.
+
+
+def worker_loop(
+    worker_id: str,
+    job_id: int,
+    source: "OdysseySource",
+    enricher: "McadEnricher",
+    pool: "ConnectionPool",
+    bucket: "RateLimiter",
+    *,
+    poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """One worker thread's claim/process loop for `job_id`. `source` is
+    already built (once, by the caller -- QUEUE-05) and reused for this
+    call's whole lifetime; never reconstructed per item.
+
+    Runs until `stop_event` is set (defaults to a private `Event` that is
+    never set, i.e. runs forever -- the production container shape). A
+    `claim_next` miss sleeps `poll_interval` (via `stop_event.wait`, so a
+    shutdown request is honored promptly rather than after a full sleep).
+    """
+    stop_event = stop_event or threading.Event()
+    while not stop_event.is_set():
+        items = claim_next(pool, job_id, worker_id, batch_size=1)
+        if not items:
+            stop_event.wait(poll_interval)
+            continue
+        item = items[0]
+        _process_item(item, source, enricher, pool, bucket)
+        maybe_finalize(pool, item.job_id)
+
+
+@dataclass
+class WorkerPoolHandle:
+    """A running pool: the `ThreadPoolExecutor` and the `stop_event` that
+    signals every worker thread to exit its claim loop after its current
+    `poll_interval` wait."""
+
+    executor: ThreadPoolExecutor
+    stop_event: threading.Event
+
+    def shutdown(self, wait: bool = True) -> None:
+        self.stop_event.set()
+        self.executor.shutdown(wait=wait)
+
+
+def _default_source_builder(
+    *, bucket: "RateLimiter", transport: httpx.BaseTransport | None
+) -> Callable[[], "OdysseySource"]:
+    return lambda: build_source(throttle=bucket, transport=transport)
+
+
+def _run_worker_thread(
+    worker_id: str,
+    job_id: int,
+    source_builder: Callable[[], "OdysseySource"],
+    enricher: "McadEnricher",
+    pool: "ConnectionPool",
+    bucket: "RateLimiter",
+    poll_interval: float,
+    stop_event: threading.Event,
+) -> None:
+    # Built ONCE per thread -- this call site IS the one-session-per-worker
+    # mechanism (QUEUE-05).
+    source = source_builder()
+    worker_loop(
+        worker_id,
+        job_id,
+        source,
+        enricher,
+        pool,
+        bucket,
+        poll_interval=poll_interval,
+        stop_event=stop_event,
+    )
+
+
+def run_pool(
+    pool: "ConnectionPool",
+    bucket: "RateLimiter",
+    enricher: "McadEnricher",
+    job_id: int,
+    *,
+    concurrency: int | None = None,
+    transport: httpx.BaseTransport | None = None,
+    source_builder: Callable[[], "OdysseySource"] | None = None,
+    poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
+    stop_event: threading.Event | None = None,
+) -> WorkerPoolHandle:
+    """Build a `ThreadPoolExecutor(max_workers=concurrency)` for `job_id` and
+    submit one `worker_loop` task per worker, each building its OWN source
+    via `source_builder` exactly once (QUEUE-05).
+
+    `source_builder` defaults to `lambda: build_source(throttle=bucket,
+    transport=transport)` -- the seam tests inject a spy/fixture-bound
+    builder through (Task 3). Returns a `WorkerPoolHandle` immediately;
+    workers run until `handle.shutdown()` is called (or the process exits).
+    """
+    resolved_concurrency = concurrency or int(
+        os.environ.get(WORKER_CONCURRENCY_ENV, _DEFAULT_CONCURRENCY)
+    )
+    resolved_stop_event = stop_event or threading.Event()
+    build = source_builder or _default_source_builder(bucket=bucket, transport=transport)
+
+    executor = ThreadPoolExecutor(max_workers=resolved_concurrency)
+    for i in range(resolved_concurrency):
+        worker_id = f"worker-{socket.gethostname()}-{os.getpid()}-{i}"
+        executor.submit(
+            _run_worker_thread,
+            worker_id,
+            job_id,
+            build,
+            enricher,
+            pool,
+            bucket,
+            poll_interval,
+            resolved_stop_event,
+        )
+    return WorkerPoolHandle(executor=executor, stop_event=resolved_stop_event)
+
+
+def _wait_for_job_terminal(pool: "ConnectionPool", job_id: int, poll_interval: float) -> None:
+    """Block the calling (main) thread until every `work_items` row for
+    `job_id` is terminal -- `main()`'s own poll, distinct from each worker
+    thread's claim-poll loop."""
+    while not all_terminal(pool, job_id):
+        time.sleep(poll_interval)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: apply pending migrations, build the pool + Redis
+    token bucket + MCAD enricher, run the worker pool for one `--job-id`
+    until every item is terminal, then shut down.
+
+    Runnable as `python -m src.queue.worker --job-id 1 [--concurrency 8]
+    [--engine httpx]`. `--job-id` is this module's own addition (not spelled
+    out in 03-07-PLAN.md's action text) -- `run_pool`/`claim_next` are
+    structurally scoped to one job (`claims.py`'s `claim_next(pool, job_id,
+    ...)`), so the CLI needs a way to name which job to work; see
+    03-07-SUMMARY.md.
+    """
+    arg_parser = argparse.ArgumentParser(
+        description="Run the worker pool for one job to completion (QUEUE-05)."
+    )
+    arg_parser.add_argument("--job-id", type=int, required=True, dest="job_id")
+    arg_parser.add_argument("--concurrency", type=int, default=None)
+    arg_parser.add_argument("--engine", default=DEFAULT_ENGINE)
+    args = arg_parser.parse_args(argv)
+
+    dsn = os.environ.get("DATABASE_URL")
+    run_migrations(dsn=dsn)
+
+    pool = build_pool(dsn=dsn)
+    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    redis_client = redis_module.Redis.from_url(redis_url, decode_responses=True)
+    bucket = RedisTokenBucket(redis_client, ODYSSEY_RATE_PER_SEC, ODYSSEY_BURST)
+    mcad_bucket = RedisTokenBucket(redis_client, MCAD_RATE_PER_SEC, MCAD_BURST)
+
+    mcad_client = httpx.Client()
+    accessor = McadTokenAccessor(mcad_client, mcad_bucket)
+    enricher = McadEnricher(mcad_client, accessor, mcad_bucket)
+
+    logger.info(
+        "worker pool starting",
+        extra={"job_id": args.job_id, "concurrency": args.concurrency, "engine": args.engine},
+    )
+    handle = run_pool(
+        pool,
+        bucket,
+        enricher,
+        args.job_id,
+        concurrency=args.concurrency,
+        source_builder=lambda: build_source(engine=args.engine, throttle=bucket),
+    )
+    try:
+        _wait_for_job_terminal(pool, args.job_id, poll_interval=_DEFAULT_POLL_INTERVAL_SECONDS)
+    finally:
+        handle.shutdown(wait=True)
+        mcad_client.close()
+        redis_client.close()
+        pool.close()
+
+    logger.info("worker pool finished", extra={"job_id": args.job_id})
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
