@@ -23,12 +23,22 @@ _DEFAULT_MIN_SIZE = 4
 _DEFAULT_MAX_SIZE = 12
 
 
-def build_pool(dsn: str | None = None) -> ConnectionPool:
+def build_pool(
+    dsn: str | None = None,
+    min_size: int = _DEFAULT_MIN_SIZE,
+    max_size: int = _DEFAULT_MAX_SIZE,
+) -> ConnectionPool:
     """Build and open a `ConnectionPool` for Postgres.
 
     Resolves the DSN from `dsn`, else the `DATABASE_URL` env var. Raises a
     clear `RuntimeError` rather than silently defaulting to a wrong host
     when neither is supplied.
+
+    `min_size`/`max_size` default to this module's worker-pool sizing
+    (`min=4`/`max=12`). A separate OS process with different concurrency --
+    e.g. the reaper (`src/queue/reaper.py`), sized `min=1`/`max=2` per
+    RESEARCH.md Q5 -- passes its own override at its own call site rather
+    than this module's defaults changing for every caller.
     """
     resolved_dsn = dsn or os.environ.get("DATABASE_URL")
     if not resolved_dsn:
@@ -38,7 +48,7 @@ def build_pool(dsn: str | None = None) -> ConnectionPool:
         )
     return ConnectionPool(
         resolved_dsn,
-        min_size=_DEFAULT_MIN_SIZE,
-        max_size=_DEFAULT_MAX_SIZE,
+        min_size=min_size,
+        max_size=max_size,
         open=True,
     )

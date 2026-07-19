@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from src.queue import reaper
 from src.queue.claims import claim_next
 from src.queue.reaper import reap_stale_claims
 
@@ -46,12 +47,6 @@ def _force_lease_expired(db, item_id, seconds_ago=1):
             "WHERE id = %s",
             (seconds_ago, item_id),
         )
-    db.commit()
-
-
-def _force_lease_exactly_now(db, item_id):
-    with db.cursor() as cur:
-        cur.execute("UPDATE work_items SET lease_expires_at = now() WHERE id = %s", (item_id,))
     db.commit()
 
 
@@ -143,11 +138,28 @@ def test_lease_expires_at_exactly_now_is_not_yet_reaped(db, pg_pool):
     job_id = _seed_job(db)
     item_id = _seed_work_item(db, job_id, "CID-ADJACENT")
     claim_next(pg_pool, job_id, worker_id="w1")
-    _force_lease_exactly_now(db, item_id)
 
-    reaped = reap_stale_claims(pg_pool)
+    # Two separate transactions can never truly tie on `now()` -- real time
+    # always advances between them, which is exactly why calling the public
+    # `reap_stale_claims(pg_pool)` here would flakily reap the row (its own
+    # transaction's `now()` is always a few ms *later* than a prior
+    # transaction's). Postgres's `now()` is stable for an entire
+    # transaction, so setting `lease_expires_at = now()` and running the
+    # reaper's own SQL back-to-back on ONE connection/transaction is the
+    # only way to pin both sides of the boundary to the identical instant
+    # and prove strict `<` (not `<=`).
+    with pg_pool.connection() as conn:
+        # Force explicit-transaction mode: a connection previously borrowed
+        # by `refresh_crm_export` (src/data/refresh.py) sets `autocommit =
+        # True` and never resets it before returning to the pool, so a
+        # connection this test draws could otherwise silently run each
+        # statement as its own committed transaction -- breaking the
+        # same-transaction assumption this adjacency probe depends on.
+        conn.autocommit = False
+        conn.execute("UPDATE work_items SET lease_expires_at = now() WHERE id = %s", (item_id,))
+        rows = conn.execute(reaper._REAP_SQL, {"max_attempts": 5}).fetchall()
 
-    assert reaped == []
+    assert rows == []
     with db.cursor() as cur:
         cur.execute("SELECT status FROM work_items WHERE id = %s", (item_id,))
         (status,) = cur.fetchone()
