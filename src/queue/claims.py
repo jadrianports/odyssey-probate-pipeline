@@ -14,7 +14,9 @@ racing a reaper-reassigned item is fenced out at 0 rows, never raises
 exponential+jitter `available_at` backoff while under the retry budget,
 else lands terminal `failed` carrying `last_error`/`retry_count` (QUEUE-07,
 D-08/D-09/D-10). `fail_item_terminal` skips the budget check entirely for
-parser-drift/incomplete-case failures (D-09).
+parser-drift/incomplete-case failures (D-09). `requeue_item` (QUEUE-08,
+D-11) resets a `failed` row to a fresh retry budget while preserving
+`last_error` for the operator UI.
 
 All values are bound via psycopg parameters (`%(name)s`) -- no f-string or
 `.format()`-built SQL anywhere in this module (threat T-03-05, V5). Every
@@ -101,6 +103,16 @@ SET status = 'failed',
     claimed_by = NULL, lease_token = NULL, lease_expires_at = NULL,
     last_error = %(error)s
 WHERE id = %(id)s AND lease_token = %(lease_token)s AND status = 'claimed'
+"""
+
+_REQUEUE_SQL = """
+UPDATE work_items
+SET status = 'pending',
+    retry_count = 0,
+    requeue_count = requeue_count + 1,
+    available_at = now(),
+    claimed_by = NULL, lease_token = NULL, lease_expires_at = NULL
+WHERE id = %(id)s AND status = 'failed'
 """
 
 # Auxiliary lookup (not one of the fenced state-transition statements above):
@@ -248,6 +260,17 @@ def fail_item_retryable(
             },
         )
     return applied
+
+
+def requeue_item(pool: "ConnectionPool", item_id: int) -> bool:
+    """Operator requeue (QUEUE-08, D-11): resets a `failed` row to a fresh
+    retry budget (`retry_count=0`, `available_at=now()`, lease cleared,
+    `requeue_count` bumped), preserving `last_error` for the UI. A no-op
+    (0 rows, `False`) on a claimed/done/absent id -- never an error.
+    """
+    with pool.connection() as conn:
+        cur = conn.execute(_REQUEUE_SQL, {"id": item_id})
+        return cur.rowcount == 1
 
 
 def fail_item_terminal(
