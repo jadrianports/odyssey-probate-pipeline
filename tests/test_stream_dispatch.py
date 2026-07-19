@@ -1,6 +1,18 @@
-"""Dispatch CLI tests (Task 1; QUEUE-01, D-02/D-14/D-15).
+"""Dispatch CLI + consumer discovery loop tests (QUEUE-01, D-02/D-14/D-15).
 
-Extended by Task 2 with `consumer.py`'s discovery loop tests.
+Task 1 covers `dispatch`: a submit writes one `jobs` row and one
+`jobs:discover` Stream entry carrying only the five metadata fields; a
+duplicate submit reuses the same `job_id` via the SETNX idempotency
+reservation, with no second Stream entry.
+
+Task 2 covers `consumer.py`'s discovery loop against a network-free
+`FixtureReplayTransport`. The committed `tests/fixtures/happy_path/` search
+fixtures are all truncated 200-row pages (every one hits the portal's
+display cap and would recurse `collect_all_pages` into a date-range split
+with no matching fixture) -- unsuitable for a small, deterministic discovery
+test. `_discovery_fixtures` below builds a minimal session -> node-select ->
+search fixture set, keyed exactly as `src.replay.keys.semantic_key` derives
+production requests, covering a small, non-truncated result page instead.
 
 Requires a running Redis and Postgres (docker compose up -d redis postgres).
 """
@@ -9,11 +21,99 @@ from __future__ import annotations
 
 import os
 
+import httpx
 import pytest
 
-from src.queue.dispatch import STREAM, dispatch, main as dispatch_main
+from src.queue.consumer import GROUP, STREAM, consume_once, ensure_group, extract_case_ids, run_discovery
+from src.queue.dispatch import dispatch, main as dispatch_main
+from src.replay.keys import SemanticKey, semantic_key
+from src.replay.transport import FixtureReplayTransport
+from src.sources.odyssey.factory import build_source
+from src.sources.odyssey.httpx_source import NODE, SEARCH
+from src.throttle.interface import InProcessTokenBucket
 
 pytestmark = [pytest.mark.requires_redis, pytest.mark.requires_postgres]
+
+NODE_SELECT_HTML = """
+<html><body><form>
+<input type="hidden" name="__VIEWSTATE" value="STATE">
+<input type="hidden" name="__EVENTVALIDATION" value="EVAL">
+<input type="hidden" name="__VIEWSTATEGENERATOR" value="GEN1">
+<input type="text" name="DateFiledOnAfter" id="DateFiledOnAfter" value="">
+<input type="text" name="DateFiledOnBefore" id="DateFiledOnBefore" value="">
+<select name="SortBy"><option value="fileddate" selected>Date Filed</option></select>
+</form></body></html>
+"""
+
+SESSION_LANDING_HTML = "<html><body>Montgomery County District Clerk</body></html>"
+
+_SESSION_COOKIES = [
+    ("set-cookie", "ASP.NET_SessionId=disc0000000000000000000000; Path=/"),
+    ("set-cookie", ".ASPXFORMSPUBLICACCESS=1; Path=/"),
+]
+
+
+def _fast_throttle() -> InProcessTokenBucket:
+    """No meaningful delay -- replay issues zero real requests (mirrors
+    tests/test_odyssey_search.py's fast_replay_throttle)."""
+    return InProcessTokenBucket(1000.0, 1000)
+
+
+def _search_results_html(case_ids: list[str]) -> str:
+    """A small, non-truncated search-results page: one CaseID link per row,
+    no truncation warning -- collect_all_pages returns exactly this one page.
+    """
+    rows = "".join(
+        f'<a href="CaseDetail.aspx?CaseID={cid}" style="color: blue">26-{cid}</a>'
+        for cid in case_ids
+    )
+    return f"<html><body>{rows}</body></html>"
+
+
+def _discovery_fixtures(
+    date_from: str, date_to: str, case_ids: list[str]
+) -> dict[SemanticKey, httpx.Response]:
+    fixtures: dict[SemanticKey, httpx.Response] = {}
+
+    session_request = httpx.Request("GET", SEARCH)
+    fixtures[semantic_key(session_request)] = httpx.Response(
+        200, request=session_request, text=SESSION_LANDING_HTML, headers=_SESSION_COOKIES
+    )
+
+    node_request = httpx.Request("POST", SEARCH, data=NODE)
+    fixtures[semantic_key(node_request)] = httpx.Response(
+        200, request=node_request, text=NODE_SELECT_HTML
+    )
+
+    search_fields = {
+        "SearchBy": "6",
+        "SearchType": "CASE",
+        "SearchMode": "FILED",
+        "DateFiledOnAfter": date_from,
+        "DateFiledOnBefore": date_to,
+        **NODE,
+    }
+    search_request = httpx.Request("POST", SEARCH, data=search_fields)
+    fixtures[semantic_key(search_request)] = httpx.Response(
+        200, request=search_request, text=_search_results_html(case_ids)
+    )
+    return fixtures
+
+
+def _source_builder_for(case_ids: list[str], date_from: str, date_to: str):
+    """A `source_builder` closure standing in for `build_source(throttle=...,
+    transport=...)` (the production default), wired to a small replay set
+    covering exactly `[date_from, date_to]`.
+    """
+    fixtures = _discovery_fixtures(date_from, date_to, case_ids)
+
+    def builder(*, throttle=None, transport=None):
+        del throttle, transport  # this test controls both explicitly
+        return build_source(
+            throttle=_fast_throttle(), transport=FixtureReplayTransport(fixtures)
+        )
+
+    return builder
 
 
 @pytest.fixture(autouse=True)
@@ -91,3 +191,91 @@ def test_dispatch_cli_prints_job_id(db, redis_client, pg_pool, monkeypatch, caps
 
     captured = capsys.readouterr()
     assert f"job_id={job_id}" in captured.out
+
+
+# -- Task 2: consumer -- consumer group + XREADGROUP + idempotent seeding ---
+
+
+def test_ensure_group_is_idempotent(redis_client):
+    ensure_group(redis_client)
+    ensure_group(redis_client)  # must not raise BUSYGROUP
+
+
+def test_extract_case_ids_dedups_within_page_preserves_order():
+    html = (
+        '<a href="CaseDetail.aspx?CaseID=100">a</a>'
+        '<a href="CaseDetail.aspx?CaseID=200">b</a>'
+        '<a href="CaseDetail.aspx?CaseID=100">a again</a>'
+    )
+    assert extract_case_ids(html) == ["100", "200"]
+
+
+def test_consume_once_seeds_work_items_and_acks(db, redis_client, pg_pool):
+    ensure_group(redis_client)
+    job_id = dispatch(redis_client, pg_pool, "odyssey", "04/01/2026", "04/02/2026")
+
+    case_ids = ["9001", "9002", "9003"]
+    builder = _source_builder_for(case_ids, "04/01/2026", "04/02/2026")
+
+    result = consume_once(redis_client, pg_pool, source_builder=builder)
+
+    assert result is not None
+    assert result.reported_count == 3
+    assert result.collected_count == 3
+
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT case_id FROM work_items WHERE job_id = %s ORDER BY case_id", (job_id,)
+        )
+        seeded = [row[0] for row in cur.fetchall()]
+    assert seeded == sorted(case_ids)
+
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
+def test_run_discovery_reseed_is_idempotent(db, redis_client, pg_pool):
+    ensure_group(redis_client)
+    job_id = dispatch(redis_client, pg_pool, "odyssey", "05/01/2026", "05/02/2026")
+    fields = {
+        "job_id": str(job_id),
+        "source": "odyssey",
+        "date_from": "05/01/2026",
+        "date_to": "05/02/2026",
+        "overlap_days": "0",
+    }
+    case_ids = ["9101", "9102"]
+    builder = _source_builder_for(case_ids, "05/01/2026", "05/02/2026")
+
+    first = run_discovery(redis_client, pg_pool, fields, source_builder=builder)
+    second = run_discovery(redis_client, pg_pool, fields, source_builder=builder)
+
+    assert first.reported_count == 2
+    assert first.collected_count == 2
+    assert second.reported_count == 2  # still rendered on the page
+    assert second.collected_count == 0  # ON CONFLICT DO NOTHING -- no dup rows
+
+    with db.cursor() as cur:
+        cur.execute("SELECT count(*) FROM work_items WHERE job_id = %s", (job_id,))
+        assert cur.fetchone()[0] == 2
+
+
+def test_consume_once_empty_discovery_seeds_zero_and_still_acks(db, redis_client, pg_pool):
+    ensure_group(redis_client)
+    dispatch(redis_client, pg_pool, "odyssey", "06/01/2026", "06/02/2026")
+    builder = _source_builder_for([], "06/01/2026", "06/02/2026")
+
+    result = consume_once(redis_client, pg_pool, source_builder=builder)
+
+    assert result is not None
+    assert result.reported_count == 0
+    assert result.collected_count == 0
+
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
+def test_consume_once_returns_none_when_no_message_available(redis_client, pg_pool):
+    ensure_group(redis_client)
+    result = consume_once(redis_client, pg_pool, block_ms=100)
+    assert result is None
