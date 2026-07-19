@@ -15,6 +15,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import redis
 
 from src.data.migrate import run as run_migrations
 from src.data.pool import build_pool
@@ -26,13 +27,31 @@ SCENARIOS_DIR = FIXTURES_DIR / "scenarios"
 # Default matches docker-compose.yml's postgres service (host port 5433).
 _TEST_DATABASE_URL_DEFAULT = "postgresql://odyssey:odyssey@localhost:5433/odyssey"
 
-# Phase 2 tables truncated between `requires_postgres` tests. Plan 03's
-# migrations create these; the truncate is checked against
+# Default matches docker-compose.yml's redis service (host port 6379).
+_TEST_REDIS_URL_DEFAULT = "redis://localhost:6379/0"
+
+# Tables truncated between `requires_postgres` tests. The Phase 2 migrations
+# create parties/cases/job_runs; Phase 3 Plan 01's migrations add
+# jobs/work_items (queue substrate). The truncate is checked against
 # information_schema rather than assumed to exist, so it still no-ops
 # cleanly for any DB test that runs before the schema fixture applies
 # migrations (RESEARCH.md Wave 0 Gaps; 02-01-PLAN.md Task 3 acceptance
 # criteria).
-_PHASE2_TABLES = ("parties", "cases", "job_runs")
+_TRUNCATE_TABLES = ("parties", "cases", "job_runs", "work_items", "jobs")
+
+
+@pytest.fixture(scope="session")
+def redis_client():
+    """Session-scoped `redis.Redis` client for `requires_redis` tests.
+
+    Points at `REDIS_URL`, defaulting to the compose Redis service. Mirrors
+    `pg_pool`'s shape, but with no migration-equivalent step -- Redis holds
+    no schema to apply first (RESEARCH.md Wave 0 Gaps).
+    """
+    url = os.environ.get("REDIS_URL", _TEST_REDIS_URL_DEFAULT)
+    client = redis.Redis.from_url(url, decode_responses=True)
+    yield client
+    client.close()
 
 
 @pytest.fixture(scope="session")
@@ -60,8 +79,8 @@ def db(pg_pool):
     Pitfall 2): `REFRESH MATERIALIZED VIEW CONCURRENTLY` (Plan 05) cannot run
     inside a transaction block, so tests need a committed, clean table state
     between runs rather than a wrapping rollback. Teardown truncates only the
-    Phase 2 tables that actually exist yet (`information_schema` lookup), so
-    it is a clean no-op before Plan 03's migrations create them.
+    tables that actually exist yet (`information_schema` lookup), so it is a
+    clean no-op before the migrations that create them have run.
     """
     with pg_pool.connection() as conn:
         try:
@@ -71,7 +90,7 @@ def db(pg_pool):
                 cur.execute(
                     "SELECT table_name FROM information_schema.tables "
                     "WHERE table_schema = 'public' AND table_name = ANY(%s)",
-                    (list(_PHASE2_TABLES),),
+                    (list(_TRUNCATE_TABLES),),
                 )
                 existing = [row[0] for row in cur.fetchall()]
                 if existing:
