@@ -11,6 +11,7 @@ Requires a running Redis (docker compose up -d redis) -- requires_redis.
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -72,3 +73,59 @@ def test_aggregate_rate_stays_at_or_under_ceiling(redis_client, clean_ratelimit_
     assert elapsed >= lower_bound * 0.8
     observed_rate = n_calls / elapsed
     assert observed_rate <= rate * 1.5  # generous upper tolerance
+
+
+def test_draining_odyssey_does_not_delay_mcad_acquire(redis_client, clean_ratelimit_keys):
+    # Per-host independence (QUEUE-06): ratelimit:odyssey and ratelimit:mcad
+    # are separate hashes, so draining one must not delay the other.
+    rate = 10.0
+    burst = 1
+    bucket = RedisTokenBucket(redis_client, rate_per_sec=rate, burst=burst)
+    bucket.acquire("odyssey")  # drains the odyssey burst
+    start = time.monotonic()
+    bucket.acquire("mcad")  # mcad bucket is untouched, full burst available
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.1
+
+
+def test_empty_bucket_wait_is_within_tolerance_of_deficit_over_rate(redis_client, clean_ratelimit_keys):
+    # Adjacency edge: when tokens reaches exactly 0, the next acquire's
+    # internal wait is one token-time (1/rate), not zero or negative.
+    # Calls the registered script directly (bypassing acquire()'s sleep) so
+    # the wait value itself -- not just elapsed wall time -- is inspected.
+    rate = 10.0
+    burst = 1
+    bucket = RedisTokenBucket(redis_client, rate_per_sec=rate, burst=burst)
+    bucket.acquire("03-03-test")  # tokens: burst(1) -> 0
+
+    wait_for = float(bucket._script(keys=["ratelimit:03-03-test"], args=[rate, burst]))
+    expected = 1 / rate  # deficit of 1 token / rate
+    assert wait_for == pytest.approx(expected, rel=0.1)
+
+
+def test_concurrent_acquires_against_one_host_hold_the_aggregate_ceiling(
+    redis_client, clean_ratelimit_keys
+):
+    # Ordering edge: Redis's single-threaded script execution serializes
+    # concurrent EVAL calls, so aggregate tokens consumed never exceed
+    # burst + rate*elapsed even under real thread concurrency.
+    rate = 20.0
+    burst = 2
+    n_threads = 6
+    calls_per_thread = 2
+    bucket = RedisTokenBucket(redis_client, rate_per_sec=rate, burst=burst)
+
+    def worker():
+        for _ in range(calls_per_thread):
+            bucket.acquire("odyssey")
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=n_threads) as executor:
+        futures = [executor.submit(worker) for _ in range(n_threads)]
+        for f in futures:
+            f.result()
+    elapsed = time.monotonic() - start
+
+    total_calls = n_threads * calls_per_thread
+    lower_bound = (total_calls - burst) / rate
+    assert elapsed >= lower_bound * 0.8  # generous tolerance for scheduling jitter
