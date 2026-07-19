@@ -1,0 +1,36 @@
+# Never let the AI-attribution-free repo convention (STATE.md § Repo
+# Conventions) leak into a built image, and keep the build context small.
+.planning
+.claude
+.git
+.gitignore
+.mcp.json
+
+# Test suite and fixtures are NOT baked into the lean image (Dockerfile
+# comment) -- the network-free replay demo bind-mounts only
+# tests/fixtures/happy_path at compose runtime instead.
+tests
+
+# Python/tooling artifacts
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.ruff_cache
+*.egg-info
+.venv
+venv
+
+# Node/frontend artifacts (Phase 5 dashboard) -- irrelevant to this backend
+# image, excluded pre-emptively so a future frontend addition never bloats
+# the worker/reaper build context.
+node_modules
+dist
+build
+
+# Local-only artifacts
+benchmarks
+database
+tools
+.env
+*.log

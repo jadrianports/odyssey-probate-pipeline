@@ -40,7 +40,6 @@ import httpx
 from src.sources.odyssey.config import OdysseyConfig
 from src.sources.odyssey.errors import OdysseyError
 from src.sources.odyssey.httpx_source import HttpxOdysseySource
-from src.sources.odyssey.playwright_source import PlaywrightOdysseySource
 from src.sources.odyssey.protocol import OdysseySource
 from src.throttle.interface import RateLimiter
 
@@ -78,6 +77,17 @@ def build_source(
                 "fixture could be injected into that navigation. `bench --replay` "
                 "benchmarks httpx only; use `bench --live` for the two-engine table."
             )
+        # Imported lazily, not at module scope (03-08 fix, Rule 1): Playwright
+        # is a [dev]-only dependency (OPS-06) deliberately absent from the
+        # lean worker/reaper image (Dockerfile) -- every module that imports
+        # `build_source` (src/queue/worker.py, src/queue/consumer.py) would
+        # otherwise crash with ModuleNotFoundError before a single httpx-only
+        # request, even when engine="httpx"/"replay" is the only thing ever
+        # requested in that process. Deferring the import to this branch
+        # means the playwright dependency is only ever touched when
+        # engine="playwright" is actually asked for.
+        from src.sources.odyssey.playwright_source import PlaywrightOdysseySource
+
         return PlaywrightOdysseySource(cfg, throttle=throttle)
 
     return HttpxOdysseySource(cfg, throttle=throttle, transport=transport)

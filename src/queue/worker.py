@@ -84,6 +84,8 @@ from src.queue.claims import (
     fail_item_terminal,
 )
 from src.queue.finalize import all_terminal, maybe_finalize
+from src.replay.happy_path import load_replay_fixtures
+from src.replay.transport import FixtureReplayTransport
 from src.sources.mcad.enricher import McadEnricher, needs_enrichment
 from src.sources.mcad.token import McadTokenAccessor
 from src.sources.odyssey.errors import (
@@ -110,6 +112,23 @@ logger = get_logger(__name__)
 # smaller/larger deployment without a code change.
 WORKER_CONCURRENCY_ENV = "WORKER_CONCURRENCY"
 _DEFAULT_CONCURRENCY = 8
+
+# 03-08 deviation (Rule 2): this module had no fixture-replay wiring before
+# Plan 08 -- REPLAY=true (compose env) / --replay (CLI) makes every worker
+# thread's OWN source (still built once per thread, QUEUE-05 unchanged) ride
+# `FixtureReplayTransport` over the committed `tests/fixtures/happy_path/`
+# set instead of the live, VPN-gated portal, so the docker-kill durability
+# demo this plan packages is network-free (PROJECT.md offline demo). Forces
+# `engine="httpx"` regardless of `--engine` -- `build_source` already
+# refuses `engine="playwright"` combined with `transport=` (D-09).
+REPLAY_ENV = "REPLAY"
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 _DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 
@@ -354,11 +373,13 @@ def main(argv: list[str] | None = None) -> int:
     until every item is terminal, then shut down.
 
     Runnable as `python -m src.queue.worker --job-id 1 [--concurrency 8]
-    [--engine httpx]`. `--job-id` is this module's own addition (not spelled
-    out in 03-07-PLAN.md's action text) -- `run_pool`/`claim_next` are
-    structurally scoped to one job (`claims.py`'s `claim_next(pool, job_id,
-    ...)`), so the CLI needs a way to name which job to work; see
-    03-07-SUMMARY.md.
+    [--engine httpx] [--replay]`. `--job-id` is this module's own addition
+    (not spelled out in 03-07-PLAN.md's action text) -- `run_pool`/
+    `claim_next` are structurally scoped to one job (`claims.py`'s
+    `claim_next(pool, job_id, ...)`), so the CLI needs a way to name which
+    job to work; see 03-07-SUMMARY.md. `--replay` (default from the `REPLAY`
+    env var, see `REPLAY_ENV`) is Plan 08's own addition (03-08-SUMMARY.md)
+    for the network-free docker-kill demo.
     """
     arg_parser = argparse.ArgumentParser(
         description="Run the worker pool for one job to completion (QUEUE-05)."
@@ -366,6 +387,13 @@ def main(argv: list[str] | None = None) -> int:
     arg_parser.add_argument("--job-id", type=int, required=True, dest="job_id")
     arg_parser.add_argument("--concurrency", type=int, default=None)
     arg_parser.add_argument("--engine", default=DEFAULT_ENGINE)
+    arg_parser.add_argument(
+        "--replay",
+        action="store_true",
+        default=_env_flag(REPLAY_ENV),
+        help="Ride FixtureReplayTransport over tests/fixtures/happy_path instead of "
+        "the live portal (default: the REPLAY env var).",
+    )
     args = arg_parser.parse_args(argv)
 
     dsn = os.environ.get("DATABASE_URL")
@@ -381,9 +409,17 @@ def main(argv: list[str] | None = None) -> int:
     accessor = McadTokenAccessor(mcad_client, mcad_bucket)
     enricher = McadEnricher(mcad_client, accessor, mcad_bucket)
 
+    engine = "httpx" if args.replay else args.engine
+    transport = FixtureReplayTransport(load_replay_fixtures()) if args.replay else None
+
     logger.info(
         "worker pool starting",
-        extra={"job_id": args.job_id, "concurrency": args.concurrency, "engine": args.engine},
+        extra={
+            "job_id": args.job_id,
+            "concurrency": args.concurrency,
+            "engine": engine,
+            "replay": args.replay,
+        },
     )
     handle = run_pool(
         pool,
@@ -391,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
         enricher,
         args.job_id,
         concurrency=args.concurrency,
-        source_builder=lambda: build_source(engine=args.engine, throttle=bucket),
+        source_builder=lambda: build_source(engine=engine, throttle=bucket, transport=transport),
     )
     try:
         _wait_for_job_terminal(pool, args.job_id, poll_interval=_DEFAULT_POLL_INTERVAL_SECONDS)

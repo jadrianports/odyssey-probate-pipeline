@@ -44,6 +44,7 @@ Stream carries only job/source/date metadata, and every log call below logs
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import socket
@@ -53,8 +54,14 @@ from typing import TYPE_CHECKING, Callable
 import redis as redis_module
 
 from src.common.logging import get_logger
+from src.data.migrate import run_migrations
+from src.data.pool import build_pool
+from src.replay.happy_path import load_replay_fixtures
+from src.replay.transport import FixtureReplayTransport
 from src.sources.odyssey.factory import build_source
 from src.sources.odyssey.pager import PaginationLoopError
+from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC
+from src.throttle.redis_bucket import RedisTokenBucket
 
 if TYPE_CHECKING:
     import redis
@@ -74,6 +81,18 @@ CONSUMER_NAME = f"worker-{socket.gethostname()}-{os.getpid()}"
 # (RESEARCH.md § Stream Topology's poison-pill circuit breaker) -- its jobs
 # row is marked degraded directly rather than reclaimed forever.
 POISON_THRESHOLD = 3
+
+# 03-08 deviation (Rule 2): this module had no process entry point before
+# Plan 08 -- see main()'s own docstring. REPLAY=true (compose env) /
+# --replay (CLI) mirrors src/queue/worker.py's own flag of the same name.
+REPLAY_ENV = "REPLAY"
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 # The portal's own CaseID=(\d+) link pattern (src/bench/caseids.py's
 # docstring), as it appears in a search-result row's anchor href -- there is
@@ -403,3 +422,73 @@ def reclaim_stale_discoveries(
         if next_start == "0-0":
             break
     return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: apply pending migrations, build the pool + Redis
+    client + token bucket, ensure the `discoverers` consumer group exists,
+    then consume `jobs:discover` messages -- one (`--once`) or forever.
+
+    Runnable as `python -m src.queue.consumer [--once] [--poll-interval 1]
+    [--replay]`. This module (`ensure_group`/`extract_case_ids`/
+    `run_discovery`/`consume_once`) had no process entry point before Plan
+    08 -- Plans 04/06 deliberately built it as separately-callable pieces
+    without one ("not its own polling main()/CLI entry point, matching the
+    plan's literal task scope", 03-06-SUMMARY.md). Plan 08 adds this CLI
+    (03-08-SUMMARY.md, Rule 2): without a way to run the discoverer, a
+    dispatched job's `jobs:discover` message is never consumed and
+    `work_items` is never seeded, making the docker-kill durability demo
+    this plan packages impossible to run at all. `--replay` (default from
+    the `REPLAY` env var, `REPLAY_ENV`) mirrors `src/queue/worker.py`'s own
+    flag for the same network-free reason (PROJECT.md offline demo);
+    `throttle` is wired to a real `RedisTokenBucket` (T-03-03's polite
+    per-host ceiling applies to discovery's search/pagination requests too,
+    not only the worker pool's detail fetches).
+    """
+    arg_parser = argparse.ArgumentParser(
+        description="Run the discoverer consumer-group loop (QUEUE-01/03)."
+    )
+    arg_parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Consume a single available message then exit (default: loop forever).",
+    )
+    arg_parser.add_argument("--poll-interval", type=float, default=1.0, dest="poll_interval")
+    arg_parser.add_argument(
+        "--replay",
+        action="store_true",
+        default=_env_flag(REPLAY_ENV),
+        help="Ride FixtureReplayTransport over tests/fixtures/happy_path instead of "
+        "the live portal (default: the REPLAY env var).",
+    )
+    args = arg_parser.parse_args(argv)
+
+    dsn = os.environ.get("DATABASE_URL")
+    run_migrations(dsn=dsn)
+
+    pool = build_pool(dsn=dsn)
+    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    redis_client = redis_module.Redis.from_url(redis_url, decode_responses=True)
+    bucket = RedisTokenBucket(redis_client, ODYSSEY_RATE_PER_SEC, ODYSSEY_BURST)
+    transport = FixtureReplayTransport(load_replay_fixtures()) if args.replay else None
+
+    ensure_group(redis_client)
+    logger.info(
+        "discoverer starting", extra={"once": args.once, "replay": args.replay}
+    )
+    block_ms = int(args.poll_interval * 1000)
+    try:
+        if args.once:
+            consume_once(redis_client, pool, throttle=bucket, transport=transport, block_ms=block_ms)
+        else:
+            while True:
+                consume_once(redis_client, pool, throttle=bucket, transport=transport, block_ms=block_ms)
+    finally:
+        pool.close()
+        redis_client.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
