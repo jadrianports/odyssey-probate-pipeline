@@ -1,0 +1,219 @@
+"""Worker pool tests (QUEUE-05): one-session-per-worker proof + network-free
+end-to-end completion.
+
+Covers 03-07-PLAN.md Task 3 `<behavior>`: each worker thread calls the
+injected `source_builder` exactly once regardless of how many items it
+processes (Test 1, unit-level spy); an end-to-end `run_pool` run over
+`FixtureReplayTransport`-backed fixtures drives every seeded item to `done`,
+leaves zero `claimed` rows, and finalizes the job exactly once (Test 2,
+integration).
+
+Manual-Only (not a CI assertion, RESEARCH.md § Manual-Only): the actual
+8-session-vs-shared *timing* demonstration (2.8x) is `.planning/spikes/
+spike_sessions.py`, run live against the real portal -- this file only
+proves the STRUCTURAL property (`source_builder` called once per thread),
+which is what QUEUE-05 requires of this codebase; it does not re-measure
+the live speedup.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from src.queue.finalize import count_by_status
+from src.queue.worker import run_pool
+from src.replay.transport import FixtureReplayTransport
+from src.sources.odyssey.errors import BlockedError
+from src.sources.odyssey.factory import build_source
+from tests.test_replay_mode import PRIMARY_CASE_ID, build_full_flow_fixtures, fast_replay_throttle
+
+pytestmark = pytest.mark.requires_postgres
+
+# CaseIDs for tests/fixtures/happy_path/detail_*.json (see that directory's
+# sidecars) -- a small subset of the 11 captured fixtures is enough to prove
+# the e2e pool run without paying for all of them.
+_E2E_CASE_IDS = [PRIMARY_CASE_ID, "2876993", "2877445"]
+
+_POLL_INTERVAL = 0.05
+_WAIT_TIMEOUT_S = 15.0
+
+
+def _seed_job(db):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO jobs (source, date_from, date_to) VALUES (%s, %s, %s) RETURNING id",
+            ("odyssey", "2026-01-01", "2026-01-31"),
+        )
+        job_id = cur.fetchone()[0]
+    db.commit()
+    return job_id
+
+
+def _seed_work_item(db, job_id, case_id):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO work_items (job_id, case_id) VALUES (%s, %s) RETURNING id",
+            (job_id, case_id),
+        )
+        item_id = cur.fetchone()[0]
+    db.commit()
+    return item_id
+
+
+def _wait_until(predicate, timeout=_WAIT_TIMEOUT_S, interval=0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+class _NoOpBucket:
+    """A `RateLimiter` that never blocks -- these tests issue zero real
+    requests, so there is nothing to be polite to (mirrors
+    `tests/test_replay_mode.py::fast_replay_throttle`, but for the
+    queue-level bucket rather than the Source's own internal one)."""
+
+    def acquire(self, host_key: str) -> None:
+        return None
+
+
+class _StubEnricher:
+    """Always reports no match -- never opens a socket, and Test 1/Test 2
+    both care about the queue/worker-pool mechanics, not MCAD's own
+    behavior (that is Plan 05's test surface)."""
+
+    def lookup(self, full_name: str, case_number: str | None = None) -> dict | None:
+        return None
+
+
+class _FakeBlockedSource:
+    """Every `fetch_detail` call raises `BlockedError` immediately -- Test 1
+    only needs threads to start up and process *something*, not a real
+    parse; a typed, retryable failure keeps the claim/requeue cycle short
+    and avoids depending on real HTML fixtures for a purely structural
+    proof."""
+
+    def fetch_detail(self, case_id: str) -> str:
+        raise BlockedError("stub source -- structural test only", case_id=case_id)
+
+
+class _SpySourceBuilder:
+    """Counts calls per calling *thread* (not per item) -- QUEUE-05's whole
+    claim is that this count equals the worker concurrency, never the item
+    count."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.calls_by_thread: dict[int, int] = {}
+
+    def __call__(self):
+        tid = threading.get_ident()
+        with self._lock:
+            self.calls_by_thread[tid] = self.calls_by_thread.get(tid, 0) + 1
+        return _FakeBlockedSource()
+
+
+def test_source_builder_called_exactly_once_per_worker_thread(db, pg_pool):
+    """QUEUE-05: with concurrency=4 and more items than threads, each thread
+    builds its OWN session exactly once -- never once per item."""
+    job_id = _seed_job(db)
+    for i in range(8):
+        _seed_work_item(db, job_id, f"9{i:03d}")
+
+    spy = _SpySourceBuilder()
+    stop_event = threading.Event()
+    handle = run_pool(
+        pg_pool,
+        _NoOpBucket(),
+        _StubEnricher(),
+        job_id,
+        concurrency=4,
+        source_builder=spy,
+        poll_interval=_POLL_INTERVAL,
+        stop_event=stop_event,
+    )
+    try:
+        # Long enough for all 8 items to be claimed, fail (BlockedError ->
+        # retryable requeue with backoff), and for every thread to fall
+        # back to idle polling at least once.
+        time.sleep(1.0)
+    finally:
+        handle.shutdown(wait=True)
+
+    assert len(spy.calls_by_thread) == 4
+    assert all(count == 1 for count in spy.calls_by_thread.values())
+
+
+def test_run_pool_completes_and_finalizes_a_job_network_free(monkeypatch, db, pg_pool):
+    """Integration: seed real CaseIDs with captured detail fixtures, run the
+    pool against `FixtureReplayTransport`, and assert every item reaches
+    `done`, the job finalizes exactly once, and zero sockets are opened."""
+
+    def _raise(*args, **kwargs):
+        raise AssertionError("replay run must not open a socket")
+
+    import socket
+
+    monkeypatch.setattr(socket, "socket", _raise)
+    monkeypatch.setattr(socket, "create_connection", _raise)
+
+    job_id = _seed_job(db)
+    for case_id in _E2E_CASE_IDS:
+        _seed_work_item(db, job_id, case_id)
+
+    fixtures = build_full_flow_fixtures()
+    bucket = fast_replay_throttle()
+
+    def source_builder():
+        transport = FixtureReplayTransport(fixtures)
+        return build_source(throttle=bucket, transport=transport)
+
+    stop_event = threading.Event()
+    handle = run_pool(
+        pg_pool,
+        bucket,
+        _StubEnricher(),
+        job_id,
+        concurrency=2,
+        source_builder=source_builder,
+        poll_interval=_POLL_INTERVAL,
+        stop_event=stop_event,
+    )
+    try:
+        completed = _wait_until(
+            lambda: count_by_status(pg_pool, job_id)["pending"] == 0
+            and count_by_status(pg_pool, job_id)["claimed"] == 0
+        )
+    finally:
+        handle.shutdown(wait=True)
+
+    assert completed, f"items never reached terminal: {count_by_status(pg_pool, job_id)}"
+
+    counts = count_by_status(pg_pool, job_id)
+    assert counts["done"] == len(_E2E_CASE_IDS)
+    assert counts["failed"] == 0
+    assert counts["claimed"] == 0
+    assert counts["pending"] == 0
+
+    with db.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM job_runs WHERE job_id = %s", (job_id,))
+        (job_run_count,) = cur.fetchone()
+        cur.execute("SELECT status FROM jobs WHERE id = %s", (job_id,))
+        (job_status,) = cur.fetchone()
+        cur.execute(
+            "SELECT case_id, COUNT(*) FROM work_items WHERE job_id = %s GROUP BY case_id",
+            (job_id,),
+        )
+        per_case_counts = dict(cur.fetchall())
+
+    assert job_run_count == 1
+    assert job_status == "completed"
+    # Every seeded CaseID has exactly one work_items row -- no double-seed,
+    # no double-claim visible at the row level (UNIQUE(job_id, case_id)).
+    assert all(count == 1 for count in per_case_counts.values())
+    assert set(per_case_counts) == set(_E2E_CASE_IDS)
