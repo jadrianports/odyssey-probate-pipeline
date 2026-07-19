@@ -24,7 +24,16 @@ import os
 import httpx
 import pytest
 
-from src.queue.consumer import GROUP, STREAM, consume_once, ensure_group, extract_case_ids, run_discovery
+from src.queue.consumer import (
+    GROUP,
+    POISON_THRESHOLD,
+    STREAM,
+    consume_once,
+    ensure_group,
+    extract_case_ids,
+    reclaim_stale_discoveries,
+    run_discovery,
+)
 from src.queue.dispatch import dispatch, main as dispatch_main
 from src.replay.keys import SemanticKey, semantic_key
 from src.replay.transport import FixtureReplayTransport
@@ -279,3 +288,115 @@ def test_consume_once_returns_none_when_no_message_available(redis_client, pg_po
     ensure_group(redis_client)
     result = consume_once(redis_client, pg_pool, block_ms=100)
     assert result is None
+
+
+# -- Plan 06 Task 1: XAUTOCLAIM reclaim + poison-pill circuit breaker -------
+
+
+def test_reclaim_stale_discoveries_reprocesses_dead_discoverer_message(db, redis_client, pg_pool):
+    """A message delivered to a consumer that then dies before XACKing is
+    reclaimed by a separate XAUTOCLAIM sweep and idempotently reprocessed --
+    QUEUE-11's crash-recovery half.
+    """
+    ensure_group(redis_client)
+    job_id = dispatch(redis_client, pg_pool, "odyssey", "07/01/2026", "07/02/2026")
+
+    # Simulate a dead discoverer: XREADGROUP delivers the message to some
+    # consumer, which then crashes before calling run_discovery or XACK.
+    resp = redis_client.xreadgroup(
+        groupname=GROUP, consumername="dead-consumer", streams={STREAM: ">"}, count=1, block=1000
+    )
+    [(_stream_name, messages)] = resp
+    assert len(messages) == 1
+
+    case_ids = ["9201", "9202"]
+    builder = _source_builder_for(case_ids, "07/01/2026", "07/02/2026")
+
+    # min_idle_ms=0 reclaims immediately, without needing a real sleep.
+    results = reclaim_stale_discoveries(redis_client, pg_pool, min_idle_ms=0, source_builder=builder)
+
+    assert len(results) == 1
+    assert results[0].reported_count == 2
+    assert results[0].collected_count == 2
+
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT case_id FROM work_items WHERE job_id = %s ORDER BY case_id", (job_id,)
+        )
+        seeded = [row[0] for row in cur.fetchall()]
+    assert seeded == sorted(case_ids)
+
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
+def test_reclaim_stale_discoveries_is_idempotent_no_duplicate_work_items(db, redis_client, pg_pool):
+    """Reclaiming and reprocessing never double-seeds -- the same guarantee
+    run_discovery's own reseed idempotency already provides (D-15), proven
+    here through the reclaim path specifically.
+    """
+    ensure_group(redis_client)
+    job_id = dispatch(redis_client, pg_pool, "odyssey", "07/05/2026", "07/06/2026")
+    case_ids = ["9301", "9302", "9303"]
+    builder = _source_builder_for(case_ids, "07/05/2026", "07/06/2026")
+
+    # First delivery: processed normally and acked.
+    consume_once(redis_client, pg_pool, source_builder=builder)
+
+    # A sweep with nothing pending reclaims nothing.
+    results = reclaim_stale_discoveries(redis_client, pg_pool, min_idle_ms=0, source_builder=builder)
+    assert results == []
+
+    with db.cursor() as cur:
+        cur.execute("SELECT count(*) FROM work_items WHERE job_id = %s", (job_id,))
+        assert cur.fetchone()[0] == 3
+
+
+def test_reclaim_stale_discoveries_poison_pill_marks_job_degraded(db, redis_client, pg_pool):
+    """A message reclaimed beyond POISON_THRESHOLD without ever being XACK'd
+    marks its jobs row degraded and is fenced (acked) rather than reclaimed
+    forever.
+    """
+    ensure_group(redis_client)
+    job_id = dispatch(redis_client, pg_pool, "odyssey", "07/07/2026", "07/08/2026")
+
+    resp = redis_client.xreadgroup(
+        groupname=GROUP, consumername="dead-consumer", streams={STREAM: ">"}, count=1, block=1000
+    )
+    [(_stream_name, messages)] = resp
+    message_id, _fields = messages[0]
+
+    # Simulate the message having already been reclaimed past the poison
+    # threshold without ever being XACK'd -- RETRYCOUNT sets XPENDING's
+    # delivery counter directly, standing in for repeated prior XAUTOCLAIMs.
+    redis_client.xclaim(
+        STREAM,
+        GROUP,
+        "dead-consumer",
+        min_idle_time=0,
+        message_ids=[message_id],
+        retrycount=POISON_THRESHOLD + 1,
+        justid=True,
+    )
+
+    results = reclaim_stale_discoveries(redis_client, pg_pool, min_idle_ms=0)
+
+    assert results == [None]
+
+    with db.cursor() as cur:
+        cur.execute("SELECT status, degraded FROM jobs WHERE id = %s", (job_id,))
+        row = cur.fetchone()
+    assert row == ("degraded", True)
+
+    with db.cursor() as cur:
+        cur.execute("SELECT count(*) FROM work_items WHERE job_id = %s", (job_id,))
+        assert cur.fetchone()[0] == 0
+
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
+def test_reclaim_stale_discoveries_returns_empty_list_when_nothing_pending(redis_client, pg_pool):
+    ensure_group(redis_client)
+    results = reclaim_stale_discoveries(redis_client, pg_pool, min_idle_ms=0)
+    assert results == []

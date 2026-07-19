@@ -25,9 +25,12 @@ operational redefinition of "reported vs. collected").
 
 This module is deliberately structured as small, separately-callable pieces
 (`ensure_group` / `extract_case_ids` / `run_discovery` / `consume_once`)
-rather than one inlined loop -- Plan 06 extends `consume_once`'s call site
-with a periodic `XAUTOCLAIM` recovery sweep and reconciliation without
-needing to restructure this module.
+rather than one inlined loop -- Plan 06 extends this module with
+`reclaim_stale_discoveries`: a periodic, separate `XAUTOCLAIM` sweep
+recovering a dead discoverer's unacked message (with a delivery-count
+poison-pill circuit breaker), reusing `run_discovery` unchanged and
+exercising the same `ON CONFLICT (job_id, case_id) DO NOTHING` idempotent
+reseed path a normal `consume_once` delivery does.
 
 No case-level data (party name, address, DOD, attorney phone) is ever
 placed in a Redis key, a Stream message field, or a log line here -- the
@@ -62,6 +65,12 @@ GROUP = "discoverers"
 
 CONSUMER_NAME = f"worker-{socket.gethostname()}-{os.getpid()}"
 
+# A discovery message reclaimed (XCLAIM'd/XAUTOCLAIM'd) more than this many
+# times without ever being XACK'd is a Stream-level crash-loop signal
+# (RESEARCH.md § Stream Topology's poison-pill circuit breaker) -- its jobs
+# row is marked degraded directly rather than reclaimed forever.
+POISON_THRESHOLD = 3
+
 # The portal's own CaseID=(\d+) link pattern (src/bench/caseids.py's
 # docstring), as it appears in a search-result row's anchor href -- there is
 # no Phase 1 search-row extractor to reuse, so this is this plan's own.
@@ -71,6 +80,13 @@ _SEED_SQL = """
 INSERT INTO work_items (job_id, case_id)
 VALUES (%(job_id)s, %(case_id)s)
 ON CONFLICT (job_id, case_id) DO NOTHING
+"""
+
+# Also reused by Plan 06 Task 2's reconcile() for its PaginationLoopError
+# path -- a run-level failure is always persisted to the live `jobs` row
+# directly, never merely logged (threat T-03-02).
+_MARK_DEGRADED_SQL = """
+UPDATE jobs SET status = 'degraded', degraded = true WHERE id = %(job_id)s
 """
 
 
@@ -85,6 +101,16 @@ class DiscoveryResult:
 
     reported_count: int
     collected_count: int
+
+
+def _mark_degraded(pool: "ConnectionPool", job_id: int) -> None:
+    """Persist a run-level failure directly to the live `jobs` row (threat
+    T-03-02 -- never merely logged). Shared by `reclaim_stale_discoveries`'
+    poison-pill path and (Plan 06 Task 2) `reconcile`'s `PaginationLoopError`
+    path.
+    """
+    with pool.connection() as conn:
+        conn.execute(_MARK_DEGRADED_SQL, {"job_id": job_id})
 
 
 def ensure_group(redis_client: "redis.Redis") -> None:
@@ -201,3 +227,86 @@ def consume_once(
     )
     redis_client.xack(STREAM, GROUP, message_id)
     return result
+
+
+def reclaim_stale_discoveries(
+    redis_client: "redis.Redis",
+    pool: "ConnectionPool",
+    min_idle_ms: int = 120_000,
+    *,
+    source_builder: Callable[..., "OdysseySource"] = _default_source_builder,
+    throttle: object | None = None,
+    transport: object | None = None,
+) -> list[DiscoveryResult | None]:
+    """Recover a dead discoverer's unacked message via a separate `XAUTOCLAIM`
+    sweep (QUEUE-11, RESEARCH.md § Stream Topology) -- never inside
+    `consume_once`'s hot `XREADGROUP '>'` loop, which would re-deliver this
+    consumer's own still-pending entries every iteration and permanently
+    defeat `XAUTOCLAIM`'s idle-time staleness detection (module docstring,
+    RESEARCH.md Common Pitfalls).
+
+    Runs one full cursor pass over the `discoverers` group's pending entries
+    idle longer than `min_idle_ms` (`next_start` wraps back to `"0-0"`), then
+    returns. For each reclaimed message:
+
+    - If it has been delivered (`XPENDING`'s delivery counter, incremented on
+      every `XCLAIM`/`XAUTOCLAIM`) more than `POISON_THRESHOLD` times without
+      ever being `XACK`'d, this is the Stream-level poison-pill circuit
+      breaker: the job is marked degraded directly (`_mark_degraded`) and the
+      message is `XACK`'d to stop reclaiming it -- `None` is recorded for
+      that entry.
+    - Otherwise, `run_discovery` re-runs the discovery for that message
+      (idempotent reseed: `ON CONFLICT (job_id, case_id) DO NOTHING`, D-15 --
+      a reclaim never double-seeds) and the message is `XACK`'d.
+
+    Returns one `DiscoveryResult | None` per reclaimed message, in claim
+    order -- callers that only care whether anything was reclaimed can just
+    check the list's length.
+    """
+    next_start: str = "0-0"
+    results: list[DiscoveryResult | None] = []
+    while True:
+        next_start, claimed_entries, _deleted_ids = redis_client.xautoclaim(
+            name=STREAM,
+            groupname=GROUP,
+            consumername=CONSUMER_NAME,
+            min_idle_time=min_idle_ms,
+            start_id=next_start,
+            count=10,
+        )
+        for message_id, fields in claimed_entries:
+            job_id = int(fields["job_id"])
+            pending = redis_client.xpending_range(
+                STREAM, GROUP, min=message_id, max=message_id, count=1
+            )
+            times_delivered = pending[0]["times_delivered"] if pending else 0
+
+            if times_delivered > POISON_THRESHOLD:
+                _mark_degraded(pool, job_id)
+                logger.warning(
+                    "discovery message poison-pilled -- marking job degraded, "
+                    "no longer reclaiming",
+                    extra={
+                        "job_id": job_id,
+                        "message_id": message_id,
+                        "times_delivered": times_delivered,
+                    },
+                )
+                redis_client.xack(STREAM, GROUP, message_id)
+                results.append(None)
+                continue
+
+            result = run_discovery(
+                redis_client,
+                pool,
+                fields,
+                source_builder=source_builder,
+                throttle=throttle,
+                transport=transport,
+            )
+            redis_client.xack(STREAM, GROUP, message_id)
+            results.append(result)
+
+        if next_start == "0-0":
+            break
+    return results
