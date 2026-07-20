@@ -30,14 +30,42 @@ with distinct session ids genuinely parallelize.
 
 **Modeled, not live -- and that is the primary artifact, not a placeholder
 for one.** PROJECT.md: a demo needing the reviewer's machine to reach a
-VPN-gated county portal "dies on the reviewer's machine". This module ships
-no live mode at all -- `run_session_benchmark` constructs
-`SerializingReplayTransport` unconditionally, and the CLI's bare invocation
-(`main([])`) runs it with no flag required. Plan 03-10 adds an opt-in live
-arm as supplementary evidence on top of the seams left here
-(`SessionBenchResult.target`/`pass_criterion`/nullable `passed`/nullable
-`delay_s`); until it lands, no code path in this module can open a socket
-to `odyssey.mctx.org`.
+VPN-gated county portal "dies on the reviewer's machine". The CLI's bare
+invocation (`main([])`, no flags) always runs the network-free modeled path
+described above -- that default is unchanged by anything below.
+
+**The opt-in live-portal arm (Plan 03-10), supplementary only.** Passing
+`--live` (or `run_session_benchmark(..., live=True, throttle=...)` directly)
+runs the SAME independent-vs-shared A/B against the real portal, through the
+identical `source_builder` seam, as supplementary evidence that the modeled
+speedup holds against the real thing. It changes nothing about the default:
+SC#4 is closed by the modeled path alone. Reachable only behind two
+independent gates -- `--live` (`store_true`, default `False`) and, for the
+VPN-gated test suite, the `live` pytest marker (excluded by the project's
+standard `pytest -m "not live"`) -- and structurally unable to bypass the
+production Redis token bucket (`run_session_benchmark` raises unless the
+live throttle `isinstance` is `RedisTokenBucket` on
+`ODYSSEY_RATE_PER_SEC`/`ODYSSEY_BURST`). The request budget is declared
+arithmetic (`live_request_budget`, 48 requests at the defaults), printed
+before the first request fires. Any failed item or a breach of the
+cumulative wall-clock `deadline_s` aborts the run cleanly -- no next pass,
+no next arm, no published ratio -- rather than letting the pool's own
+retry-on-`BlockedError` mapping (D-09) hammer a VPN drop into a retry storm.
+A live result carries `target="live-portal"`, `passed=None`, and a
+`pass_criterion` naming that no threshold applies (the portal is an
+uncontrolled third party); it is written to its OWN
+`{run_date}-session-topology-live.json` filename, never the modeled one.
+
+**Operator runbook.** `python -m src.bench.session_bench --live
+[--live-items N] [--live-deadline S] [--runs N]` -- requires VPN egress to
+`odyssey.mctx.org` plus a running Redis (`REDIS_URL`) and Postgres
+(`DATABASE_URL`). Prints the declared request budget before the first
+request. On success, commits its own dated `-live.json`/`-live.md` artifact
+pair alongside (never over) the modeled one; the numbers belong in
+`03-10-SUMMARY.md` under a heading clearly marked `live-portal`, kept
+separate from 03-09's modeled record. Running this is entirely optional --
+ROADMAP Success Criterion #4 is already closed by 03-09's modeled artifact
+without it.
 
 **`src/queue/worker.py` is not modified.** Both arms are expressed purely
 through `run_pool`'s existing `source_builder` injection seam -- Arm
@@ -74,6 +102,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
+import redis as redis_module
 
 from src.bench.caseids import load_benchmark_caseids
 from src.data.migrate import run_migrations
@@ -758,11 +787,57 @@ def run_session_benchmark(
     )
 
 
+def _render_arm_rows(result: SessionBenchResult) -> list[str]:
+    lines = ["| Arm | Workers | Item Count | Median | Min-Max |", "|---|---|---|---|---|"]
+    for arm_result in result.arms:
+        lines.append(
+            f"| {arm_result.arm} | {arm_result.workers} | {arm_result.item_count} | "
+            f"{arm_result.median_s:.3f}s | {arm_result.min_s:.3f}s-{arm_result.max_s:.3f}s |"
+        )
+    return lines
+
+
+def _render_live_session_table(result: SessionBenchResult) -> str:
+    """A live result's header names the live-portal target, the declared
+    request budget, and states plainly that no pass threshold applies here
+    and this run is supplementary to 03-09's modeled artifact -- the two
+    numbers must never be read as interchangeable."""
+    lines: list[str] = []
+    lines.append("## Session-Topology Benchmark -- live-portal target (supplementary)")
+    lines.append("")
+    lines.append(
+        f"- **Target:** `{result.target}` -- a LIVE measurement against the real "
+        "`odyssey.mctx.org` portal, driving the SAME `run_pool`/`source_builder` seam "
+        "the modeled arms use. This is SUPPLEMENTARY evidence on top of 03-09's "
+        "modeled-replay artifact, which alone closes ROADMAP Success Criterion #4."
+    )
+    lines.append(f"- **Run date:** {result.run_date}")
+    lines.append(f"- **Workers:** {result.workers}")
+    lines.append(f"- **Item count:** {result.item_count}")
+    lines.append(f"- **Measured passes:** {result.runs} (plus 1 discarded warmup)")
+    lines.append(f"- **Declared request budget:** {result.request_budget} requests")
+    lines.append(f"- **Pass criterion:** {result.pass_criterion}")
+    lines.append("")
+    lines.extend(_render_arm_rows(result))
+    lines.append("")
+    lines.append(
+        f"**Speedup (shared_median / independent_median): {result.speedup:.2f}x -- "
+        "no pass/fail verdict; see pass criterion above.**"
+    )
+    return "\n".join(lines) + "\n"
+
+
 def render_session_table(result: SessionBenchResult) -> str:
-    """Render `result` as a markdown table whose header states the
-    modeled-target caveat in plain words, plus the pass floor, the modeled
-    ceiling (the worker count), and the declared `delay_s` -- so the number
-    can never be read detached from the conditions that produced it."""
+    """Render `result` as a markdown table. A modeled result's header states
+    the modeled-target caveat in plain words, plus the pass floor, the
+    modeled ceiling (the worker count), and the declared `delay_s` -- so the
+    number can never be read detached from the conditions that produced it.
+    A live result (`target == LIVE_TARGET`) renders via
+    `_render_live_session_table` instead -- see that function's docstring.
+    """
+    if result.target == LIVE_TARGET:
+        return _render_live_session_table(result)
+
     lines: list[str] = []
     lines.append("## Session-Topology Benchmark -- modeled-replay target")
     lines.append("")
@@ -780,13 +855,7 @@ def render_session_table(result: SessionBenchResult) -> str:
     lines.append(f"- **Pass floor:** {result.pass_criterion}")
     lines.append(f"- **Modeled ceiling (worker count):** {result.workers}x")
     lines.append("")
-    lines.append("| Arm | Workers | Item Count | Median | Min-Max |")
-    lines.append("|---|---|---|---|---|")
-    for arm_result in result.arms:
-        lines.append(
-            f"| {arm_result.arm} | {arm_result.workers} | {arm_result.item_count} | "
-            f"{arm_result.median_s:.3f}s | {arm_result.min_s:.3f}s-{arm_result.max_s:.3f}s |"
-        )
+    lines.extend(_render_arm_rows(result))
     lines.append("")
     verdict = "PASS" if result.passed else "FAIL"
     lines.append(
@@ -826,15 +895,64 @@ def _result_to_dict(result: SessionBenchResult) -> dict:
     }
 
 
+_MODELED_ARTIFACT_SUFFIX = "-session-topology.json"
+_LIVE_ARTIFACT_SUFFIX = "-session-topology-live.json"
+
+
+def _assert_artifact_filename_matches_target(result: SessionBenchResult, filename: str) -> None:
+    """Structural guard (Phase 1 D-17/D-23's preference for a check that
+    fails loudly over a convention the caller must remember): a live result
+    must never land on the modeled filename shape, and vice versa. Raises
+    `OdysseyError` naming both the target and the offending filename rather
+    than silently writing there -- the two artifacts must never be
+    confusable on disk."""
+    is_live_filename = filename.endswith(_LIVE_ARTIFACT_SUFFIX)
+    if result.target == LIVE_TARGET and not is_live_filename:
+        raise OdysseyError(
+            f"refusing to write a live-target ({LIVE_TARGET!r}) result to a non-live "
+            f"artifact filename {filename!r} -- the modeled and live artifacts must "
+            "never be confusable on disk"
+        )
+    if result.target == MODELED_TARGET and is_live_filename:
+        raise OdysseyError(
+            f"refusing to write a modeled-target ({MODELED_TARGET!r}) result to a live "
+            f"artifact filename {filename!r} -- the modeled and live artifacts must "
+            "never be confusable on disk"
+        )
+
+
+def _artifact_filename(result: SessionBenchResult) -> str:
+    """Derive the dated artifact filename from `result.target` -- distinct
+    suffixes so the modeled and live artifacts can never overwrite or merge
+    with one another, then re-verified by
+    `_assert_artifact_filename_matches_target` before being handed back."""
+    if result.target == LIVE_TARGET:
+        filename = f"{result.run_date}{_LIVE_ARTIFACT_SUFFIX}"
+    elif result.target == MODELED_TARGET:
+        filename = f"{result.run_date}{_MODELED_ARTIFACT_SUFFIX}"
+    else:
+        raise OdysseyError(
+            f"unknown SessionBenchResult.target {result.target!r} -- cannot derive an "
+            "artifact filename"
+        )
+    _assert_artifact_filename_matches_target(result, filename)
+    return filename
+
+
 def write_session_artifact(result: SessionBenchResult, directory: Path) -> Path:
     """Write `result` as the dated JSON artifact under `directory`, mirroring
     `src/bench/report.py::write_artifact`'s dated-accumulating convention --
     successive runs accumulate, never overwrite. Every field is present,
     including both arms' full `run_durations_s` and `items_completed`
     tuples, so the median is re-derivable from the artifact alone.
+
+    The filename is derived from `result.target`
+    (`{run_date}-session-topology.json` for a modeled result,
+    `{run_date}-session-topology-live.json` for a live one) -- see
+    `_artifact_filename`.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{result.run_date}-session-topology.json"
+    path = directory / _artifact_filename(result)
     path.write_text(json.dumps(_result_to_dict(result), indent=2), encoding="utf-8")
     return path
 
@@ -859,17 +977,47 @@ def build_session_bench_parser() -> argparse.ArgumentParser:
         "--live flag to this same parser without changing this default.",
     )
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help=f"default {DEFAULT_WORKERS}.")
-    parser.add_argument("--runs", type=int, default=DEFAULT_RUNS, help=f"default {DEFAULT_RUNS} (D-05: 3-5).")
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=None,
+        help=f"default {DEFAULT_RUNS} modeled / {DEFAULT_LIVE_RUNS} live (D-05: 3-5 modeled range); "
+        "unset resolves per-mode in main().",
+    )
     parser.add_argument(
         "--delay-ms",
         type=float,
         default=DEFAULT_DELAY_S * 1000.0,
-        help=f"default {DEFAULT_DELAY_S * 1000.0:.0f}ms; must be >= {MIN_DELAY_S * 1000.0:.0f}ms.",
+        help=f"default {DEFAULT_DELAY_S * 1000.0:.0f}ms; must be >= {MIN_DELAY_S * 1000.0:.0f}ms. "
+        "Modeled path only -- ignored by --live.",
     )
     parser.add_argument(
         "--out-dir",
         default=str(_REPO_ROOT / "benchmarks"),
         help="Directory the dated JSON artifact + rendered table are written under.",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        default=False,
+        help="Opt-in (Plan 03-10): run the live-portal arm against odyssey.mctx.org "
+        "instead of the modeled-replay path. Requires VPN egress plus a running Redis "
+        "(REDIS_URL) and Postgres (DATABASE_URL). Default: False -- the modeled path "
+        "remains the default and the reviewer-reproducible artifact for SC#4.",
+    )
+    parser.add_argument(
+        "--live-items",
+        type=int,
+        default=DEFAULT_LIVE_ITEMS,
+        help=f"Live arm only: item count, truncating Phase 1's pinned CaseID list "
+        f"(default {DEFAULT_LIVE_ITEMS}).",
+    )
+    parser.add_argument(
+        "--live-deadline",
+        type=float,
+        default=DEFAULT_LIVE_DEADLINE_S,
+        help=f"Live arm only: cumulative wall-clock abort deadline in seconds "
+        f"(default {DEFAULT_LIVE_DEADLINE_S}).",
     )
     return parser
 
@@ -882,15 +1030,35 @@ def main(argv: list[str] | None = None) -> int:
     run_migrations(dsn=dsn)
 
     pool = build_pool(dsn=dsn)
+    redis_client = None
     try:
-        result = run_session_benchmark(
-            pool,
-            workers=args.workers,
-            runs=args.runs,
-            delay_s=args.delay_ms / 1000.0,
-        )
+        if args.live:
+            runs = args.runs if args.runs is not None else DEFAULT_LIVE_RUNS
+            redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+            redis_client = redis_module.Redis.from_url(redis_url, decode_responses=True)
+            throttle = build_live_throttle(redis_client)
+            live_case_ids = tuple(load_benchmark_caseids()[: args.live_items])
+            result = run_session_benchmark(
+                pool,
+                workers=args.workers,
+                runs=runs,
+                case_ids=live_case_ids,
+                live=True,
+                throttle=throttle,
+                deadline_s=args.live_deadline,
+            )
+        else:
+            runs = args.runs if args.runs is not None else DEFAULT_RUNS
+            result = run_session_benchmark(
+                pool,
+                workers=args.workers,
+                runs=runs,
+                delay_s=args.delay_ms / 1000.0,
+            )
     finally:
         pool.close()
+        if redis_client is not None:
+            redis_client.close()
 
     table = render_session_table(result)
     sys.stdout.write(table)
@@ -903,6 +1071,9 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.write(f"artifact written: {json_path}\n")
     sys.stdout.write(f"table written: {md_path}\n")
 
+    # The 2.0x floor is modeled-only: a live result's `passed` is always
+    # None, and `None is not False` is True, so a live run exits 0 unless
+    # run_session_benchmark itself raised.
     return 0 if result.passed is not False else 1
 
 

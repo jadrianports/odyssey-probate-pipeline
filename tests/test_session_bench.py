@@ -20,6 +20,7 @@ Two groups, matching the plan's two tasks:
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
@@ -28,6 +29,7 @@ import pytest
 
 from src.bench.session_bench import (
     DEFAULT_DELAY_S,
+    DEFAULT_LIVE_ITEMS,
     LIVE_PASS_CRITERION,
     LIVE_TARGET,
     MIN_DELAY_S,
@@ -36,11 +38,14 @@ from src.bench.session_bench import (
     SerializingReplayTransport,
     SessionArmResult,
     SessionBenchResult,
+    _assert_artifact_filename_matches_target,
     _assert_equal_completed_work,
     _check_live_abort,
     _compute_speedup,
+    build_session_bench_parser,
     live_request_budget,
     load_benchmark_case_ids,
+    main,
     render_session_table,
     run_session_benchmark,
     write_session_artifact,
@@ -488,6 +493,164 @@ def test_run_session_benchmark_modeled_path_unchanged_by_live_addition(db, pg_po
     assert isinstance(result.passed, bool)
     assert isinstance(result.delay_s, float)
     assert result.request_budget is None
+
+
+# -----------------------------------------------------------------------------
+# Plan 03-10 Task 2: the two opt-in gates, artifact separation, CLI plumbing
+# -----------------------------------------------------------------------------
+
+
+def test_parser_default_live_is_false():
+    """`build_session_bench_parser().parse_args([]).live` is False -- adding
+    --live did not change main([])'s default branch."""
+    assert build_session_bench_parser().parse_args([]).live is False
+
+
+def test_parser_accepts_live_flag():
+    assert build_session_bench_parser().parse_args(["--live"]).live is True
+
+
+def test_parser_live_items_and_deadline_defaults():
+    args = build_session_bench_parser().parse_args([])
+    assert args.live_items == DEFAULT_LIVE_ITEMS
+    assert args.live_deadline > 0
+
+
+def _make_result(target: str, *, request_budget: int | None = None) -> SessionBenchResult:
+    independent = SessionArmResult(
+        arm="independent",
+        workers=2,
+        item_count=2,
+        warmup_duration_s=0.01,
+        run_durations_s=(0.02,),
+        median_s=0.02,
+        min_s=0.02,
+        max_s=0.02,
+        items_completed=(2,),
+    )
+    shared = SessionArmResult(
+        arm="shared",
+        workers=2,
+        item_count=2,
+        warmup_duration_s=0.02,
+        run_durations_s=(0.08,),
+        median_s=0.08,
+        min_s=0.08,
+        max_s=0.08,
+        items_completed=(2,),
+    )
+    if target == LIVE_TARGET:
+        return SessionBenchResult(
+            run_date="20260101T000000Z",
+            target=LIVE_TARGET,
+            workers=2,
+            item_count=2,
+            delay_s=None,
+            runs=1,
+            case_ids=("1", "2"),
+            arms=(independent, shared),
+            speedup=4.0,
+            passed=None,
+            pass_criterion=LIVE_PASS_CRITERION,
+            request_budget=request_budget,
+        )
+    return SessionBenchResult(
+        run_date="20260101T000000Z",
+        target=MODELED_TARGET,
+        workers=2,
+        item_count=2,
+        delay_s=0.05,
+        runs=1,
+        case_ids=("1", "2"),
+        arms=(independent, shared),
+        speedup=4.0,
+        passed=True,
+        pass_criterion=f"speedup >= {MIN_SPEEDUP}x",
+    )
+
+
+def test_write_session_artifact_routes_live_result_to_live_filename(tmp_path):
+    """A live-target result lands on `-session-topology-live.json`, never
+    the modeled filename."""
+    result = _make_result(LIVE_TARGET, request_budget=12)
+    path = write_session_artifact(result, tmp_path)
+    assert path.name.endswith("-session-topology-live.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["target"] == LIVE_TARGET
+    assert data["request_budget"] == 12
+
+
+def test_write_session_artifact_routes_modeled_result_to_modeled_filename(tmp_path):
+    """A modeled-target result still lands on the plain
+    `-session-topology.json` filename -- unchanged by the live addition."""
+    result = _make_result(MODELED_TARGET)
+    path = write_session_artifact(result, tmp_path)
+    assert path.name.endswith("-session-topology.json")
+    assert not path.name.endswith("-live.json")
+
+
+def test_writing_live_result_to_modeled_filename_raises():
+    """The cross-write guard: a live-target result must never be written
+    under the modeled filename shape -- raises rather than overwriting."""
+    live_result = _make_result(LIVE_TARGET)
+    with pytest.raises(OdysseyError):
+        _assert_artifact_filename_matches_target(
+            live_result, "20260101T000000Z-session-topology.json"
+        )
+
+
+def test_writing_modeled_result_to_live_filename_raises():
+    """The symmetric guard: a modeled-target result must never be written
+    under the live filename shape."""
+    modeled_result = _make_result(MODELED_TARGET)
+    with pytest.raises(OdysseyError):
+        _assert_artifact_filename_matches_target(
+            modeled_result, "20260101T000000Z-session-topology-live.json"
+        )
+
+
+def test_render_session_table_live_contains_target_budget_and_no_threshold_statement():
+    """A live result's rendered table names the live-portal target, the
+    request-budget figure, and the no-threshold statement -- and remains
+    clearly marked as supplementary to the modeled artifact."""
+    result = _make_result(LIVE_TARGET, request_budget=48)
+    table = render_session_table(result)
+    assert LIVE_TARGET in table
+    assert "48" in table
+    assert "no threshold" in table or "no pass/fail" in table
+    assert "SUPPLEMENTARY" in table
+
+
+def test_render_session_table_modeled_still_names_modeled_caveat():
+    """Adding the live branch to render_session_table changed nothing about
+    the modeled header."""
+    result = _make_result(MODELED_TARGET)
+    table = render_session_table(result)
+    assert MODELED_TARGET in table
+    assert "NOT a live-portal measurement" in table
+
+
+@pytest.mark.requires_postgres
+def test_main_with_no_live_flag_still_runs_modeled_path(monkeypatch, tmp_path, db, pg_pool):
+    """main([]) with no --live flag -- adding --live changed nothing about
+    the default: the modeled path still runs and writes a
+    `-session-topology.json` (never `-live.json`) artifact with
+    target == modeled-replay. `--out-dir` points at tmp_path so this test
+    never touches the committed benchmarks/ directory; `--workers`/`--runs`/
+    `--delay-ms` are shrunk only for test speed, not to change which branch
+    runs."""
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        os.environ.get("TEST_DATABASE_URL", "postgresql://odyssey:odyssey@localhost:5433/odyssey"),
+    )
+    main(["--out-dir", str(tmp_path), "--workers", "2", "--runs", "2", "--delay-ms", "10"])
+
+    written = list(tmp_path.glob("*.json"))
+    assert len(written) == 1
+    assert written[0].name.endswith("-session-topology.json")
+    assert not written[0].name.endswith("-live.json")
+    data = json.loads(written[0].read_text(encoding="utf-8"))
+    assert data["target"] == MODELED_TARGET
 
 
 @pytest.mark.requires_postgres
