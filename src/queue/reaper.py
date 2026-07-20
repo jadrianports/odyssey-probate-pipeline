@@ -35,8 +35,11 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import redis as redis_module
+
 from src.common.logging import get_logger
 from src.data.pool import build_pool
+from src.realtime.publisher import publish_progress
 
 if TYPE_CHECKING:
     from psycopg_pool import ConnectionPool
@@ -75,18 +78,23 @@ SET status = CASE WHEN wi.retry_count < %(max_attempts)s THEN 'pending' ELSE 'fa
     last_error = COALESCE(wi.last_error, 'reaped: lease expired')
 FROM stale
 WHERE wi.id = stale.id
-RETURNING wi.id, wi.case_id, stale.prior_claimed_by, wi.retry_count
+RETURNING wi.id, wi.case_id, stale.prior_claimed_by, wi.retry_count, wi.job_id
 """
 
 
 @dataclass(frozen=True)
 class ReapedItem:
-    """One row the reaper just recovered: enough to log without PII."""
+    """One row the reaper just recovered: enough to log without PII.
+
+    `job_id` (Plan 04-06, API-05) targets the per-job progress channel the
+    reaper's own `main()` nudges after every sweep -- an additive field, not
+    a signature change to any Phase-3 transition/finalize function."""
 
     id: int
     case_id: str
     claimed_by: str | None
     retry_count: int
+    job_id: int
 
 
 def reap_stale_claims(pool: "ConnectionPool", max_attempts: int = 5) -> list[ReapedItem]:
@@ -102,7 +110,8 @@ def reap_stale_claims(pool: "ConnectionPool", max_attempts: int = 5) -> list[Rea
         rows = conn.execute(_REAP_SQL, {"max_attempts": max_attempts}).fetchall()
 
     reaped = [
-        ReapedItem(id=row[0], case_id=row[1], claimed_by=row[2], retry_count=row[3]) for row in rows
+        ReapedItem(id=row[0], case_id=row[1], claimed_by=row[2], retry_count=row[3], job_id=row[4])
+        for row in rows
     ]
     for item in reaped:
         terminal = item.retry_count >= max_attempts
@@ -152,6 +161,10 @@ def main(argv: list[str] | None = None) -> None:
 
     dsn = os.environ.get("DATABASE_URL")
     pool = build_pool(dsn=dsn, min_size=_REAPER_MIN_SIZE, max_size=_REAPER_MAX_SIZE)
+    # Mirrors worker.py::main()'s own redis client construction -- the
+    # reaper previously held no Redis client at all (Plan 04-06, API-05).
+    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    redis_client = redis_module.Redis.from_url(redis_url, decode_responses=True)
     logger.info(
         "reaper starting",
         extra={
@@ -162,9 +175,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     try:
         while True:
-            reap_stale_claims(pool, max_attempts=args.max_attempts)
+            reaped = reap_stale_claims(pool, max_attempts=args.max_attempts)
+            for item in reaped:
+                publish_progress(redis_client, item.job_id)
             time.sleep(args.poll_interval)
     finally:
+        redis_client.close()
         pool.close()
 
 

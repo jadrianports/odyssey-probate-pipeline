@@ -84,6 +84,7 @@ from src.queue.claims import (
     fail_item_terminal,
 )
 from src.queue.finalize import all_terminal, maybe_finalize
+from src.realtime.publisher import build_webhook_payload, publish_progress, xadd_webhook_event
 from src.replay.happy_path import load_replay_fixtures
 from src.replay.transport import FixtureReplayTransport
 from src.sources.mcad.enricher import McadEnricher, needs_enrichment
@@ -239,6 +240,29 @@ def _process_item(
     # httpx_source.py) -- transparent re-auth + retry once, never surfaces here.
 
 
+def _publish_finalize_events(
+    redis_client: "redis_module.Redis | None", pool: "ConnectionPool", job_id: int
+) -> None:
+    """After a winning `maybe_finalize`: nudge SSE (D-11) and durably XADD
+    the completion event (D-18). The nudge follows `publish_progress`'s own
+    never-raise contract; the XADD is wrapped separately here -- a genuine
+    XADD failure is logged and swallowed so it never crashes the worker
+    loop or couples job completion to Redis availability (T-04-19), but it
+    is NOT silently treated the same as a dropped progress tick (D-19's
+    durability guarantee is real; only the failure-handling site differs).
+    """
+    if redis_client is None:
+        return
+    publish_progress(redis_client, job_id)
+    try:
+        xadd_webhook_event(redis_client, build_webhook_payload(pool, job_id))
+    except redis_module.RedisError as exc:
+        logger.warning(
+            "webhook completion XADD failed -- job finalized in Postgres regardless",
+            extra={"job_id": job_id, "error_code": type(exc).__name__},
+        )
+
+
 def worker_loop(
     worker_id: str,
     job_id: int,
@@ -249,6 +273,7 @@ def worker_loop(
     *,
     poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
     stop_event: threading.Event | None = None,
+    redis_client: "redis_module.Redis | None" = None,
 ) -> None:
     """One worker thread's claim/process loop for `job_id`. `source` is
     already built (once, by the caller -- QUEUE-05) and reused for this
@@ -258,6 +283,13 @@ def worker_loop(
     never set, i.e. runs forever -- the production container shape). A
     `claim_next` miss sleeps `poll_interval` (via `stop_event.wait`, so a
     shutdown request is honored promptly rather than after a full sleep).
+
+    `redis_client` (Plan 04-06, API-05/API-08) is optional -- `None` (the
+    default, and every existing caller in this test suite) simply skips the
+    progress-nudge/webhook seam; `main()` threads a real client so the
+    production container always publishes. `claims.py`/`finalize.py`
+    themselves stay Redis-agnostic (RESEARCH.md Anti-Pattern) -- the seam
+    lives entirely here, at the call site.
     """
     stop_event = stop_event or threading.Event()
     while not stop_event.is_set():
@@ -267,7 +299,11 @@ def worker_loop(
             continue
         item = items[0]
         _process_item(item, source, enricher, pool, bucket)
-        maybe_finalize(pool, item.job_id)
+        if redis_client is not None:
+            publish_progress(redis_client, item.job_id)
+        finalized = maybe_finalize(pool, item.job_id)
+        if finalized:
+            _publish_finalize_events(redis_client, pool, item.job_id)
 
 
 @dataclass
@@ -299,6 +335,7 @@ def _run_worker_thread(
     bucket: "RateLimiter",
     poll_interval: float,
     stop_event: threading.Event,
+    redis_client: "redis_module.Redis | None" = None,
 ) -> None:
     # Built ONCE per thread -- this call site IS the one-session-per-worker
     # mechanism (QUEUE-05).
@@ -312,6 +349,7 @@ def _run_worker_thread(
         bucket,
         poll_interval=poll_interval,
         stop_event=stop_event,
+        redis_client=redis_client,
     )
 
 
@@ -326,6 +364,7 @@ def run_pool(
     source_builder: Callable[[], "OdysseySource"] | None = None,
     poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
     stop_event: threading.Event | None = None,
+    redis_client: "redis_module.Redis | None" = None,
 ) -> WorkerPoolHandle:
     """Build a `ThreadPoolExecutor(max_workers=concurrency)` for `job_id` and
     submit one `worker_loop` task per worker, each building its OWN source
@@ -335,6 +374,9 @@ def run_pool(
     transport=transport)` -- the seam tests inject a spy/fixture-bound
     builder through (Task 3). Returns a `WorkerPoolHandle` immediately;
     workers run until `handle.shutdown()` is called (or the process exits).
+
+    `redis_client` (Plan 04-06) is optional and threaded straight through to
+    every `worker_loop` call -- see that function's docstring.
     """
     resolved_concurrency = concurrency or int(
         os.environ.get(WORKER_CONCURRENCY_ENV, _DEFAULT_CONCURRENCY)
@@ -355,6 +397,7 @@ def run_pool(
             bucket,
             poll_interval,
             resolved_stop_event,
+            redis_client,
         )
     return WorkerPoolHandle(executor=executor, stop_event=resolved_stop_event)
 
@@ -428,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         args.job_id,
         concurrency=args.concurrency,
         source_builder=lambda: build_source(engine=engine, throttle=bucket, transport=transport),
+        redis_client=redis_client,
     )
     try:
         _wait_for_job_terminal(pool, args.job_id, poll_interval=_DEFAULT_POLL_INTERVAL_SECONDS)
