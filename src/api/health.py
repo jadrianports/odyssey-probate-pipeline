@@ -22,6 +22,8 @@ from __future__ import annotations
 import os
 
 import httpx
+import psycopg
+import redis
 from fastapi import APIRouter, Depends, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest
@@ -54,21 +56,25 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 
 def _check_db(pool) -> bool:
-    """`SELECT 1` through the shared pool -- any exception means DOWN."""
+    """`SELECT 1` through the shared pool -- any `psycopg`/pool error
+    (connection failure, pool exhaustion/timeout -- `PoolTimeout` is itself
+    a `psycopg.OperationalError`/`psycopg.Error` subclass) means DOWN."""
     try:
         with pool.connection() as conn:
             conn.execute("SELECT 1")
         return True
-    except Exception:
+    except psycopg.Error:
         logger.warning("healthz: db check failed", exc_info=True)
         return False
 
 
 def _check_redis(redis_client) -> bool:
-    """`PING` the shared sync client -- any exception means DOWN."""
+    """`PING` the shared sync client -- any `redis.RedisError` (the
+    redis-py base exception for connection/timeout/protocol failures)
+    means DOWN."""
     try:
         return bool(redis_client.ping())
-    except Exception:
+    except redis.RedisError:
         logger.warning("healthz: redis check failed", exc_info=True)
         return False
 
@@ -76,13 +82,13 @@ def _check_redis(redis_client) -> bool:
 def _check_portal_live() -> str:
     """Cheap, short-timeout live reachability probe of the Odyssey host.
 
-    Informational only (D-15) -- any exception or 5xx is reported as
-    "down" but never raised, and this result never changes /healthz's
-    status code."""
+    Informational only (D-15) -- any `httpx.HTTPError` (connect/timeout
+    failure) or a 5xx response is reported as "down" but never raised, and
+    this result never changes /healthz's status code."""
     try:
         response = httpx.head(_PORTAL_URL, timeout=_PORTAL_PROBE_TIMEOUT_SECONDS)
         return "down" if response.status_code >= 500 else "up"
-    except Exception:
+    except httpx.HTTPError:
         return "down"
 
 
