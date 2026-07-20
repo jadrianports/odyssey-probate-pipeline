@@ -14,6 +14,8 @@ this module is not touched again to add a route.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -28,8 +30,15 @@ from src.common.logging import get_logger
 from src.data.migrate import run_migrations
 from src.data.pool import build_pool
 from src.data.seed_users import seed_users
+from src.webhook.consumer import consume_webhooks
 
 logger = get_logger(__name__)
+
+# Bounded wait for the webhook consumer task to notice `stop.set()` on its
+# own (XREADGROUP's block window, Plan 08) before cancelling it outright --
+# keeps shutdown fast and avoids an orphaned task / "destroyed but pending"
+# warning either way.
+_WEBHOOK_TASK_SHUTDOWN_TIMEOUT_SECONDS = 6.0
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -66,10 +75,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.pool = pool
     app.state.redis = redis_client
 
+    # Webhook delivery (API-08, D-18): a lifespan-managed background task,
+    # mirroring src/queue/worker.py's WorkerPoolHandle stop-event-then-join
+    # shutdown shape. WEBHOOK_URL unset -> consume_webhooks returns almost
+    # immediately (D-21 no-op) -- the task still exists and is still
+    # awaited/cancelled cleanly on shutdown, so there is never an orphaned
+    # task either way.
+    webhook_stop = asyncio.Event()
+    webhook_task = asyncio.create_task(
+        consume_webhooks(redis_url, os.environ.get("WEBHOOK_URL"), webhook_stop)
+    )
+    app.state.webhook_task = webhook_task
+
     logger.info("API startup complete")
     try:
         yield
     finally:
+        webhook_stop.set()
+        try:
+            await asyncio.wait_for(webhook_task, timeout=_WEBHOOK_TASK_SHUTDOWN_TIMEOUT_SECONDS)
+        except TimeoutError:
+            webhook_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await webhook_task
         redis_client.close()
         pool.close()
         logger.info("API shutdown complete")

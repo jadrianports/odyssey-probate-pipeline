@@ -61,6 +61,17 @@ _DELIVER_TIMEOUT_SECONDS = 10.0
 # loop notices `stop.is_set()` (RESEARCH.md Pattern 4).
 _XREADGROUP_BLOCK_MS = 5000
 
+# redis-py's async `Connection` defaults `socket_timeout` to 5s regardless
+# of any command-level `block=` argument -- a blocking XREADGROUP whose
+# `block` sits at or above that client-side read timeout races the
+# server's own BLOCK deadline and can raise a spurious
+# `redis.exceptions.TimeoutError` on a perfectly normal idle poll (proven
+# empirically: `block=5000` against the redis-py 8.0.1 default reliably
+# timed out client-side before the server's own null reply). Sized with
+# margin over `_XREADGROUP_BLOCK_MS` so the server's BLOCK deadline always
+# wins.
+_SOCKET_TIMEOUT_SECONDS = (_XREADGROUP_BLOCK_MS / 1000) + 5.0
+
 # A periodic XAUTOCLAIM sweep interleaved into the same loop (RESEARCH.md
 # Pattern 4 "a second periodic task (or the same loop, interleaved)") --
 # roughly every 30s at the default 5s block window.
@@ -149,7 +160,9 @@ async def consume_webhooks(redis_url: str, webhook_url: str | None, stop: asynci
     # executing, since `consume_webhooks` only runs later) breaks the cycle.
     from src.webhook.recovery import sweep
 
-    r = aioredis.from_url(redis_url, decode_responses=True)
+    r = aioredis.from_url(
+        redis_url, decode_responses=True, socket_timeout=_SOCKET_TIMEOUT_SECONDS
+    )
     loop_count = 0
     try:
         await _ensure_group(r)
