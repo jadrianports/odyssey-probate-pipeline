@@ -28,13 +28,18 @@ import pytest
 
 from src.bench.session_bench import (
     DEFAULT_DELAY_S,
+    LIVE_PASS_CRITERION,
+    LIVE_TARGET,
+    MIN_DELAY_S,
     MIN_SPEEDUP,
     MODELED_TARGET,
     SerializingReplayTransport,
     SessionArmResult,
     SessionBenchResult,
     _assert_equal_completed_work,
+    _check_live_abort,
     _compute_speedup,
+    live_request_budget,
     load_benchmark_case_ids,
     render_session_table,
     run_session_benchmark,
@@ -43,6 +48,7 @@ from src.bench.session_bench import (
 from src.replay.happy_path import load_replay_fixtures
 from src.sources.odyssey.errors import OdysseyError, UnmatchedFixtureError
 from src.sources.odyssey.httpx_source import BASE, SEARCH
+from src.throttle.interface import InProcessTokenBucket
 
 # One of the 11 committed happy-path CaseIDs (detail_007673af80c1.html's own
 # CaseID, per tests/test_replay_mode.py::PRIMARY_CASE_ID).
@@ -353,6 +359,135 @@ def test_render_session_table_names_modeled_target_and_delay():
     assert MODELED_TARGET in table
     assert "NOT a live-portal measurement" in table
     assert "0.050" in table  # delay_s
+
+
+# -----------------------------------------------------------------------------
+# Plan 03-10 Task 1: the live branch's guards, all network-free
+# -----------------------------------------------------------------------------
+
+
+def test_run_session_benchmark_live_requires_redis_token_bucket_throttle():
+    """A live run's throttle MUST be a RedisTokenBucket -- the modeled
+    path's non-blocking InProcessTokenBucket must never leak onto the live
+    path. Checked before `pool`, CaseIDs, or anything else is touched, so
+    `pool=None` and a bogus `case_ids` are both safe to pass here."""
+    with pytest.raises(OdysseyError, match="RedisTokenBucket"):
+        run_session_benchmark(
+            None,
+            live=True,
+            throttle=InProcessTokenBucket(1000.0, 1000),
+            case_ids=["1"] * 8,
+            workers=8,
+            runs=2,
+        )
+
+
+def test_run_session_benchmark_live_requires_a_throttle_at_all():
+    """A live run with no throttle argument at all (the default `None`)
+    raises the same structural guard, naming RedisTokenBucket."""
+    with pytest.raises(OdysseyError, match="RedisTokenBucket"):
+        run_session_benchmark(None, live=True, case_ids=["1"] * 8, workers=8, runs=2)
+
+
+def test_live_request_budget_formula():
+    """items * 2 arms * (1 warmup + runs measured passes); 48 at the
+    defaults (8 items, 2 measured passes)."""
+    assert live_request_budget(8, 2) == 48
+    assert live_request_budget(5, 3) == 40
+    assert live_request_budget(1, 0) == 2
+
+
+def test_live_session_bench_result_has_no_pass_threshold():
+    """A SessionBenchResult built for the live target carries `passed is
+    None`, `delay_s is None`, and a `pass_criterion` naming that no
+    threshold applies -- the 2.0x floor is modeled-only."""
+    independent = SessionArmResult(
+        arm="independent",
+        workers=8,
+        item_count=8,
+        warmup_duration_s=1.0,
+        run_durations_s=(2.0, 2.1),
+        median_s=2.05,
+        min_s=2.0,
+        max_s=2.1,
+        items_completed=(8, 8),
+    )
+    shared = SessionArmResult(
+        arm="shared",
+        workers=8,
+        item_count=8,
+        warmup_duration_s=3.0,
+        run_durations_s=(6.0, 6.2),
+        median_s=6.1,
+        min_s=6.0,
+        max_s=6.2,
+        items_completed=(8, 8),
+    )
+    result = SessionBenchResult(
+        run_date="20260101T000000Z",
+        target=LIVE_TARGET,
+        workers=8,
+        item_count=8,
+        delay_s=None,
+        runs=2,
+        case_ids=("1",) * 8,
+        arms=(independent, shared),
+        speedup=shared.median_s / independent.median_s,
+        passed=None,
+        pass_criterion=LIVE_PASS_CRITERION,
+        request_budget=48,
+    )
+    assert result.passed is None
+    assert result.delay_s is None
+    assert "no threshold" in result.pass_criterion
+    assert result.request_budget == 48
+
+
+def test_live_abort_predicate_trips_on_failed_item():
+    """Any failed item in a pass's counts aborts -- raises rather than
+    letting the run continue into the next pass or arm."""
+    counts = {"pending": 0, "claimed": 0, "done": 7, "failed": 1}
+    with pytest.raises(OdysseyError):
+        _check_live_abort(
+            counts, started_at=time.perf_counter(), deadline_s=120.0, arm="independent", pass_idx=0
+        )
+
+
+def test_live_abort_predicate_trips_on_deadline_breach():
+    """A cumulative wall-clock elapsed past deadline_s aborts even with
+    zero failed items -- the deadline is checked independently of item
+    status."""
+    counts = {"pending": 0, "claimed": 0, "done": 8, "failed": 0}
+    # started_at far enough in the past that "now - started_at" exceeds a
+    # tiny deadline, without sleeping the test.
+    stale_started_at = time.monotonic() - 999.0
+    with pytest.raises(OdysseyError):
+        _check_live_abort(
+            counts, started_at=stale_started_at, deadline_s=1.0, arm="shared", pass_idx=1
+        )
+
+
+def test_live_abort_predicate_does_not_trip_when_clean():
+    """Zero failed items and well within the deadline: no raise."""
+    counts = {"pending": 0, "claimed": 0, "done": 8, "failed": 0}
+    _check_live_abort(
+        counts, started_at=time.monotonic(), deadline_s=120.0, arm="independent", pass_idx=0
+    )
+
+
+@pytest.mark.requires_postgres
+def test_run_session_benchmark_modeled_path_unchanged_by_live_addition(db, pg_pool):
+    """Adding the live branch to run_session_benchmark leaves the modeled
+    default path (live=False, the implicit default) byte-for-byte
+    unchanged: target is MODELED_TARGET, passed is a real bool, and
+    delay_s is a float, never None."""
+    case_ids = load_benchmark_case_ids()[:2]
+    result = run_session_benchmark(pg_pool, workers=2, runs=2, delay_s=MIN_DELAY_S, case_ids=case_ids)
+
+    assert result.target == MODELED_TARGET
+    assert isinstance(result.passed, bool)
+    assert isinstance(result.delay_s, float)
+    assert result.request_budget is None
 
 
 @pytest.mark.requires_postgres

@@ -75,6 +75,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from src.bench.caseids import load_benchmark_caseids
 from src.data.migrate import run_migrations
 from src.data.pool import build_pool
 from src.queue.finalize import count_by_status
@@ -84,7 +85,8 @@ from src.replay.keys import SemanticKey, semantic_key
 from src.sources.odyssey.errors import OdysseyError, UnmatchedFixtureError
 from src.sources.odyssey.factory import build_source
 from src.sources.odyssey.httpx_source import SEARCH
-from src.throttle.interface import InProcessTokenBucket
+from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC, InProcessTokenBucket
+from src.throttle.redis_bucket import RedisTokenBucket
 
 if TYPE_CHECKING:
     from psycopg_pool import ConnectionPool
@@ -100,10 +102,17 @@ __all__ = [
     "DEFAULT_RUNS",
     "MIN_SPEEDUP",
     "MODELED_TARGET",
+    "LIVE_TARGET",
+    "DEFAULT_LIVE_ITEMS",
+    "DEFAULT_LIVE_RUNS",
+    "DEFAULT_LIVE_DEADLINE_S",
+    "LIVE_PASS_CRITERION",
     "SerializingReplayTransport",
     "SessionArmResult",
     "SessionBenchResult",
     "load_benchmark_case_ids",
+    "build_live_throttle",
+    "live_request_budget",
     "run_session_benchmark",
     "render_session_table",
     "write_session_artifact",
@@ -124,6 +133,24 @@ DEFAULT_WORKERS = 8  # D-16's measured configuration; do not extrapolate.
 DEFAULT_RUNS = 3  # D-05's 3-5 range; measured passes, excludes the warmup.
 MIN_SPEEDUP = 2.0
 MODELED_TARGET = "modeled-replay"
+
+# -- live-arm constants (Plan 03-10) ------------------------------------------
+
+LIVE_TARGET = "live-portal"
+# 8 is the minimum that still gives all 8 workers one item each in the
+# independent arm -- that is all the topology comparison needs; enlarging
+# it silently would raise the portal load without changing the measurement.
+DEFAULT_LIVE_ITEMS = 8
+DEFAULT_LIVE_RUNS = 2
+# An overall wall-clock ceiling across BOTH arms and every pass -- the
+# harness's own abort guard (see `_check_live_abort`), distinct from
+# `_MAX_WAIT_S`'s per-pass ceiling below.
+DEFAULT_LIVE_DEADLINE_S = 120.0
+LIVE_PASS_CRITERION = (
+    "no threshold applies -- the live portal is an uncontrolled third-party "
+    "target, so this run is supplementary evidence only, never a pass/fail "
+    "measurement; the 2.0x floor stays modeled-only"
+)
 
 # A worker thread's own idle-poll cadence inside run_pool (worker.py's own
 # `poll_interval`), and this module's own completion-poll cadence -- both
@@ -275,12 +302,16 @@ class SessionArmResult:
 class SessionBenchResult:
     """A full session-topology benchmark run: both arms plus the ratio.
 
-    `target`, `passed`, and `pass_criterion` are mode-agnostic fields
-    declared here so plan 03-10's live arm fills them rather than reshaping
-    this dataclass: for this (modeled) run `target` is `MODELED_TARGET`,
-    `passed` is a real bool, and `pass_criterion` names the 2.0x floor.
-    `delay_s` is `float | None` because an artificial delay is meaningless
-    against a real server, which 03-10's live arm will need.
+    `target`, `passed`, and `pass_criterion` are mode-agnostic fields: for a
+    modeled run `target` is `MODELED_TARGET`, `passed` is a real bool, and
+    `pass_criterion` names the 2.0x floor. For a live run (Plan 03-10)
+    `target` is `LIVE_TARGET`, `passed` is always `None` (no threshold
+    applies against an uncontrolled portal), and `pass_criterion` is
+    `LIVE_PASS_CRITERION`. `delay_s` is `float | None` because an artificial
+    delay is meaningless against a real server -- `None` on a live result.
+    `request_budget` is `None` for a modeled run (the concept does not
+    apply network-free) and the declared `live_request_budget(...)` value
+    for a live run.
     """
 
     run_date: str
@@ -294,6 +325,7 @@ class SessionBenchResult:
     speedup: float
     passed: bool | None
     pass_criterion: str
+    request_budget: int | None = None
 
 
 def _utc_now_compact() -> str:
@@ -407,6 +439,44 @@ def _make_shared_builder(
     return _factory
 
 
+def _check_live_abort(
+    counts: Mapping[str, int],
+    *,
+    started_at: float,
+    deadline_s: float,
+    arm: str,
+    pass_idx: int,
+) -> None:
+    """The live arm's OWN abort guard -- checked after every pass, never
+    trusting `run_pool` to stop on its own.
+
+    `src/queue/worker.py::_process_item`'s D-09 mapping turns a
+    `BlockedError` (exactly what a VPN drop mid-run looks like) into a
+    retryable requeue with backoff, so the pool keeps working the item
+    within its retry budget rather than stopping. This predicate is the
+    harness's stop signal instead: raises a typed `OdysseyError` naming
+    which condition tripped, at which pass and arm, if this pass reported
+    ANY failed item, or if wall-clock elapsed since `started_at` exceeds
+    `deadline_s` -- the latter spans the WHOLE live run (both arms, every
+    pass), not just this one pass. An aborted run raises rather than
+    returning a partial ratio: no next pass, no next arm, nothing
+    published.
+    """
+    if counts["failed"]:
+        raise OdysseyError(
+            f"live session benchmark arm={arm!r} pass={pass_idx} had "
+            f"{counts['failed']} failed item(s) -- aborting rather than retrying "
+            "into the live portal"
+        )
+    elapsed = time.monotonic() - started_at
+    if elapsed > deadline_s:
+        raise OdysseyError(
+            f"live session benchmark arm={arm!r} pass={pass_idx} exceeded its "
+            f"{deadline_s}s deadline (elapsed {elapsed:.1f}s) -- aborting rather than "
+            "continuing against the live portal"
+        )
+
+
 def _run_arm(
     pool: "ConnectionPool",
     bucket: "RateLimiter",
@@ -417,6 +487,9 @@ def _run_arm(
     workers: int,
     runs: int,
     case_ids: Sequence[str],
+    live: bool = False,
+    deadline_s: float = DEFAULT_LIVE_DEADLINE_S,
+    live_started_at: float | None = None,
 ) -> SessionArmResult:
     """Run `runs + 1` passes (1 discarded warmup + `runs` measured) of
     `run_pool` at `workers` concurrency over a fresh seed of `case_ids` each
@@ -424,6 +497,11 @@ def _run_arm(
     seeded item reaching terminal. Raises `OdysseyError` if any pass leaves
     a failed item -- a ratio computed over a run with failures is not a
     measurement of session topology.
+
+    When `live` is True, the modeled path's inline failed-item check is
+    replaced by `_check_live_abort`, which ALSO enforces `deadline_s` as a
+    cumulative wall-clock ceiling across the whole live run (see that
+    function's docstring) -- the modeled path is untouched either way.
     """
     item_count = len(case_ids)
     run_durations: list[float] = []
@@ -452,7 +530,15 @@ def _run_arm(
         run_durations.append(time.perf_counter() - started_at)
 
         counts = count_by_status(pool, job_id)
-        if counts["failed"]:
+        if live:
+            _check_live_abort(
+                counts,
+                started_at=live_started_at,
+                deadline_s=deadline_s,
+                arm=arm,
+                pass_idx=pass_idx,
+            )
+        elif counts["failed"]:
             raise OdysseyError(
                 f"session benchmark arm={arm!r} pass={pass_idx} job_id={job_id} had "
                 f"{counts['failed']} failed item(s) -- refusing to compute a ratio over "
@@ -506,6 +592,26 @@ def _compute_speedup(independent: SessionArmResult, shared: SessionArmResult) ->
     return shared.median_s / independent.median_s
 
 
+def build_live_throttle(redis_client) -> RedisTokenBucket:
+    """The ONLY throttle a live run may use: `RedisTokenBucket` on the
+    production per-host politeness constants imported from
+    `src/throttle/interface.py` (never a benchmark-local number), mirroring
+    `src/queue/worker.py::main`'s own wiring exactly. `run_session_benchmark`
+    structurally refuses any other throttle type on the live path -- this
+    function exists so callers never have to hand-assemble the one
+    acceptable shape themselves."""
+    return RedisTokenBucket(redis_client, ODYSSEY_RATE_PER_SEC, ODYSSEY_BURST)
+
+
+def live_request_budget(items: int, runs: int) -> int:
+    """The live arm's declared request budget: `items` CaseIDs, times 2 arms
+    (independent + shared), times (1 discarded warmup + `runs` measured
+    passes). At the defaults (8 items, 2 measured passes) this is 48 --
+    printed before the first request fires and recorded on the result, so
+    an operator sees the portal load they are about to cause."""
+    return items * 2 * (1 + runs)
+
+
 def run_session_benchmark(
     pool: "ConnectionPool",
     *,
@@ -513,33 +619,89 @@ def run_session_benchmark(
     runs: int = DEFAULT_RUNS,
     delay_s: float = DEFAULT_DELAY_S,
     case_ids: Sequence[str] | None = None,
+    live: bool = False,
+    throttle: "RateLimiter | None" = None,
+    deadline_s: float = DEFAULT_LIVE_DEADLINE_S,
 ) -> SessionBenchResult:
     """Run the two-arm session-topology benchmark and return the full,
     real `SessionBenchResult`. See module docstring for the full rationale.
 
-    Validates `delay_s`, `runs`, and item-count-vs-`workers` up front,
-    before touching `pool` or the fixture set -- see each check's own
-    message for the specific requirement.
+    With `live=False` (the default), behavior is byte-for-byte what 03-09
+    shipped -- `delay_s`, `runs`, and item-count-vs-`workers` validated up
+    front, a `SerializingReplayTransport` target, an `InProcessTokenBucket`,
+    `target=MODELED_TARGET`, a real bool `passed`, and a float `delay_s`.
+
+    With `live=True` (Plan 03-10): `throttle` MUST be a `RedisTokenBucket`
+    (checked FIRST, before `pool` or any CaseID is ever touched) or this
+    raises `OdysseyError` naming the required type -- the modeled path's
+    non-blocking `InProcessTokenBucket` must never leak onto the live path.
+    `transport=None` so `build_source` reaches the real portal through the
+    SAME `source_builder` seam the modeled arms use. CaseIDs default to
+    Phase 1's committed pinned list (`src/bench/caseids.py`) truncated to
+    `DEFAULT_LIVE_ITEMS`, not run_session_benchmark's own fixture-derived
+    default. `delay_s` on the result is `None` (an artificial delay is
+    meaningless against a real server). Each pass is checked by
+    `_check_live_abort` -- any failed item, or a cumulative `deadline_s`
+    breach across the whole run, aborts before the next pass or arm and
+    raises rather than returning a partial ratio. `target=LIVE_TARGET`,
+    `passed=None`, and `pass_criterion=LIVE_PASS_CRITERION` -- the 2.0x
+    floor is never applied here.
     """
-    if delay_s < MIN_DELAY_S:
-        raise OdysseyError(
-            f"delay_s must be >= {MIN_DELAY_S} (got {delay_s}) -- a smaller delay risks a "
-            "jitter-dominated, structurally meaningless ratio"
-        )
+    if live:
+        if not isinstance(throttle, RedisTokenBucket):
+            got = "None" if throttle is None else type(throttle).__name__
+            raise OdysseyError(
+                "a live run's throttle must be a RedisTokenBucket on the production "
+                f"ODYSSEY_RATE_PER_SEC/ODYSSEY_BURST constants (got {got}) -- the "
+                "modeled path's non-blocking InProcessTokenBucket must never leak "
+                "onto the live path"
+            )
     if runs < 2:
         raise OdysseyError(
             f"runs must be >= 2 (1 discarded warmup + at least 1 measured); got {runs}"
         )
-    ids = tuple(case_ids) if case_ids is not None else load_benchmark_case_ids()
+
+    if live:
+        ids = (
+            tuple(case_ids)
+            if case_ids is not None
+            else tuple(load_benchmark_caseids()[:DEFAULT_LIVE_ITEMS])
+        )
+    else:
+        if delay_s < MIN_DELAY_S:
+            raise OdysseyError(
+                f"delay_s must be >= {MIN_DELAY_S} (got {delay_s}) -- a smaller delay risks a "
+                "jitter-dominated, structurally meaningless ratio"
+            )
+        ids = tuple(case_ids) if case_ids is not None else load_benchmark_case_ids()
+
     if len(ids) < workers:
         raise OdysseyError(
             f"item_count ({len(ids)}) must be >= workers ({workers}) -- fewer items than "
             "workers would leave sessions idle, producing a structurally meaningless ratio"
         )
 
-    transport = SerializingReplayTransport(load_replay_fixtures(), delay_s)
-    bucket = InProcessTokenBucket(1000.0, 1000)
     enricher = _NullEnricher()
+
+    if live:
+        request_budget = live_request_budget(len(ids), runs)
+        print(
+            f"live-portal session-topology run: declared request budget = "
+            f"{request_budget} requests ({len(ids)} items x 2 arms x (1 warmup + "
+            f"{runs} measured passes)) against odyssey.mctx.org, throttled at "
+            f"{ODYSSEY_RATE_PER_SEC:.1f} req/s (burst {ODYSSEY_BURST})",
+            flush=True,
+        )
+        transport = None
+        bucket = throttle
+        result_delay_s = None
+        live_started_at = time.monotonic()
+    else:
+        request_budget = None
+        transport = SerializingReplayTransport(load_replay_fixtures(), delay_s)
+        bucket = InProcessTokenBucket(1000.0, 1000)
+        result_delay_s = delay_s
+        live_started_at = None
 
     independent = _run_arm(
         pool,
@@ -550,6 +712,9 @@ def run_session_benchmark(
         workers=workers,
         runs=runs,
         case_ids=ids,
+        live=live,
+        deadline_s=deadline_s,
+        live_started_at=live_started_at,
     )
     shared = _run_arm(
         pool,
@@ -560,24 +725,36 @@ def run_session_benchmark(
         workers=workers,
         runs=runs,
         case_ids=ids,
+        live=live,
+        deadline_s=deadline_s,
+        live_started_at=live_started_at,
     )
 
     _assert_equal_completed_work(independent, shared)
     speedup = _compute_speedup(independent, shared)
-    passed = speedup >= MIN_SPEEDUP
+
+    if live:
+        target = LIVE_TARGET
+        passed = None
+        pass_criterion = LIVE_PASS_CRITERION
+    else:
+        target = MODELED_TARGET
+        passed = speedup >= MIN_SPEEDUP
+        pass_criterion = f"speedup (shared_median_s / independent_median_s) >= {MIN_SPEEDUP}x"
 
     return SessionBenchResult(
         run_date=_utc_now_compact(),
-        target=MODELED_TARGET,
+        target=target,
         workers=workers,
         item_count=len(ids),
-        delay_s=delay_s,
+        delay_s=result_delay_s,
         runs=runs,
         case_ids=ids,
         arms=(independent, shared),
         speedup=speedup,
         passed=passed,
-        pass_criterion=f"speedup (shared_median_s / independent_median_s) >= {MIN_SPEEDUP}x",
+        pass_criterion=pass_criterion,
+        request_budget=request_budget,
     )
 
 
@@ -645,6 +822,7 @@ def _result_to_dict(result: SessionBenchResult) -> dict:
         "speedup": result.speedup,
         "passed": result.passed,
         "pass_criterion": result.pass_criterion,
+        "request_budget": result.request_budget,
     }
 
 
