@@ -1,10 +1,118 @@
-"""Owns `POST /jobs`, `GET /jobs/{id}`, `GET /jobs` (API-01/API-02) -- filled by a later plan."""
+"""Owns `POST /jobs`, `GET /jobs/{id}`, `GET /jobs` (API-01/API-02).
+
+`POST /jobs` is a thin, admin-gated wrapper over `src.queue.dispatch.dispatch()`
+-- no re-implemented queue logic, no re-implemented idempotency (D-15 already
+lives there; a duplicate submission within the dedup window returns the same
+`job_id` with no second `jobs` row and no second `XADD`).
+
+`GET /jobs/{job_id}` reads the live `jobs` row and calls
+`src.queue.finalize.count_by_status()` for the per-item counts -- the SAME
+function every SSE snapshot calls (D-27), so REST-poll and SSE never
+disagree by construction. No second counting query is ever run here.
+
+`GET /jobs` is a paginated run-history list, `jobs` LEFT JOINed to
+`job_runs` (a job with no run yet -- still queued/running -- has null
+`job_runs` columns), ordered `submitted_at DESC, id DESC` with a
+`COUNT(*) OVER()` total (D-25's pagination shape, reused for D-27's list).
+
+Every SQL statement here uses `%(name)s` bound params -- never an f-string
+or `.format()`-built statement (T-04-14).
+"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
 
+from src.api.deps import get_current_user, get_pool, get_sync_redis, require_role
 from src.common.logging import get_logger
+from src.queue.dispatch import dispatch
+from src.queue.finalize import count_by_status
 
 logger = get_logger(__name__)
 router = APIRouter()
+
+
+class JobCreate(BaseModel):
+    """`POST /jobs` request body -- matches `dispatch()`'s existing contract."""
+
+    source: str
+    date_from: str  # MM/DD/YYYY, matches dispatch()'s existing contract
+    date_to: str
+    overlap_days: int = 0
+
+
+_JOB_LOOKUP_SQL = (
+    "SELECT status, submitted_at, reported_count, degraded FROM jobs WHERE id = %(job_id)s"
+)
+
+_RUN_HISTORY_SQL = """
+SELECT
+    j.id, j.source, j.status, j.submitted_at,
+    jr.engine, jr.duration_seconds,
+    jr.cases_found, jr.cases_new, jr.cases_changed, jr.parse_failure_rate,
+    COUNT(*) OVER() AS total_count
+FROM jobs j
+LEFT JOIN job_runs jr ON jr.job_id = j.id
+ORDER BY j.submitted_at DESC, j.id DESC
+LIMIT %(limit)s OFFSET %(offset)s
+"""
+
+
+@router.post("/jobs", dependencies=[Depends(require_role("admin"))])
+def create_job(
+    body: JobCreate,
+    pool=Depends(get_pool),
+    redis_client=Depends(get_sync_redis),
+):
+    """Admin-gated job submission -- wraps `dispatch()` verbatim (API-01, T-04-04)."""
+    job_id = dispatch(
+        redis_client, pool, body.source, body.date_from, body.date_to, body.overlap_days
+    )
+    logger.info("job submitted via API", extra={"job_id": job_id, "source": body.source})
+    return {"job_id": job_id}
+
+
+@router.get("/jobs/{job_id}", dependencies=[Depends(get_current_user)])
+def get_job(job_id: int, pool=Depends(get_pool)):
+    """Live job status + counts -- the same snapshot SSE emits (API-02, D-27)."""
+    with pool.connection() as conn:
+        row = conn.execute(_JOB_LOOKUP_SQL, {"job_id": job_id}).fetchone()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
+
+    job_status, submitted_at, reported_count, degraded = row
+    counts = count_by_status(pool, job_id)
+    return {
+        "job_id": job_id,
+        "status": job_status,
+        "submitted_at": submitted_at,
+        "reported_count": reported_count,
+        "degraded": degraded,
+        "counts": counts,
+    }
+
+
+@router.get("/jobs", dependencies=[Depends(get_current_user)])
+def list_jobs(limit: int = 50, offset: int = 0, pool=Depends(get_pool)):
+    """Paginated run-history list, `jobs` LEFT JOINed to `job_runs` (API-02, D-27)."""
+    with pool.connection() as conn:
+        rows = conn.execute(_RUN_HISTORY_SQL, {"limit": limit, "offset": offset}).fetchall()
+
+    items = [
+        {
+            "job_id": r[0],
+            "source": r[1],
+            "status": r[2],
+            "submitted_at": r[3],
+            "engine": r[4],
+            "duration_seconds": r[5],
+            "cases_found": r[6],
+            "cases_new": r[7],
+            "cases_changed": r[8],
+            "parse_failure_rate": r[9],
+        }
+        for r in rows
+    ]
+    total = rows[0][10] if rows else 0
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
