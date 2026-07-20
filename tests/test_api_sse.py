@@ -1,0 +1,193 @@
+"""SSE live-progress tests (API-05, SC#2): `GET /jobs/{id}/events`.
+
+Proves the two hardest constraints in 04-CONTEXT.md's D-07/D-11: every
+streamed count comes from `count_by_status()` (Postgres) -- a Redis nudge
+carries no data, only a wakeup -- and terminal-ness is derived from those
+counts, never asserted by the nudge itself. Also proves the D-05 token-gate
+(missing/invalid ``?token=`` never streams) and the D-09 close-on-terminal
+lifecycle.
+
+Mirrors `tests/test_api_jobs.py`'s `requires_postgres`/`requires_redis`
+shape (04-PATTERNS.md Test Patterns) -- `_seed_job`/`_seed_work_item` via
+`db.cursor()`/`db.commit()`, a hand-minted JWT (no need to exercise
+`POST /token` itself here). Drives every transition + nudge explicitly
+(`publish_progress` from the real `src/realtime/publisher.py` Plan 06
+shipped) rather than a live worker, so the test is deterministic.
+
+`test_sse_counts_never_diverge_from_postgres` exercises
+`src.api.sse._job_progress_events` directly (the handler's actual generator,
+sans the auth/logging wrapper) instead of driving it through
+`fastapi.testclient.TestClient`: this version's `starlette.testclient`
+`_TestClientTransport.handle_request` fully drains the ASGI app coroutine
+into an in-memory buffer (`portal.call(self.app, scope, receive, send)`)
+before constructing an `httpx.Response` at all, for both `.get()` and
+`.stream()` -- there is no partial-body delivery while the app is still
+running. A long-lived SSE connection that stays open across several
+externally-driven nudges therefore can never return control to the test
+before the whole exchange completes, which deadlocks against this test's
+own need to mutate Postgres and publish nudges *while the connection is
+open*. Calling the generator directly (via `pytest-asyncio`, already
+installed) sidesteps the transport entirely and asserts the exact same
+handler behavior. The auth-gate and already-terminal tests below complete
+within a single request/response cycle, so the normal `TestClient.get()`
+path (which fully exercises the real HTTP route, auth dependency, and
+response building) is unaffected by this limitation and is used as-is.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from datetime import datetime, timedelta, timezone
+
+import jwt
+import pytest
+
+from src.api.deps import JWT_ALGORITHM, JWT_SECRET
+from src.api.sse import _job_progress_events
+from src.queue.finalize import count_by_status
+from src.realtime.publisher import publish_progress
+
+pytestmark = [pytest.mark.requires_postgres, pytest.mark.requires_redis]
+
+_ANEXT_TIMEOUT = 5.0
+_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+
+
+def _viewer_token() -> str:
+    payload = {
+        "sub": "viewer",
+        "role": "viewer",
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def _seed_job(db, source="odyssey", date_from="01/01/2026", date_to="01/31/2026"):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO jobs (source, date_from, date_to) VALUES (%s, %s, %s) RETURNING id",
+            (source, date_from, date_to),
+        )
+        job_id = cur.fetchone()[0]
+    db.commit()
+    return job_id
+
+
+def _seed_work_item(db, job_id, case_id, status="pending"):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO work_items (job_id, case_id, status) VALUES (%s, %s, %s) RETURNING id",
+            (job_id, case_id, status),
+        )
+        item_id = cur.fetchone()[0]
+    db.commit()
+    return item_id
+
+
+def _set_status(db, case_id, status):
+    with db.cursor() as cur:
+        cur.execute("UPDATE work_items SET status = %s WHERE case_id = %s", (status, case_id))
+    db.commit()
+
+
+def _read_event(lines_iter) -> dict | None:
+    """Read one SSE event block from `iter_lines()`, skipping `: ping`
+    keepalive comments (D-09's native heartbeat). Returns the parsed
+    `data:` JSON payload, or `None` once the stream has closed."""
+    data_line = None
+    for line in lines_iter:
+        if line == "":
+            if data_line is not None:
+                return json.loads(data_line)
+            continue
+        if line.startswith(":"):
+            continue  # keepalive comment (`: ping`)
+        if line.startswith("data: "):
+            data_line = line[len("data: "):]
+    return None
+
+
+# -- Divergence + terminal-close (D-07, D-10, D-11) --------------------------
+
+
+@pytest.mark.asyncio
+async def test_sse_counts_never_diverge_from_postgres(db, pg_pool, redis_client):
+    job_id = _seed_job(db)
+    _seed_work_item(db, job_id, "A1", status="pending")
+    _seed_work_item(db, job_id, "A2", status="pending")
+    _seed_work_item(db, job_id, "A3", status="done")
+
+    gen = _job_progress_events(job_id, pg_pool, _REDIS_URL)
+    try:
+        # Connect snapshot -- emitted before any nudge, from Postgres alone.
+        first = await asyncio.wait_for(gen.__anext__(), timeout=_ANEXT_TIMEOUT)
+        assert first.data == {**count_by_status(pg_pool, job_id), "terminal": False}
+        assert first.data == {"pending": 2, "claimed": 0, "done": 1, "failed": 0, "terminal": False}
+
+        # The `progress:{job_id}` SUBSCRIBE only happens inside *this* next
+        # `__anext__()` call -- start it as a task and give it a moment to
+        # reach `get_message()` before publishing, or the nudge (pub/sub has
+        # no replay/history) would be published to nobody and lost.
+        next_task = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.2)
+        _set_status(db, "A1", "claimed")
+        publish_progress(redis_client, job_id)
+        second = await asyncio.wait_for(next_task, timeout=_ANEXT_TIMEOUT)
+        assert second.data == {**count_by_status(pg_pool, job_id), "terminal": False}
+        assert second.data == {"pending": 1, "claimed": 1, "done": 1, "failed": 0, "terminal": False}
+
+        # Already subscribed now -- publish-then-await is safe (no race).
+        _set_status(db, "A1", "done")
+        _set_status(db, "A2", "claimed")
+        publish_progress(redis_client, job_id)
+        third = await asyncio.wait_for(gen.__anext__(), timeout=_ANEXT_TIMEOUT)
+        assert third.data == {**count_by_status(pg_pool, job_id), "terminal": False}
+        assert third.data == {"pending": 0, "claimed": 1, "done": 2, "failed": 0, "terminal": False}
+
+        # A2 claimed -> failed: every item now terminal -- final event + close.
+        _set_status(db, "A2", "failed")
+        publish_progress(redis_client, job_id)
+        fourth = await asyncio.wait_for(gen.__anext__(), timeout=_ANEXT_TIMEOUT)
+        assert fourth.data == {**count_by_status(pg_pool, job_id), "terminal": True}
+        assert fourth.data == {"pending": 0, "claimed": 0, "done": 2, "failed": 1, "terminal": True}
+
+        # Generator closes itself (returns) once terminal -- no further event.
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(gen.__anext__(), timeout=_ANEXT_TIMEOUT)
+    finally:
+        await gen.aclose()
+
+
+def test_sse_snapshot_on_connect_for_already_terminal_job(api_client, db, pg_pool):
+    job_id = _seed_job(db)
+    _seed_work_item(db, job_id, "B1", status="done")
+    _seed_work_item(db, job_id, "B2", status="failed")
+    token = _viewer_token()
+
+    response = api_client.get(f"/jobs/{job_id}/events", params={"token": token})
+
+    assert response.status_code == 200
+    lines_iter = iter(response.text.splitlines())
+
+    only_event = _read_event(lines_iter)
+    assert only_event == {**count_by_status(pg_pool, job_id), "terminal": True}
+    assert only_event == {"pending": 0, "claimed": 0, "done": 1, "failed": 1, "terminal": True}
+
+    # One snapshot, then close -- no pubsub subscription was ever opened.
+    assert _read_event(lines_iter) is None
+
+
+# -- Token gate (D-05) --------------------------------------------------------
+
+
+def test_sse_rejects_missing_or_bad_token(api_client, db):
+    job_id = _seed_job(db)
+
+    missing = api_client.get(f"/jobs/{job_id}/events")
+    assert missing.status_code == 401
+    assert "detail" in missing.json()
+
+    bad = api_client.get(f"/jobs/{job_id}/events", params={"token": "not-a-real-token"})
+    assert bad.status_code == 401
