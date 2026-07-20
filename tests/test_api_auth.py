@@ -1,0 +1,109 @@
+"""Auth tests -- token issuance, username-enumeration resistance, and the
+RBAC role gate (API-06, API-07).
+
+Covers 04-02-PLAN.md's three tasks: `decode_access_token`/`require_role`
+(deps.py, Task 1), `POST /token` (auth.py, Task 2), and the token-issuance +
+enumeration + role-gate tests themselves (Task 3). Uses the shared
+`api_client`/`seeded_users` fixtures from `tests/conftest.py` -- never a
+second pool/client built from env vars.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import jwt
+import pytest
+
+from src.api.deps import JWT_ALGORITHM, JWT_SECRET, decode_access_token, require_role
+
+pytestmark = pytest.mark.requires_postgres
+
+
+def _make_token(sub: str, role: str, *, expires_delta: timedelta) -> str:
+    payload = {
+        "sub": sub,
+        "role": role,
+        "exp": datetime.now(timezone.utc) + expires_delta,
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def test_decode_access_token_rejects_expired():
+    expired = _make_token("admin", "admin", expires_delta=timedelta(minutes=-5))
+
+    with pytest.raises(Exception) as exc_info:
+        decode_access_token(expired)
+
+    assert exc_info.value.status_code == 401
+
+
+def test_decode_access_token_accepts_valid_token():
+    token = _make_token("admin", "admin", expires_delta=timedelta(minutes=60))
+
+    claims = decode_access_token(token)
+
+    assert claims == {"sub": "admin", "role": "admin"}
+
+
+def test_decode_access_token_rejects_wrong_signing_key():
+    payload = {
+        "sub": "admin",
+        "role": "admin",
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
+    }
+    wrong_key_token = jwt.encode(payload, "not-the-real-secret", algorithm=JWT_ALGORITHM)
+
+    with pytest.raises(Exception) as exc_info:
+        decode_access_token(wrong_key_token)
+
+    assert exc_info.value.status_code == 401
+
+
+def test_require_role_refuses_viewer_allows_admin():
+    checker = require_role("admin")
+
+    with pytest.raises(Exception) as exc_info:
+        checker(user={"sub": "viewer", "role": "viewer"})
+    assert exc_info.value.status_code == 403
+
+    result = checker(user={"sub": "admin", "role": "admin"})
+    assert result == {"sub": "admin", "role": "admin"}
+
+
+def test_token_issued_for_valid_credentials(api_client, seeded_users):
+    creds = seeded_users["admin"]
+
+    response = api_client.post(
+        "/token",
+        data={"username": creds["username"], "password": creds["password"]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["token_type"] == "bearer"
+
+    decoded = jwt.decode(body["access_token"], JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    assert decoded["sub"] == "admin"
+    assert decoded["role"] == "admin"
+    expires_in = datetime.fromtimestamp(decoded["exp"], tz=timezone.utc) - datetime.now(
+        timezone.utc
+    )
+    assert timedelta(minutes=55) < expires_in <= timedelta(minutes=60)
+
+
+def test_unknown_user_and_wrong_password_return_identical_401(api_client, seeded_users):
+    creds = seeded_users["admin"]
+
+    unknown_response = api_client.post(
+        "/token",
+        data={"username": "no-such-user", "password": "whatever"},
+    )
+    wrong_password_response = api_client.post(
+        "/token",
+        data={"username": creds["username"], "password": "totally-wrong-password"},
+    )
+
+    assert unknown_response.status_code == wrong_password_response.status_code == 401
+    assert unknown_response.json() == wrong_password_response.json()
+    assert unknown_response.json()["detail"] == "Incorrect username or password"
