@@ -55,7 +55,8 @@ def _insert_case_with_parties(db, case_number, case_id, parties):
 def test_all_migrations_applied_and_recorded(db):
     """The session-start run (pg_pool fixture) applied every migration file
     on disk -- proven by exactly those rows in `schema_migrations`. Phase 3
-    Plan 01 adds 0005/0006/0007 to the original four (DATA-02 apply-once).
+    Plan 01 adds 0005/0006/0007 to the original four; Phase 4 Plan 01 adds
+    0008 (users table, D-01) (DATA-02 apply-once).
     """
     with db.cursor() as cur:
         cur.execute("SELECT filename FROM schema_migrations ORDER BY filename")
@@ -68,6 +69,7 @@ def test_all_migrations_applied_and_recorded(db):
         "0005_create_jobs.sql",
         "0006_create_work_items.sql",
         "0007_alter_job_runs.sql",
+        "0008_create_users.sql",
     ]
 
 

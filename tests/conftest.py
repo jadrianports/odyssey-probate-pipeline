@@ -13,10 +13,14 @@ import json
 import os
 from pathlib import Path
 
+import bcrypt
 import httpx
 import pytest
 import redis
+from fastapi.testclient import TestClient
 
+from src.api.deps import get_pool, get_sync_redis
+from src.api.main import app as fastapi_app
 from src.data.migrate import run as run_migrations
 from src.data.pool import build_pool
 
@@ -37,7 +41,7 @@ _TEST_REDIS_URL_DEFAULT = "redis://localhost:6379/0"
 # cleanly for any DB test that runs before the schema fixture applies
 # migrations (RESEARCH.md Wave 0 Gaps; 02-01-PLAN.md Task 3 acceptance
 # criteria).
-_TRUNCATE_TABLES = ("parties", "cases", "job_runs", "work_items", "jobs")
+_TRUNCATE_TABLES = ("parties", "cases", "job_runs", "work_items", "jobs", "users")
 
 
 @pytest.fixture(scope="session")
@@ -96,6 +100,55 @@ def db(pg_pool):
                 if existing:
                     cur.execute(f"TRUNCATE {', '.join(existing)} RESTART IDENTITY CASCADE")
             conn.commit()
+
+
+_SEEDED_ADMIN_PASSWORD = "test-admin-pw"
+_SEEDED_VIEWER_PASSWORD = "test-viewer-pw"
+
+
+@pytest.fixture
+def api_client(pg_pool, redis_client):
+    """`fastapi.testclient.TestClient` wrapping `src.api.main.app`, with
+    `get_pool`/`get_sync_redis` overridden to the SAME session-scoped
+    `pg_pool`/`redis_client` fixtures every other `requires_postgres`/
+    `requires_redis` test shares (04-CONTEXT.md key_links) -- never a
+    second pool/client built from env vars during tests. Deliberately not
+    entered as `with TestClient(app) as client:` -- the real FastAPI
+    `lifespan` (migrations + its own `build_pool()` + `seed_users`) is not
+    exercised here; routes read the DB/Redis exclusively through the
+    overridden `Depends`, so `app.state.pool`/`app.state.redis` are never
+    needed by a route under test.
+    """
+    fastapi_app.dependency_overrides[get_pool] = lambda: pg_pool
+    fastapi_app.dependency_overrides[get_sync_redis] = lambda: redis_client
+    client = TestClient(fastapi_app)
+    yield client
+    fastapi_app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def seeded_users(db):
+    """Function-scoped: inserts one admin + one viewer row into `users`
+    with known bcrypt-hashed passwords (mirrors `_seed_job`'s
+    `db.cursor()`/`db.commit()` shape, 04-PATTERNS.md Test Patterns), and
+    returns the plaintext creds so an auth test can exercise `POST /token`.
+    """
+    accounts = {"admin": _SEEDED_ADMIN_PASSWORD, "viewer": _SEEDED_VIEWER_PASSWORD}
+    with db.cursor() as cur:
+        for username, password in accounts.items():
+            password_hash = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode(
+                "utf-8"
+            )
+            cur.execute(
+                "INSERT INTO users (username, password_hash, role) VALUES (%s, %s, %s) "
+                "ON CONFLICT (username) DO NOTHING",
+                (username, password_hash, username),
+            )
+    db.commit()
+    return {
+        "admin": {"username": "admin", "password": _SEEDED_ADMIN_PASSWORD},
+        "viewer": {"username": "viewer", "password": _SEEDED_VIEWER_PASSWORD},
+    }
 
 
 def fixture_path(*parts: str) -> Path:

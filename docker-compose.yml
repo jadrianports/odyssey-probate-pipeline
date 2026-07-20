@@ -73,3 +73,29 @@ services:
     depends_on:
       - postgres
       - redis
+
+  # Phase 4's FastAPI surface (API-01...API-10). Dev-only ADMIN_PASSWORD/
+  # VIEWER_PASSWORD/JWT_SECRET below -- same accepted risk as postgres/redis
+  # above (T-02-05: not internet-exposed, no real data); .env.example
+  # (Phase 6, OPS) ships labeled demo defaults so a clean `docker compose up`
+  # yields a working login in ~60s (D-02). WEBHOOK_URL is optional -- unset
+  # disables webhook delivery (D-21, logged no-op). REPLAY=true keeps
+  # /healthz's portal check replay-aware (D-16) on this compose profile,
+  # mirroring worker/reaper. nginx same-origin fronting + healthcheck-gated
+  # startup ordering is Phase 6 -- kept minimal here on purpose.
+  api:
+    build: .
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+    environment:
+      DATABASE_URL: postgresql://odyssey:odyssey@postgres:5432/odyssey
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: dev-only-demo-secret-change-me
+      ADMIN_PASSWORD: admin
+      VIEWER_PASSWORD: viewer
+      WEBHOOK_URL: ""
+      REPLAY: "true"
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
