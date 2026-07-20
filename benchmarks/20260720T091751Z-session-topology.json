@@ -1,0 +1,64 @@
+{
+  "run_date": "20260720T091751Z",
+  "target": "modeled-replay",
+  "workers": 8,
+  "item_count": 11,
+  "delay_s": 0.05,
+  "runs": 3,
+  "case_ids": [
+    "2836386",
+    "2876734",
+    "2876791",
+    "2876825",
+    "2876993",
+    "2877171",
+    "2877182",
+    "2877445",
+    "2877458",
+    "2877478",
+    "2877533"
+  ],
+  "arms": [
+    {
+      "arm": "independent",
+      "workers": 8,
+      "item_count": 11,
+      "warmup_duration_s": 0.37189279997255653,
+      "run_durations_s": [
+        0.4064007999841124,
+        0.3770384000381455,
+        0.6003938999492675
+      ],
+      "median_s": 0.4064007999841124,
+      "min_s": 0.3770384000381455,
+      "max_s": 0.6003938999492675,
+      "items_completed": [
+        11,
+        11,
+        11
+      ]
+    },
+    {
+      "arm": "shared",
+      "workers": 8,
+      "item_count": 11,
+      "warmup_duration_s": 0.6137356999679469,
+      "run_durations_s": [
+        0.6144482999807224,
+        0.6494644000194967,
+        0.6348971999832429
+      ],
+      "median_s": 0.6348971999832429,
+      "min_s": 0.6144482999807224,
+      "max_s": 0.6494644000194967,
+      "items_completed": [
+        11,
+        11,
+        11
+      ]
+    }
+  ],
+  "speedup": 1.5622439719805257,
+  "passed": false,
+  "pass_criterion": "speedup (shared_median_s / independent_median_s) >= 2.0x"
+}
