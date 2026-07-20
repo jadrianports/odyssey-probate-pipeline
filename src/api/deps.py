@@ -89,6 +89,25 @@ def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
     return decode_access_token(token)
 
 
+def get_current_user_from_query(token: str | None = None) -> dict:
+    """The SSE query-param auth path (D-05, API-05).
+
+    Browser `EventSource` cannot set an `Authorization` header, so the SSE
+    route (`GET /jobs/{id}/events?token=...`) takes the token as a plain
+    query parameter instead of a bearer header. Reuses
+    `decode_access_token`'s pinned-algorithm allowlist verbatim (T-04-01) --
+    there is no second, weaker decode path for this route. `token` is
+    optional at the FastAPI-signature level (rather than a required query
+    param) so a wholly missing `?token=...` raises the SAME 401
+    `credentials_exception` as a bad one, instead of FastAPI's generic 422
+    validation error -- both are "not authenticated," not two different
+    failure shapes.
+    """
+    if not token:
+        raise credentials_exception
+    return decode_access_token(token)
+
+
 def require_role(role: str):
     """Dependency factory: 403s unless the verified JWT's role matches.
 
