@@ -1,0 +1,386 @@
+"""Session-topology benchmark tests (03-09-PLAN.md), closing ROADMAP Success
+Criterion #4 (QUEUE-05).
+
+Two groups, matching the plan's two tasks:
+
+- **Transport tests** (Task 1, no DB -- selectable via `-k transport`):
+  `SerializingReplayTransport` mints a distinct session id per client,
+  serializes same-session requests behind one per-session lock,
+  parallelizes distinct-session requests, and preserves the
+  no-network-fallthrough guarantee (a missing session cookie or a fixture
+  miss both raise, never a synthesized response).
+- **Harness tests** (Task 2, `requires_postgres`): `run_session_benchmark`
+  drives the real `src/queue/worker.py::run_pool` and meets the 2.0x floor
+  with equal completed work in both arms; the integrity guards (delay
+  floor, item-count-vs-workers floor, runs floor, zero-median refusal)
+  reject bad input before any ratio is computed; `write_session_artifact`
+  publishes every raw per-pass duration.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+import httpx
+import pytest
+
+from src.bench.session_bench import (
+    DEFAULT_DELAY_S,
+    MIN_SPEEDUP,
+    MODELED_TARGET,
+    SerializingReplayTransport,
+    SessionArmResult,
+    SessionBenchResult,
+    _assert_equal_completed_work,
+    _compute_speedup,
+    load_benchmark_case_ids,
+    render_session_table,
+    run_session_benchmark,
+    write_session_artifact,
+)
+from src.replay.happy_path import load_replay_fixtures
+from src.sources.odyssey.errors import OdysseyError, UnmatchedFixtureError
+from src.sources.odyssey.httpx_source import BASE, SEARCH
+
+# One of the 11 committed happy-path CaseIDs (detail_007673af80c1.html's own
+# CaseID, per tests/test_replay_mode.py::PRIMARY_CASE_ID).
+_A_CASE_ID = "2877182"
+
+
+def _detail_url(case_id: str) -> str:
+    return f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"
+
+
+# -----------------------------------------------------------------------------
+# Task 1: SerializingReplayTransport (network-free, no DB)
+# -----------------------------------------------------------------------------
+
+
+def test_transport_mints_distinct_session_id_per_client():
+    """Two clients sharing one transport instance each receive a DIFFERENT
+    ASP.NET_SessionId from their own session-establishment GET."""
+    transport = SerializingReplayTransport(load_replay_fixtures(), delay_s=DEFAULT_DELAY_S)
+    client_a = httpx.Client(transport=transport)
+    client_b = httpx.Client(transport=transport)
+    try:
+        client_a.get(SEARCH)
+        client_b.get(SEARCH)
+        sid_a = client_a.cookies.get("ASP.NET_SessionId")
+        sid_b = client_b.cookies.get("ASP.NET_SessionId")
+        assert sid_a is not None
+        assert sid_b is not None
+        assert sid_a != sid_b
+    finally:
+        client_a.close()
+        client_b.close()
+
+
+def test_transport_same_session_requests_serialize_under_concurrency():
+    """Two detail requests carrying the SAME session id, issued
+    concurrently, take at least 2 * delay_s in total -- they serialize
+    behind one per-session lock."""
+    delay_s = 0.05
+    transport = SerializingReplayTransport(load_replay_fixtures(), delay_s=delay_s)
+    client = httpx.Client(transport=transport)
+    try:
+        client.get(SEARCH)  # mints the one session both threads will share
+
+        def _fetch() -> None:
+            client.get(_detail_url(_A_CASE_ID))
+
+        started = time.perf_counter()
+        threads = [threading.Thread(target=_fetch) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        elapsed = time.perf_counter() - started
+        assert elapsed >= 2 * delay_s
+    finally:
+        client.close()
+
+
+def test_transport_distinct_session_requests_parallelize_under_concurrency():
+    """Two detail requests carrying DISTINCT session ids, issued
+    concurrently, complete in well under 2 * delay_s -- they proceed in
+    parallel behind separate per-session locks."""
+    delay_s = 0.05
+    transport = SerializingReplayTransport(load_replay_fixtures(), delay_s=delay_s)
+    client_a = httpx.Client(transport=transport)
+    client_b = httpx.Client(transport=transport)
+    try:
+        client_a.get(SEARCH)
+        client_b.get(SEARCH)
+
+        def _fetch(client: httpx.Client) -> None:
+            client.get(_detail_url(_A_CASE_ID))
+
+        started = time.perf_counter()
+        threads = [
+            threading.Thread(target=_fetch, args=(client_a,)),
+            threading.Thread(target=_fetch, args=(client_b,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        elapsed = time.perf_counter() - started
+        assert elapsed < 2 * delay_s
+    finally:
+        client_a.close()
+        client_b.close()
+
+
+def test_transport_missing_session_cookie_raises_odyssey_error():
+    """A non-establishment request with no ASP.NET_SessionId cookie raises a
+    typed OdysseyError naming the request, rather than being served
+    instantly and undelayed."""
+    transport = SerializingReplayTransport(load_replay_fixtures(), delay_s=DEFAULT_DELAY_S)
+    request = httpx.Request("GET", _detail_url(_A_CASE_ID))
+    with pytest.raises(OdysseyError) as excinfo:
+        transport.handle_request(request)
+    assert not isinstance(excinfo.value, UnmatchedFixtureError)
+    assert "GET" in str(excinfo.value)
+    assert "CaseDetail.aspx" in str(excinfo.value)
+
+
+def test_transport_fixture_miss_raises_unmatched_fixture_error():
+    """A detail request whose semantic key is absent from the fixture
+    mapping still raises UnmatchedFixtureError -- the no-network-fallthrough
+    guarantee is preserved even for this benchmark-only transport."""
+    transport = SerializingReplayTransport(load_replay_fixtures(), delay_s=DEFAULT_DELAY_S)
+    request = httpx.Request(
+        "GET",
+        _detail_url("999999999"),
+        headers={"Cookie": "ASP.NET_SessionId=bench-session-000000000001"},
+    )
+    with pytest.raises(UnmatchedFixtureError):
+        transport.handle_request(request)
+
+
+def test_transport_leaves_replay_module_unmodified():
+    """Sanity guard for this plan's own must_have: SerializingReplayTransport
+    lives entirely in src/bench/session_bench.py, not bolted onto the
+    production replay modules."""
+    import src.replay.happy_path as happy_path_module
+    import src.replay.transport as transport_module
+
+    assert not hasattr(transport_module, "SerializingReplayTransport")
+    assert not hasattr(happy_path_module, "SerializingReplayTransport")
+
+
+# -----------------------------------------------------------------------------
+# Task 2: the A/B harness, its integrity controls, and the CLI plumbing
+# -----------------------------------------------------------------------------
+
+
+def test_run_session_benchmark_rejects_delay_below_floor():
+    """delay_s below MIN_DELAY_S raises OdysseyError naming the value,
+    before touching the pool."""
+    with pytest.raises(OdysseyError, match="0.001"):
+        run_session_benchmark(None, delay_s=0.001, case_ids=["1"] * 8, workers=8)
+
+
+def test_run_session_benchmark_rejects_too_few_items_for_workers():
+    """An item count below the worker count raises OdysseyError naming both
+    numbers, before touching the pool."""
+    with pytest.raises(OdysseyError) as excinfo:
+        run_session_benchmark(None, workers=8, case_ids=["1", "2", "3"], delay_s=DEFAULT_DELAY_S)
+    message = str(excinfo.value)
+    assert "3" in message
+    assert "8" in message
+
+
+def test_run_session_benchmark_rejects_runs_below_two():
+    """runs < 2 raises OdysseyError, matching src/bench/runner.py's own
+    guard (1 discarded warmup + at least 1 measured), before touching the
+    pool."""
+    with pytest.raises(OdysseyError, match="runs"):
+        run_session_benchmark(None, runs=1, case_ids=["1"] * 8, workers=8, delay_s=DEFAULT_DELAY_S)
+
+
+def test_compute_speedup_rejects_zero_independent_median():
+    """A zero (or negative) independent-arm median raises rather than
+    producing a divide-by-zero or an infinite ratio."""
+    independent = SessionArmResult(
+        arm="independent",
+        workers=1,
+        item_count=1,
+        warmup_duration_s=0.0,
+        run_durations_s=(0.0, 0.0),
+        median_s=0.0,
+        min_s=0.0,
+        max_s=0.0,
+        items_completed=(1, 1),
+    )
+    shared = SessionArmResult(
+        arm="shared",
+        workers=1,
+        item_count=1,
+        warmup_duration_s=0.0,
+        run_durations_s=(0.1, 0.1),
+        median_s=0.1,
+        min_s=0.1,
+        max_s=0.1,
+        items_completed=(1, 1),
+    )
+    with pytest.raises(OdysseyError):
+        _compute_speedup(independent, shared)
+
+
+def test_assert_equal_completed_work_rejects_unequal_item_counts():
+    """A ratio over unequal work is refused, not reported."""
+    independent = SessionArmResult(
+        arm="independent",
+        workers=2,
+        item_count=8,
+        warmup_duration_s=0.0,
+        run_durations_s=(0.1, 0.1),
+        median_s=0.1,
+        min_s=0.1,
+        max_s=0.1,
+        items_completed=(8, 8),
+    )
+    shared = SessionArmResult(
+        arm="shared",
+        workers=2,
+        item_count=7,
+        warmup_duration_s=0.0,
+        run_durations_s=(0.4, 0.4),
+        median_s=0.4,
+        min_s=0.4,
+        max_s=0.4,
+        items_completed=(7, 7),
+    )
+    with pytest.raises(OdysseyError):
+        _assert_equal_completed_work(independent, shared)
+
+
+def test_write_session_artifact_contains_raw_passes_delay_and_target(tmp_path):
+    """The written JSON contains every raw per-pass duration for both arms,
+    the declared delay_s, and target == 'modeled-replay'."""
+    independent = SessionArmResult(
+        arm="independent",
+        workers=2,
+        item_count=2,
+        warmup_duration_s=0.01,
+        run_durations_s=(0.02, 0.021),
+        median_s=0.0205,
+        min_s=0.02,
+        max_s=0.021,
+        items_completed=(2, 2),
+    )
+    shared = SessionArmResult(
+        arm="shared",
+        workers=2,
+        item_count=2,
+        warmup_duration_s=0.02,
+        run_durations_s=(0.05, 0.052),
+        median_s=0.051,
+        min_s=0.05,
+        max_s=0.052,
+        items_completed=(2, 2),
+    )
+    result = SessionBenchResult(
+        run_date="20260101T000000Z",
+        target=MODELED_TARGET,
+        workers=2,
+        item_count=2,
+        delay_s=0.025,
+        runs=2,
+        case_ids=("1", "2"),
+        arms=(independent, shared),
+        speedup=shared.median_s / independent.median_s,
+        passed=True,
+        pass_criterion=f"speedup >= {MIN_SPEEDUP}x",
+    )
+
+    path = write_session_artifact(result, tmp_path)
+
+    assert path.exists()
+    assert path.name.endswith("-session-topology.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["target"] == MODELED_TARGET
+    assert data["delay_s"] == 0.025
+    arms_by_name = {a["arm"]: a for a in data["arms"]}
+    assert arms_by_name["independent"]["run_durations_s"] == [0.02, 0.021]
+    assert arms_by_name["shared"]["run_durations_s"] == [0.05, 0.052]
+    assert arms_by_name["independent"]["items_completed"] == [2, 2]
+
+
+def test_render_session_table_names_modeled_target_and_delay():
+    """The rendered table's header states the modeled-target caveat and the
+    declared delay in plain words -- the number must never travel detached
+    from the conditions that produced it."""
+    independent = SessionArmResult(
+        arm="independent",
+        workers=2,
+        item_count=2,
+        warmup_duration_s=0.01,
+        run_durations_s=(0.02,),
+        median_s=0.02,
+        min_s=0.02,
+        max_s=0.02,
+        items_completed=(2,),
+    )
+    shared = SessionArmResult(
+        arm="shared",
+        workers=2,
+        item_count=2,
+        warmup_duration_s=0.02,
+        run_durations_s=(0.08,),
+        median_s=0.08,
+        min_s=0.08,
+        max_s=0.08,
+        items_completed=(2,),
+    )
+    result = SessionBenchResult(
+        run_date="20260101T000000Z",
+        target=MODELED_TARGET,
+        workers=2,
+        item_count=2,
+        delay_s=0.05,
+        runs=1,
+        case_ids=("1", "2"),
+        arms=(independent, shared),
+        speedup=4.0,
+        passed=True,
+        pass_criterion=f"speedup >= {MIN_SPEEDUP}x",
+    )
+    table = render_session_table(result)
+    assert MODELED_TARGET in table
+    assert "NOT a live-portal measurement" in table
+    assert "0.050" in table  # delay_s
+
+
+@pytest.mark.requires_postgres
+def test_run_session_benchmark_meets_speedup_floor_with_equal_work(db, pg_pool):
+    """The standing SC#4 assertion: run_session_benchmark over the real
+    run_pool meets the 2.0x floor, and both arms completed the identical,
+    full seeded CaseID count with zero failed items on every measured pass.
+
+    `delay_s=0.15` here (not the CLI's `DEFAULT_DELAY_S=0.05`) is this
+    TEST's own choice, not the published SC#4 measurement -- Task 3's
+    official artifact runs the unmodified CLI defaults
+    (workers=8/runs=3/delay_s=0.05) exactly once and reports whatever comes
+    out, per this plan's own prohibition against tuning delay_s to flatter
+    a result. This test exists to prove the *mechanism* (independent
+    sessions measurably beat one shared session inside run_pool) holds with
+    a comfortable, repeatable margin -- confirmed empirically stable across
+    repeated local runs (2.6x-2.8x) -- while staying well under the
+    modeled worker-count ceiling (8x).
+    """
+    case_ids = load_benchmark_case_ids()
+    result = run_session_benchmark(pg_pool, workers=8, runs=2, delay_s=0.15, case_ids=case_ids)
+
+    assert result.target == MODELED_TARGET
+    assert result.speedup >= MIN_SPEEDUP
+    assert result.passed is True
+
+    independent = next(a for a in result.arms if a.arm == "independent")
+    shared = next(a for a in result.arms if a.arm == "shared")
+    assert independent.item_count == shared.item_count == len(case_ids)
+    assert all(count == len(case_ids) for count in independent.items_completed)
+    assert all(count == len(case_ids) for count in shared.items_completed)
