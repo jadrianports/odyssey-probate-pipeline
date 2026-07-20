@@ -107,3 +107,48 @@ def test_unknown_user_and_wrong_password_return_identical_401(api_client, seeded
     assert unknown_response.status_code == wrong_password_response.status_code == 401
     assert unknown_response.json() == wrong_password_response.json()
     assert unknown_response.json()["detail"] == "Incorrect username or password"
+
+
+@pytest.mark.requires_redis
+def test_viewer_refused_admin_succeeds_on_post_jobs(api_client, seeded_users, redis_client):
+    """SC#3 end-to-end: a viewer-role token is refused (403) triggering a
+    scrape via `POST /jobs`; an admin-role token succeeds (200). The role
+    gate is `require_role("admin")` (T-04-04) -- proven here against the
+    real route, not just `require_role`'s unit-level checker function.
+    """
+    from src.queue.dispatch import STREAM
+
+    redis_client.delete(STREAM)
+    idem_keys = redis_client.keys("idem:*")
+    if idem_keys:
+        redis_client.delete(*idem_keys)
+
+    body = {"source": "odyssey", "date_from": "03/01/2026", "date_to": "03/31/2026"}
+
+    viewer_creds = seeded_users["viewer"]
+    viewer_token = api_client.post(
+        "/token",
+        data={"username": viewer_creds["username"], "password": viewer_creds["password"]},
+    ).json()["access_token"]
+
+    viewer_response = api_client.post(
+        "/jobs", json=body, headers={"Authorization": f"Bearer {viewer_token}"}
+    )
+    assert viewer_response.status_code == 403
+
+    admin_creds = seeded_users["admin"]
+    admin_token = api_client.post(
+        "/token",
+        data={"username": admin_creds["username"], "password": admin_creds["password"]},
+    ).json()["access_token"]
+
+    admin_response = api_client.post(
+        "/jobs", json=body, headers={"Authorization": f"Bearer {admin_token}"}
+    )
+    assert admin_response.status_code == 200
+    assert isinstance(admin_response.json()["job_id"], int)
+
+    redis_client.delete(STREAM)
+    idem_keys = redis_client.keys("idem:*")
+    if idem_keys:
+        redis_client.delete(*idem_keys)
