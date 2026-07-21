@@ -128,8 +128,29 @@ services:
       VIEWER_PASSWORD: viewer
       WEBHOOK_URL: ""
       REPLAY: "true"
+      # 05-05-PLAN.md (D-28): the Vite dev-server origin, so Phase 4's
+      # existing _cors_origins() escape hatch (src/api/main.py, empty by
+      # default) does its job for `npm run dev` against this compose api.
+      # The `frontend` service below is a separate static container and
+      # makes no cross-origin browser call of its own; Phase 6's nginx
+      # same-origin fronting drops this back to empty.
+      CORS_ALLOW_ORIGINS: http://localhost:5173
     ports:
       - "8000:8000"
     depends_on:
       - postgres
       - redis
+
+  # 05-05-PLAN.md (D-28): the multi-stage Node-build -> static-serve
+  # container that makes `docker compose up` reach a working dashboard
+  # this phase. Phase 6 replaces this entire service with nginx
+  # same-origin fronting (an /api proxy + static asset serving from one
+  # origin) and drops the api service's CORS_ALLOW_ORIGINS back to empty --
+  # kept minimal here on purpose, same "Phase 5 makes it work, Phase 6
+  # makes it production-shaped" split as consumer/worker above (D-08).
+  frontend:
+    build: ./frontend
+    ports:
+      - "4173:4173"
+    depends_on:
+      - api
