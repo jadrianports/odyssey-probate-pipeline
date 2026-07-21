@@ -179,6 +179,78 @@ def test_sse_snapshot_on_connect_for_already_terminal_job(api_client, db, pg_poo
     assert _read_event(lines_iter) is None
 
 
+# -- Unseeded job must not read as terminal (UAT G-05-2) ----------------------
+
+
+@pytest.mark.asyncio
+async def test_sse_new_job_without_work_items_is_not_terminal(db, pg_pool, redis_client):
+    """A just-submitted job has no `work_items` yet -- the consumer seeds them
+    asynchronously, ~1s later. The old `pending == 0 and claimed == 0` predicate
+    called that state terminal and closed the stream before the first item ever
+    appeared, so the dashboard's live progress bar never rendered for ANY new
+    job (UAT G-05-2). Every other test in this file seeds work_items first,
+    which is exactly why 120 green tests missed it.
+    """
+    job_id = _seed_job(db)  # status 'queued', zero work_items
+
+    gen = _job_progress_events(job_id, pg_pool, _REDIS_URL)
+    try:
+        first = await asyncio.wait_for(gen.__anext__(), timeout=_ANEXT_TIMEOUT)
+        assert first.data == {
+            "pending": 0,
+            "claimed": 0,
+            "done": 0,
+            "failed": 0,
+            "terminal": False,
+        }
+
+        # The stream must stay open: once discovery seeds work_items, the very
+        # next nudge has to be delivered rather than landing on a closed
+        # generator.
+        next_task = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.2)
+        _seed_work_item(db, job_id, "N1", status="pending")
+        publish_progress(redis_client, job_id)
+        second = await asyncio.wait_for(next_task, timeout=_ANEXT_TIMEOUT)
+        assert second.data == {
+            "pending": 1,
+            "claimed": 0,
+            "done": 0,
+            "failed": 0,
+            "terminal": False,
+        }
+    finally:
+        await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sse_zero_case_job_is_terminal_once_finalized(db, pg_pool):
+    """The flip side of the fix: a run that legitimately discovers zero cases
+    still has all-zero counts, so it must reach terminal via the job's own
+    finalized status rather than hanging open forever.
+    """
+    job_id = _seed_job(db)
+    with db.cursor() as cur:
+        cur.execute("UPDATE jobs SET status = 'completed' WHERE id = %s", (job_id,))
+    db.commit()
+
+    gen = _job_progress_events(job_id, pg_pool, _REDIS_URL)
+    try:
+        only = await asyncio.wait_for(gen.__anext__(), timeout=_ANEXT_TIMEOUT)
+        assert only.data == {
+            "pending": 0,
+            "claimed": 0,
+            "done": 0,
+            "failed": 0,
+            "terminal": True,
+        }
+
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(gen.__anext__(), timeout=_ANEXT_TIMEOUT)
+    finally:
+        await gen.aclose()
+
+
 # -- Token gate (D-05) --------------------------------------------------------
 
 

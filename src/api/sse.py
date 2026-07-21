@@ -43,17 +43,47 @@ router = APIRouter()
 # keepalive comment is what actually holds the connection open (D-09).
 _PUBSUB_POLL_TIMEOUT = 30.0
 
+# migrations/0005_create_jobs.sql CHECKs status IN
+# ('queued', 'running', 'completed', 'degraded'); finalize.py sets the last
+# two, and consumer.py sets 'degraded' on a failed discovery.
+_TERMINAL_JOB_STATUSES = frozenset({"completed", "degraded"})
 
-def _snapshot_event(counts: dict[str, int]) -> tuple[ServerSentEvent, bool]:
+_JOB_STATUS_SQL = "SELECT status FROM jobs WHERE id = %(job_id)s"
+
+
+def _read_state(pool, job_id: int) -> tuple[dict[str, int], str | None]:
+    """One trip for both halves of the terminal decision: the work_item
+    counts and the job's own lifecycle status."""
+    counts = count_by_status(pool, job_id)
+    with pool.connection() as conn:
+        row = conn.execute(_JOB_STATUS_SQL, {"job_id": job_id}).fetchone()
+    return counts, (row[0] if row else None)
+
+
+def _snapshot_event(counts: dict[str, int], job_status: str | None) -> tuple[ServerSentEvent, bool]:
     """Build the D-10 status-count-bucket payload + a Postgres-derived
-    terminal flag (D-11) for one `count_by_status()` snapshot."""
-    terminal = counts["pending"] == 0 and counts["claimed"] == 0
+    terminal flag (D-11) for one `count_by_status()` snapshot.
+
+    Terminal-ness cannot be read off the counts alone. A just-submitted job
+    has no `work_items` yet -- the consumer seeds them asynchronously -- so
+    all four counts are 0 and a bare `pending == 0 and claimed == 0` test
+    reports "finished" before the job has done anything, closing the stream
+    ~1s before the first real item appears (UAT G-05-2: the live progress bar
+    never rendered for any new job). So terminal requires EITHER the job's own
+    authoritative lifecycle status -- which `finalize()` sets, and which also
+    covers a legitimate zero-case run -- OR settled counts that actually
+    account for at least one item. Both signals are Postgres-derived, so D-11
+    ("never asserted by a Redis message") still holds.
+    """
+    settled = counts["pending"] == 0 and counts["claimed"] == 0
+    seeded = (counts["done"] + counts["failed"]) > 0
+    terminal = job_status in _TERMINAL_JOB_STATUSES or (settled and seeded)
     return ServerSentEvent(data={**counts, "terminal": terminal}, event="progress"), terminal
 
 
 async def _job_progress_events(job_id: int, pool, redis_url: str) -> AsyncIterator[ServerSentEvent]:
-    counts = await run_in_threadpool(count_by_status, pool, job_id)
-    event, terminal = _snapshot_event(counts)
+    counts, job_status = await run_in_threadpool(_read_state, pool, job_id)
+    event, terminal = _snapshot_event(counts, job_status)
     yield event
     if terminal:
         return
@@ -70,8 +100,8 @@ async def _job_progress_events(job_id: int, pool, redis_url: str) -> AsyncIterat
                     # No nudge within the poll window -- EventSourceResponse's
                     # own ~15s ping keeps the connection alive; just re-poll.
                     continue
-                counts = await run_in_threadpool(count_by_status, pool, job_id)
-                event, terminal = _snapshot_event(counts)
+                counts, job_status = await run_in_threadpool(_read_state, pool, job_id)
+                event, terminal = _snapshot_event(counts, job_status)
                 yield event
                 if terminal:
                     return
