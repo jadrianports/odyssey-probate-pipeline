@@ -21,7 +21,7 @@ or `.format()`-built statement (T-04-14).
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
 from src.api.deps import get_current_user, get_pool, get_sync_redis, require_role
@@ -118,7 +118,9 @@ def get_job(job_id: int, pool=Depends(get_pool)):
 
 
 @router.get("/jobs", dependencies=[Depends(get_current_user)])
-def list_jobs(limit: int = 50, offset: int = 0, pool=Depends(get_pool)):
+def list_jobs(
+    limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), pool=Depends(get_pool)
+):
     """Paginated run-history list, `jobs` LEFT JOINed to `job_runs` (API-02, D-27)."""
     with pool.connection() as conn:
         rows = conn.execute(_RUN_HISTORY_SQL, {"limit": limit, "offset": offset}).fetchall()
@@ -146,8 +148,8 @@ def list_jobs(limit: int = 50, offset: int = 0, pool=Depends(get_pool)):
 def list_job_items(
     job_id: int,
     status: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     pool=Depends(get_pool),
 ):
     """Per-job, status-filterable work-item read (UI-06, D-02/D-03/D-04).

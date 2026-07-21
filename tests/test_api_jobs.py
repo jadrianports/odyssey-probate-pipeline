@@ -189,3 +189,25 @@ def test_get_jobs_run_history_paginates(api_client, db):
     second_body = second_page.json()
     assert len(second_body["items"]) == 1
     assert second_body["items"][0]["job_id"] == job_ids[0]
+
+
+# -- 05-REVIEW.md WR-04: limit/offset lacked ge bounds -- a negative value ---
+# -- reached Postgres unvalidated and surfaced as an unhandled 500. ----------
+
+
+def test_get_jobs_negative_offset_returns_422_not_500(api_client, db):
+    token = _admin_token()
+
+    response = api_client.get("/jobs", params={"offset": -1}, headers=_auth_headers(token))
+
+    assert response.status_code == 422
+
+
+def test_get_jobs_limit_out_of_bounds_returns_422(api_client, db):
+    token = _admin_token()
+
+    too_small = api_client.get("/jobs", params={"limit": 0}, headers=_auth_headers(token))
+    assert too_small.status_code == 422
+
+    too_large = api_client.get("/jobs", params={"limit": 500}, headers=_auth_headers(token))
+    assert too_large.status_code == 422

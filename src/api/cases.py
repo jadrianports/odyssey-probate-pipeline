@@ -25,7 +25,7 @@ import csv
 import io
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 
 from src.api.deps import get_current_user, get_pool
@@ -135,8 +135,8 @@ def list_cases(
     q: str | None = None,
     sort: str | None = None,
     order: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     pool=Depends(get_pool),
 ):
     """Filterable, sortable, offset/limit-paginated read over normalized

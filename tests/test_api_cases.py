@@ -295,6 +295,28 @@ def test_get_cases_bogus_sort_falls_back_to_default_order_never_injects(api_clie
     ]
 
 
+# -- 05-REVIEW.md WR-04: limit/offset lacked ge bounds -- a negative value ---
+# -- reached Postgres unvalidated and surfaced as an unhandled 500. ----------
+
+
+def test_get_cases_negative_offset_returns_422_not_500(api_client, db):
+    token = _viewer_token()
+
+    response = api_client.get("/cases", params={"offset": -1}, headers=_auth_headers(token))
+
+    assert response.status_code == 422
+
+
+def test_get_cases_limit_out_of_bounds_returns_422(api_client, db):
+    token = _viewer_token()
+
+    too_small = api_client.get("/cases", params={"limit": 0}, headers=_auth_headers(token))
+    assert too_small.status_code == 422
+
+    too_large = api_client.get("/cases", params={"limit": 500}, headers=_auth_headers(token))
+    assert too_large.status_code == 422
+
+
 # -- GET /cases.csv (API-04, D-24) -------------------------------------------
 
 
