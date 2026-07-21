@@ -3,7 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as React from "react";
 import type { ReactNode } from "react";
-import { useJobEvents } from "./useJobEvents";
+import { MAX_CONSECUTIVE_ERRORS, useJobEvents } from "./useJobEvents";
 
 // Single mocked EventSource class (Vitest + jsdom, no real network, no
 // MSW) -- addEventListener("progress", ...) + a settable onerror, per
@@ -143,5 +143,56 @@ describe("useJobEvents", () => {
     unmount();
 
     expect(source.closed).toBe(true);
+  });
+
+  // WR-02 (05-REVIEW.md): a 401 NOT caused by expiry (rotated JWT_SECRET,
+  // revoked/tampered token) is indistinguishable from a network blip by exp
+  // alone -- without a ceiling, the browser's native EventSource
+  // auto-reconnect retries the same always-401 endpoint forever. A
+  // consecutive-error ceiling caps this instead of retrying indefinitely.
+  it("stops retrying after MAX_CONSECUTIVE_ERRORS consecutive onerror events with a live (non-expired) token", () => {
+    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+    const assignSpy = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign: assignSpy });
+
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    const source = MockEventSource.instances[0];
+
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS; i++) {
+      act(() => {
+        source.triggerError();
+      });
+    }
+
+    expect(source.closed).toBe(true);
+    expect(result.current.giveUp).toBe(true);
+    // Never mistaken for the dead-token (expired) case -- no redirect, token
+    // untouched.
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem("token")).not.toBeNull();
+  });
+
+  it("resets the consecutive-error counter when a progress event arrives between errors", () => {
+    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    const source = MockEventSource.instances[0];
+
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      act(() => {
+        source.triggerError();
+      });
+    }
+    act(() => {
+      source.emit("progress", { pending: 1, claimed: 0, done: 0, failed: 0, terminal: false });
+    });
+    // One more error alone must not trip the ceiling -- the progress event
+    // reset the consecutive count.
+    act(() => {
+      source.triggerError();
+    });
+
+    expect(source.closed).toBe(false);
+    expect(result.current.giveUp).toBe(false);
+    expect(result.current.reconnecting).toBe(true);
   });
 });
