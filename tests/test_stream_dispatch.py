@@ -351,6 +351,103 @@ def test_consume_once_survives_per_message_exception_and_marks_job_degraded(
     assert pending["pending"] == 0
 
 
+# -- 05-REVIEW.md CR-01: KeyError/ValueError from a malformed message must --
+# -- also never crash consume_once's caller -- only OdysseyError was caught.
+
+
+def test_consume_once_survives_malformed_message_missing_job_id_and_still_acks(
+    redis_client, pg_pool
+):
+    """A Stream entry missing the `job_id` field entirely raises `KeyError`
+    from deep inside `run_discovery` (`fields["job_id"]`) -- before CR-01,
+    only `OdysseyError` was caught here, so this escaped `consume_once` and
+    crashed `main()`'s forever loop. `job_id` is unsalvageable (never
+    present), so there is no `jobs` row to mark degraded -- the message is
+    still XACK'd rather than left to redeliver forever.
+    """
+    ensure_group(redis_client)
+    redis_client.xadd(
+        STREAM,
+        {
+            "source": "odyssey",
+            "date_from": "09/01/2026",
+            "date_to": "09/02/2026",
+            "overlap_days": "0",
+        },
+    )
+
+    result = consume_once(redis_client, pg_pool)
+
+    assert result is not None
+    assert result.reported_count == 0
+    assert result.collected_count == 0
+
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
+def test_consume_once_survives_malformed_message_non_numeric_job_id_and_still_acks(
+    redis_client, pg_pool
+):
+    """A Stream entry with a non-numeric `job_id` raises `ValueError` from
+    `int(fields["job_id"])` inside `run_discovery` -- also not an
+    `OdysseyError` subclass. `job_id` is present but unsalvageable as an
+    int, so mark-degraded is skipped (there's no valid job row to update),
+    but the message is still XACK'd, not left pending forever.
+    """
+    ensure_group(redis_client)
+    redis_client.xadd(
+        STREAM,
+        {
+            "job_id": "not-a-number",
+            "source": "odyssey",
+            "date_from": "09/03/2026",
+            "date_to": "09/04/2026",
+            "overlap_days": "0",
+        },
+    )
+
+    result = consume_once(redis_client, pg_pool)
+
+    assert result is not None
+    assert result.reported_count == 0
+    assert result.collected_count == 0
+
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
+def test_consume_once_malformed_message_salvages_job_id_and_marks_degraded(
+    db, redis_client, pg_pool
+):
+    """When `job_id` itself IS salvageable (numeric, and a real `jobs` row)
+    but another required field (`date_from`) is missing -- KeyError from
+    deeper in `run_discovery` -- CR-01's fix salvages `job_id` from the raw
+    fields and marks that job degraded directly, same treatment as any other
+    per-message discovery failure.
+    """
+    ensure_group(redis_client)
+    job_id = dispatch(redis_client, pg_pool, "odyssey", "09/05/2026", "09/06/2026")
+    # Drain the well-formed dispatch message so only the malformed one below
+    # is what consume_once actually reads.
+    redis_client.xtrim(STREAM, maxlen=0)
+    redis_client.xadd(STREAM, {"job_id": str(job_id), "source": "odyssey"})
+
+    result = consume_once(redis_client, pg_pool)
+
+    assert result is not None
+    assert result.reported_count == 0
+    assert result.collected_count == 0
+
+    with db.cursor() as cur:
+        cur.execute("SELECT status, degraded FROM jobs WHERE id = %s", (job_id,))
+        row = cur.fetchone()
+    assert row == ("degraded", True)
+
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
 # -- Plan 06 Task 1: XAUTOCLAIM reclaim + poison-pill circuit breaker -------
 
 

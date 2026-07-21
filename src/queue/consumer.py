@@ -320,24 +320,37 @@ def consume_once(
     within `block_ms` (the caller's normal poll-loop no-op case).
 
     05-01 Task 3 deviation (Rule 2 -- runtime-wiring checkpoint finding): the
-    `run_discovery` call is wrapped in a `try/except OdysseyError` so a
-    single bad message can never crash this function's caller.
-    `run_discovery` already catches `PaginationLoopError` internally and
-    marks the job degraded (see its own docstring); this `except` is the
+    `run_discovery` call is wrapped in a `try/except (OdysseyError, KeyError,
+    ValueError)` so a single bad message can never crash this function's
+    caller. `run_discovery` already catches `PaginationLoopError` internally
+    and marks the job degraded (see its own docstring); this `except` is the
     same treatment for whatever `OdysseyError` subclass escapes it instead
     -- most concretely `UnmatchedFixtureError` (a still-truncated real
     search fixture whose narrowed sub-range was never captured), which
     would otherwise propagate out of `main()`'s forever loop and crash-loop
     the whole consumer container (05-01's Task 3 checkpoint finding).
-    Deliberately scoped to `OdysseyError` (the scraper/source-layer typed
-    hierarchy), not a bare `Exception` (`tests/test_no_silent_except.py`'s
-    static gate forbids that, and for good reason here too): a genuine
-    infra fault -- a `psycopg`/Postgres or redis-py error from this same
-    call -- is not a per-message content problem and should still propagate
-    and crash this process rather than be silently attributed to "this job
-    is bad data". Mirrors `reclaim_stale_discoveries`' poison-pill branch:
-    mark the job degraded directly (never merely logged, T-03-02) and
-    still `XACK`, chosen over leaving the message pending because this
+
+    05-REVIEW.md CR-01: `KeyError` (a missing `job_id`/`date_from`/`date_to`
+    field) and `ValueError` (a non-numeric `job_id`) from `run_discovery`'s
+    own defenseless `fields["job_id"]`/`int(...)` reads are ALSO message-shape
+    failures, not infra faults -- they are added to this same tuple rather
+    than left to escape uncaught (the module docstring's "a single bad
+    message can never crash this function's caller" claim was not fully true
+    before this fix). `job_id` is salvaged from the raw fields when possible
+    (mirrors the poison-pill path: mark degraded, then XACK); when `job_id`
+    itself is missing or non-numeric, there is no valid `jobs` row to mark,
+    so mark-degraded is skipped, but the message is still XACK'd rather than
+    left to redeliver identically forever.
+
+    Deliberately scoped to `(OdysseyError, KeyError, ValueError)` (message-
+    shape/content failures), not a bare `Exception` (`tests/test_no_silent_
+    except.py`'s static gate forbids that, and for good reason here too): a
+    genuine infra fault -- a `psycopg`/Postgres or redis-py error from this
+    same call -- is not a per-message content problem and should still
+    propagate and crash this process rather than be silently attributed to
+    "this job is bad data". Mirrors `reclaim_stale_discoveries`' poison-pill
+    branch: mark the job degraded directly (never merely logged, T-03-02)
+    and still `XACK`, chosen over leaving the message pending because this
     class of failure is deterministic for this exact message -- the same
     date range raises identically on redelivery, so leaving it pending
     would only let `XAUTOCLAIM` re-attempt and re-fail it forever until it
@@ -366,7 +379,7 @@ def consume_once(
             throttle=throttle,
             transport=transport,
         )
-    except OdysseyError:
+    except (OdysseyError, KeyError, ValueError):
         job_id_raw = fields.get("job_id")
         logger.exception(
             "consume_once: discovery failed -- marking job degraded, not "
@@ -375,13 +388,25 @@ def consume_once(
         )
         if job_id_raw is not None:
             try:
-                _mark_degraded(pool, int(job_id_raw))
-            except psycopg.Error:
-                logger.exception(
-                    "consume_once: failed to mark job degraded after "
-                    "discovery error",
-                    extra={"job_id": job_id_raw, "message_id": message_id},
+                job_id_int = int(job_id_raw)
+            except ValueError:
+                # CR-01: job_id itself is unsalvageable (non-numeric) -- no
+                # valid jobs row to mark degraded. Still XACK below rather
+                # than leave this deterministically-bad message pending.
+                logger.warning(
+                    "consume_once: job_id field is not salvageable as an "
+                    "int -- skipping mark-degraded, still acking",
+                    extra={"job_id_raw": job_id_raw, "message_id": message_id},
                 )
+            else:
+                try:
+                    _mark_degraded(pool, job_id_int)
+                except psycopg.Error:
+                    logger.exception(
+                        "consume_once: failed to mark job degraded after "
+                        "discovery error",
+                        extra={"job_id": job_id_int, "message_id": message_id},
+                    )
         redis_client.xack(STREAM, GROUP, message_id)
         return DiscoveryResult(reported_count=0, collected_count=0)
 
