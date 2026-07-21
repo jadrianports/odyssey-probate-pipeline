@@ -4,10 +4,12 @@
 // default error envelope is `{"detail": "..."}` for both its own
 // HTTPException raises and the OdysseyError handler (src/api/errors.py).
 //
-// Requests are prefixed with /api -- the Vite dev proxy (vite.config.ts)
-// strips that prefix and forwards to the FastAPI backend on :8000; the
-// production `frontend` compose service (D-28) relies on the api service's
-// own CORS_ALLOW_ORIGINS instead of this proxy.
+// Requests are prefixed with /api and are always RELATIVE to the current
+// origin, so a same-origin proxy must strip that prefix and forward to the
+// FastAPI backend. Both deployment paths now do exactly that: the Vite dev
+// proxy (vite.config.ts) for `npm run dev`, and nginx (frontend/nginx.conf)
+// in the `frontend` compose container. CORS is therefore never exercised on
+// either path -- the browser only ever talks to one origin.
 
 const API_BASE = "/api";
 const TOKEN_KEY = "token";

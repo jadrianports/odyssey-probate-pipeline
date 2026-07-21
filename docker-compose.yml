@@ -141,13 +141,14 @@ services:
       - postgres
       - redis
 
-  # 05-05-PLAN.md (D-28): the multi-stage Node-build -> static-serve
-  # container that makes `docker compose up` reach a working dashboard
-  # this phase. Phase 6 replaces this entire service with nginx
-  # same-origin fronting (an /api proxy + static asset serving from one
-  # origin) and drops the api service's CORS_ALLOW_ORIGINS back to empty --
-  # kept minimal here on purpose, same "Phase 5 makes it work, Phase 6
-  # makes it production-shaped" split as consumer/worker above (D-08).
+  # 05-05-PLAN.md (D-28): the multi-stage Node-build -> nginx container that
+  # makes `docker compose up` reach a working dashboard this phase. nginx
+  # serves the built SPA and reverse-proxies /api/* to the api service on the
+  # same origin (frontend/nginx.conf), because client.ts's API_BASE is the
+  # relative "/api" -- a static-only server answers those calls with
+  # index.html and the dashboard cannot log in (UAT G-05-1). Phase 6 (OPS)
+  # still owns the remaining hardening: non-root user, healthcheck-gated
+  # startup ordering, restart policies, and TLS.
   frontend:
     build: ./frontend
     ports:
