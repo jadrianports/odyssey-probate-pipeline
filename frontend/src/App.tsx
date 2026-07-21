@@ -11,23 +11,8 @@ import Login from "./routes/Login";
 import Dashboard from "./routes/Dashboard";
 import Cases from "./routes/Cases";
 import Runs from "./routes/Runs";
+import JobDetail from "./routes/JobDetail";
 import NotFound from "./routes/NotFound";
-
-// D-17: the failed-item drawer's nested job route -- deep-linkable
-// (/jobs/42), so the back button works while a job is running. Kept
-// inline (not its own file): this plan's declared artifact list owns the
-// route tree and shell, not the job view itself, which a later Wave 5 plan
-// replaces by swapping this stub for a real component + import here.
-function JobDetailStub() {
-  return (
-    <div className="flex flex-col gap-2 p-8">
-      <h1 className="text-xl font-semibold text-zinc-900">Job detail</h1>
-      <p className="text-sm font-normal text-zinc-500">
-        Live progress view + failed-item drawer -- built in a later plan.
-      </p>
-    </div>
-  );
-}
 
 function AuthenticatedLayout() {
   const { isAuthenticated } = useAuth();
@@ -54,7 +39,7 @@ function App() {
         <Route path="/" element={<Dashboard />} />
         <Route path="/cases" element={<Cases />} />
         <Route path="/runs" element={<Runs />} />
-        <Route path="/jobs/:jobId" element={<JobDetailStub />} />
+        <Route path="/jobs/:jobId" element={<JobDetail />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>
