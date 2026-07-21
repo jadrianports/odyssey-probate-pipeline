@@ -116,7 +116,7 @@ export function CaseTable({ onFiltersChange }: CaseTableProps) {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-3">
         <Input
-          placeholder="Search decedent name..."
+          placeholder="Search party name..."
           value={q}
           onChange={(e) => handleQChange(e.target.value)}
           className="w-64"

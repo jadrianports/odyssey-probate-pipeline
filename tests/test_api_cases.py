@@ -404,3 +404,65 @@ def test_cases_csv_filters_reduce_rows_but_keep_headers_and_row_format(
     # to its counterpart in the unfiltered export (D-13: byte-parity is
     # about row format, not row count).
     assert filtered_lines[1] in unfiltered_lines
+
+
+def test_cases_csv_q_filter_matches_the_table_row_for_row(
+    api_client, db, pg_pool, monkeypatch
+):
+    """UI-04's promise is that Download CSV exports what the table is showing.
+
+    The two paths used to implement `q` differently -- `GET /cases` matched any
+    `parties` row, while the export matched the MV's `decedent_name` column --
+    so a case matched by a non-decedent party appeared in the table and was
+    silently dropped from the CSV (UAT G-05-5: table showed 4 rows, CSV had 3).
+    Pin them together: same filter, same cases, in both directions.
+    """
+    # A case whose DECEDENT matches the search term.
+    _seed_case(db, "CASE-300", "CID-300", "05/01/2026", "Open")
+    _seed_party(
+        db, "CASE-300", 0, "Decedent", "Ada Dunmore",
+        address="123 Main St, Conroe, TX 77301",
+    )
+    # A case whose APPLICANT matches while its decedent does not -- the shape
+    # that diverged.
+    _seed_case(db, "CASE-301", "CID-301", "05/02/2026", "Open")
+    _seed_party(
+        db, "CASE-301", 0, "Decedent", "Bob Northridge",
+        address="456 Oak St, Conroe, TX 77301",
+    )
+    _seed_party(db, "CASE-301", 1, "Applicant", "Cara Dunmore")
+    # A case that matches neither.
+    _seed_case(db, "CASE-302", "CID-302", "05/03/2026", "Open")
+    _seed_party(
+        db, "CASE-302", 0, "Decedent", "Dan Ashworth",
+        address="789 Elm St, Conroe, TX 77301",
+    )
+
+    assert refresh_crm_export(pg_pool) is True
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 7, 1, tzinfo=tz)
+
+    monkeypatch.setattr("src.api.cases.datetime", _FrozenDatetime)
+
+    token = _viewer_token()
+
+    listed = api_client.get(
+        "/cases", params={"q": "Dunmore"}, headers=_auth_headers(token)
+    )
+    assert listed.status_code == 200
+    listed_case_numbers = {item["case_number"] for item in listed.json()["items"]}
+
+    exported = api_client.get(
+        "/cases.csv", params={"q": "Dunmore"}, headers=_auth_headers(token)
+    )
+    assert exported.status_code == 200
+    exported_lines = exported.content.decode("utf-8").splitlines()
+    exported_case_numbers = {line.split(",")[0] for line in exported_lines[1:]}
+
+    # Both must find the applicant-matched case, not just the decedent-matched
+    # one -- and must agree with each other.
+    assert listed_case_numbers == {"CASE-300", "CASE-301"}
+    assert exported_case_numbers == listed_case_numbers

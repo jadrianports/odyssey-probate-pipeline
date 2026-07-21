@@ -222,7 +222,7 @@ describe("CaseTable", () => {
     await screen.findByText("Mary Decedent");
     vi.mocked(listCases).mockClear();
 
-    await user.type(screen.getByPlaceholderText("Search decedent name..."), "smith");
+    await user.type(screen.getByPlaceholderText("Search party name..."), "smith");
 
     await waitFor(() => {
       expect(listCases).toHaveBeenCalledWith(expect.objectContaining({ q: "smith" }));

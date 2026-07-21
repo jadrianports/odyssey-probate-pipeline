@@ -73,9 +73,12 @@ def _build_filter_clause(filters: dict | None) -> tuple[str, dict]:
     decedent_name) -- same `CASE WHEN` MM/DD/YYYY date guard (never a bare
     `AND`-chained regex, since Postgres does not guarantee `AND` operand
     evaluation order), same `%(name)s`-bound params throughout (D-13,
-    T-05-01b). The `q` free-text filter searches `decedent_name` (the only
-    party name column the MV carries); `degraded` joins live `work_items` by
-    `case_id` at query time, matching `GET /cases`'s own degraded semantics.
+    T-05-01b). The `q` free-text filter matches any `parties` row for the case,
+    exactly as `GET /cases` does -- the MV itself only carries `decedent_name`,
+    so filtering on that column alone silently exported a different (smaller)
+    row set than the table the operator was looking at when they hit Download
+    CSV (UAT G-05-5). `degraded` joins live `work_items` by `case_id` at query
+    time, matching `GET /cases`'s own degraded semantics.
     """
     if filters is None:
         return "", {}
@@ -92,7 +95,11 @@ def _build_filter_clause(filters: dict | None) -> tuple[str, dict]:
                 ELSE FALSE
            END)
       AND (%(status)s::text IS NULL OR case_status = %(status)s::text)
-      AND (%(q)s::text IS NULL OR decedent_name ILIKE '%%' || %(q)s::text || '%%')
+      AND (%(q)s::text IS NULL OR EXISTS (
+                SELECT 1 FROM parties p
+                WHERE p.case_number = crm_export.case_number
+                  AND p.name ILIKE '%%' || %(q)s::text || '%%'
+           ))
       AND (%(degraded)s::boolean IS NULL OR (%(degraded)s::boolean = EXISTS (
                 SELECT 1 FROM work_items wi
                 WHERE wi.case_id = crm_export.case_id AND wi.status = 'failed'
