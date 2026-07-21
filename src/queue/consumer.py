@@ -316,6 +316,26 @@ def consume_once(
     """Read one new discovery message via `XREADGROUP streams={STREAM: '>'}`,
     run discovery, and `XACK` it. Returns `None` if nothing was available
     within `block_ms` (the caller's normal poll-loop no-op case).
+
+    05-01 Task 3 deviation (Rule 2 -- runtime-wiring checkpoint finding): the
+    `run_discovery` call is wrapped in a broad `try/except` so a single bad
+    message can never crash this function's caller. `run_discovery` already
+    catches `PaginationLoopError` internally and marks the job degraded
+    (see its own docstring); this `except` is the same treatment for
+    whatever escapes it instead -- most concretely `UnmatchedFixtureError`
+    (a still-truncated real search fixture whose narrowed sub-range was
+    never captured), but the guard is intentionally not narrowed to that one
+    type, since any uncaught per-message exception here would otherwise
+    propagate out of `main()`'s forever loop and crash-loop the whole
+    consumer container (05-01's Task 3 checkpoint finding). Mirrors
+    `reclaim_stale_discoveries`' poison-pill branch: mark the job degraded
+    directly (never merely logged, T-03-02) and still `XACK`, chosen over
+    leaving the message pending because this class of failure is
+    deterministic for this exact message -- the same date range raises
+    identically on redelivery, so leaving it pending would only let
+    `XAUTOCLAIM` re-attempt and re-fail it forever until it happened to
+    cross `POISON_THRESHOLD`; XACKing now reaches the same terminal outcome
+    without inflating that message's delivery count in the meantime.
     """
     resp = redis_client.xreadgroup(
         groupname=GROUP,
@@ -329,14 +349,34 @@ def consume_once(
 
     [(_stream_name, messages)] = resp
     message_id, fields = messages[0]
-    result = run_discovery(
-        redis_client,
-        pool,
-        fields,
-        source_builder=source_builder,
-        throttle=throttle,
-        transport=transport,
-    )
+    try:
+        result = run_discovery(
+            redis_client,
+            pool,
+            fields,
+            source_builder=source_builder,
+            throttle=throttle,
+            transport=transport,
+        )
+    except Exception:
+        job_id_raw = fields.get("job_id")
+        logger.exception(
+            "consume_once: discovery failed -- marking job degraded, not "
+            "crashing consumer",
+            extra={"job_id": job_id_raw, "message_id": message_id},
+        )
+        if job_id_raw is not None:
+            try:
+                _mark_degraded(pool, int(job_id_raw))
+            except Exception:
+                logger.exception(
+                    "consume_once: failed to mark job degraded after "
+                    "discovery error",
+                    extra={"job_id": job_id_raw, "message_id": message_id},
+                )
+        redis_client.xack(STREAM, GROUP, message_id)
+        return DiscoveryResult(reported_count=0, collected_count=0)
+
     redis_client.xack(STREAM, GROUP, message_id)
     return result
 

@@ -6,13 +6,18 @@ duplicate submit reuses the same `job_id` via the SETNX idempotency
 reservation, with no second Stream entry.
 
 Task 2 covers `consumer.py`'s discovery loop against a network-free
-`FixtureReplayTransport`. The committed `tests/fixtures/happy_path/` search
-fixtures are all truncated 200-row pages (every one hits the portal's
-display cap and would recurse `collect_all_pages` into a date-range split
-with no matching fixture) -- unsuitable for a small, deterministic discovery
-test. `_discovery_fixtures` below builds a minimal session -> node-select ->
-search fixture set, keyed exactly as `src.replay.keys.semantic_key` derives
-production requests, covering a small, non-truncated result page instead.
+`FixtureReplayTransport`. The three originally-captured
+`tests/fixtures/happy_path/search_*` fixtures are all truncated 200-row
+pages (every one hits the portal's display cap) -- unsuitable for a small,
+deterministic discovery test on their own. `_discovery_fixtures` below
+builds a minimal session -> node-select -> search fixture set, keyed exactly
+as `src.replay.keys.semantic_key` derives production requests, covering a
+small, non-truncated result page instead. (05-01 Task 3b added two more
+`search_*` fixtures -- the midpoint narrowing of `search_bcf4f7431282`'s own
+now-truncated `06/01/2026`-`06/30/2026` range -- so `load_replay_fixtures()`
+itself can drive `collect_all_pages` for that range end to end; this
+module's own hand-built fixtures are unaffected and still exist so this
+file's tests stay independent of that range.)
 
 Requires a running Redis and Postgres (docker compose up -d redis postgres).
 """
@@ -37,6 +42,7 @@ from src.queue.consumer import (
 from src.queue.dispatch import dispatch, main as dispatch_main
 from src.replay.keys import SemanticKey, semantic_key
 from src.replay.transport import FixtureReplayTransport
+from src.sources.odyssey.errors import UnmatchedFixtureError
 from src.sources.odyssey.factory import build_source
 from src.sources.odyssey.httpx_source import NODE, SEARCH
 from src.throttle.interface import InProcessTokenBucket
@@ -288,6 +294,61 @@ def test_consume_once_returns_none_when_no_message_available(redis_client, pg_po
     ensure_group(redis_client)
     result = consume_once(redis_client, pg_pool, block_ms=100)
     assert result is None
+
+
+class _RaisingSource:
+    """Stand-in `OdysseySource` whose `collect_all_pages` always raises --
+    simulates the real 05-01 Task 3 checkpoint finding (a still-truncated
+    real search fixture whose narrowed sub-range was never captured, so
+    `collect_all_pages` raises `UnmatchedFixtureError` from deep inside
+    `HttpxOdysseySource`) without needing a real truncated fixture set.
+    """
+
+    def collect_all_pages(self, date_from: str, date_to: str) -> list[str]:
+        raise UnmatchedFixtureError(
+            "POST",
+            "https://odyssey.mctx.org/County/Search.aspx",
+            ("POST", "https://odyssey.mctx.org/County/Search.aspx", ()),
+        )
+
+
+def test_consume_once_survives_per_message_exception_and_marks_job_degraded(
+    db, redis_client, pg_pool
+):
+    """05-01 Task 3a: a per-message exception escaping `run_discovery`
+    (anything `PaginationLoopError`'s own internal handling doesn't already
+    cover) must not propagate out of `consume_once` -- that would crash
+    `main()`'s forever loop and restart-storm the whole consumer container.
+    The job is marked degraded directly (never merely logged) and the
+    message is XACK'd, not left pending (see `consume_once`'s docstring for
+    why XACK, not leave-pending, is the right call here).
+    """
+    ensure_group(redis_client)
+    job_id = dispatch(redis_client, pg_pool, "odyssey", "08/01/2026", "08/02/2026")
+
+    def builder(*, throttle=None, transport=None):
+        del throttle, transport
+        return _RaisingSource()
+
+    result = consume_once(redis_client, pg_pool, source_builder=builder)
+
+    assert result is not None
+    assert result.reported_count == 0
+    assert result.collected_count == 0
+
+    with db.cursor() as cur:
+        cur.execute("SELECT status, degraded FROM jobs WHERE id = %s", (job_id,))
+        row = cur.fetchone()
+    assert row == ("degraded", True)
+
+    with db.cursor() as cur:
+        cur.execute("SELECT count(*) FROM work_items WHERE job_id = %s", (job_id,))
+        assert cur.fetchone()[0] == 0
+
+    # XACK'd, not left pending -- a deterministic per-message failure would
+    # otherwise be reclaimed by XAUTOCLAIM and re-fail forever.
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
 
 
 # -- Plan 06 Task 1: XAUTOCLAIM reclaim + poison-pill circuit breaker -------
