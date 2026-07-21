@@ -58,6 +58,28 @@ ORDER BY j.submitted_at DESC, j.id DESC
 LIMIT %(limit)s OFFSET %(offset)s
 """
 
+# Per-job, status-filterable work-item read (UI-06, D-02/D-03/D-04). LEFT
+# JOINs `cases` on `case_id` to recover a human-readable `case_number` --
+# `cases.case_id` is UNIQUE (migration 0001), so the join is clean; an item
+# with no matching `cases` row (never made it past a failure) falls back to
+# the raw CaseID at the Python layer below. `status` is `::text`-cast since
+# its only occurrence when NULL is an IS NULL comparison (AmbiguousParameter,
+# same discipline as src/api/cases.py). Deterministic `ORDER BY wi.id` gives
+# equal-status rows a stable, page-safe order.
+_ITEMS_SQL = """
+SELECT
+    wi.id, wi.case_id, c.case_number, wi.status, wi.claimed_by,
+    wi.claimed_at, wi.retry_count, wi.requeue_count, wi.last_error,
+    wi.completed_at, wi.created_at,
+    COUNT(*) OVER() AS total_count
+FROM work_items wi
+LEFT JOIN cases c ON c.case_id = wi.case_id
+WHERE wi.job_id = %(job_id)s
+  AND (%(status)s::text IS NULL OR wi.status = %(status)s::text)
+ORDER BY wi.id
+LIMIT %(limit)s OFFSET %(offset)s
+"""
+
 
 @router.post("/jobs", dependencies=[Depends(require_role("admin"))])
 def create_job(
@@ -115,4 +137,42 @@ def list_jobs(limit: int = 50, offset: int = 0, pool=Depends(get_pool)):
         for r in rows
     ]
     total = rows[0][10] if rows else 0
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/jobs/{job_id}/items", dependencies=[Depends(get_current_user)])
+def list_job_items(
+    job_id: int,
+    status: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    pool=Depends(get_pool),
+):
+    """Per-job, status-filterable work-item read (UI-06, D-02/D-03/D-04).
+
+    Any authenticated role may read -- this route is read-only. `case_number`
+    falls back to the raw `case_id` when no `cases` row exists yet (D-03).
+    """
+    with pool.connection() as conn:
+        rows = conn.execute(
+            _ITEMS_SQL, {"job_id": job_id, "status": status, "limit": limit, "offset": offset}
+        ).fetchall()
+
+    items = [
+        {
+            "id": r[0],
+            "case_id": r[1],
+            "case_number": r[2] if r[2] is not None else r[1],
+            "status": r[3],
+            "claimed_by": r[4],
+            "claimed_at": r[5],
+            "retry_count": r[6],
+            "requeue_count": r[7],
+            "last_error": r[8],
+            "completed_at": r[9],
+            "created_at": r[10],
+        }
+        for r in rows
+    ]
+    total = rows[0][11] if rows else 0
     return {"items": items, "total": total, "limit": limit, "offset": offset}
