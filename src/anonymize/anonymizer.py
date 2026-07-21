@@ -365,6 +365,132 @@ def _queue_case_caption(soup, replacements: list[tuple[str, str]]) -> None:
             replacements.append((stripped, fake_name_for(stripped)))
 
 
+# --- Search-results-page party/style scrubbing --------------------------------------
+#
+# A search-results page (`search_*.html` fixtures) has no id/class markers on its
+# per-case cells the way a detail page's `PIr0`/`PIr1` role-header rows do -- verified
+# directly against real captured `tests/fixtures/happy_path/search_*.html`, which carry
+# only two ids total (`MainContent`, `SearchParamList`), neither on a case row. The only
+# reliable anchor is structural: every genuine case row's first cell holds a
+# `CaseDetail.aspx?CaseID=` link, and that row's third cell is always the
+# "Style/Defendant Info" column (confirmed against the six `<col width=...>` widths
+# every search-results page declares, in this order: Case Number, Citation Number,
+# Style/Defendant Info, Filed/Location, Type/Status, Charge(s)).
+#
+# This is a SECOND, previously entirely unscrubbed PII surface -- distinct from (and
+# additional to) the detail-page "Estate of:" case caption `_queue_case_caption`
+# already (accidentally, since its regex has no page-type restriction) partly covers.
+# Confirmed present and unscrubbed on real captured search results before this fix: an
+# all-caps "ESTATE OF:" variant (the detail-page caption regex is case-sensitive and
+# only matches "Estate of:"), "GUARDIANSHIP OF:", "Ex Parte:", "In Re:" single-person
+# captions, and full "<plaintiff> vs. <defendant>" / "<plaintiff> v. <defendant>" civil
+# and criminal case styles -- none of which any existing function in this module or
+# `ci_scan.py` ever visited.
+_CASE_DETAIL_HREF_RE = re.compile(r"CaseDetail\.aspx\?CaseID=")
+
+# Single-person case-caption labels this column uses across the non-probate case types
+# a broad Date-Filed search also returns (case-insensitive: the portal is inconsistent
+# about casing across case types -- both "Estate of:" and "ESTATE OF:" are confirmed
+# present in real captures).
+_STYLE_LABEL_RE = re.compile(
+    r"^\s*(estate of:|guardianship of:|ex parte:|in re:)\s*", re.IGNORECASE
+)
+
+# A civil/criminal case style is "<plaintiff> vs. <defendant>" or, less often,
+# "<plaintiff> v. <defendant>" -- both confirmed present in real captured search
+# results. Split on the FIRST occurrence only: the true plaintiff/defendant separator
+# always appears before any incidental "v."/"vs."-shaped substring a defendant's own
+# multi-party clause might otherwise contain.
+_VS_SPLIT_RE = re.compile(r"\s+vs?\.\s+", re.IGNORECASE)
+
+# Fixed, non-PII boilerplate this column also carries verbatim on some rows (a search-
+# criteria echo row and an e-filing-system error marker) -- never a party name, so left
+# untouched rather than run through fake_name_for.
+_STYLE_BOILERPLATE_RE = re.compile(
+    r"^\s*(location\s*:\s*all county courtshelp|filed in error\s*\(efile tech error\))\s*$",
+    re.IGNORECASE,
+)
+
+# The State always appears as this exact, fixed plaintiff string in every criminal case
+# row (confirmed against real captures -- never varies) -- a government entity, not
+# personal PII, so preserved verbatim rather than garbled like every other case-style
+# substitution below.
+_STATE_PLAINTIFF_RE = re.compile(r"^\s*state of texas\s*$", re.IGNORECASE)
+
+
+def _fake_case_style_for(raw: str) -> str:
+    """Scrub a search-results-page "Style/Defendant Info" cell's free text.
+
+    Unlike a detail page's role/name-header pair, this column has no structural
+    markup distinguishing a person's name from surrounding case-caption prose ("vs.",
+    "Independent Administrator", "All Other Occupants", company suffixes, etc.) --
+    and nothing downstream parses this column's content (only the CaseID in the row's
+    first cell is ever extracted by `src/sources/odyssey/httpx_source.py` /
+    `playwright_source.py`), so exact shape preservation is not a correctness
+    requirement here the way it is for detail pages. This trades some caption realism
+    for certainty: every person-name-shaped substring is decomposed and replaced via
+    the SAME `fake_name_for` pool-based machinery detail pages use, so nothing beyond
+    a preserved structural label (`Estate of:`, `State of Texas`, `vs.`/`v.`) or fixed
+    boilerplate survives untouched -- a multi-party clause that `fake_name_for`
+    doesn't understand semantically still gets fully replaced by *something* fully
+    synthetic, never partially replaced, because the whole matched span is always
+    handed to `fake_name_for` as one unit.
+    """
+    stripped = raw.strip()
+    if not stripped or _STYLE_BOILERPLATE_RE.match(stripped):
+        return raw
+
+    label_match = _STYLE_LABEL_RE.match(raw)
+    if label_match:
+        label = label_match.group(0)
+        remainder = raw[label_match.end() :]
+        return f"{label}{fake_name_for(remainder)}"
+
+    vs_match = _VS_SPLIT_RE.search(raw)
+    if vs_match:
+        left = raw[: vs_match.start()]
+        separator = vs_match.group(0)
+        right = raw[vs_match.end() :]
+        fake_left = left if _STATE_PLAINTIFF_RE.match(left) else fake_name_for(left)
+        return f"{fake_left}{separator}{fake_name_for(right)}"
+
+    return fake_name_for(raw)
+
+
+def _queue_search_result_style(soup, replacements: list[tuple[str, str]]) -> None:
+    """Queue same-machinery replacements for every "Style/Defendant Info" cell across
+    every search-results table in `soup` -- see the module-level comment above
+    `_CASE_DETAIL_HREF_RE` for why this surface needed its own traversal.
+
+    Scoped to tables that actually declare a `th.ssSearchResultHeader` header cell
+    (the search-results page's own header row), not merely "any row with a CaseID
+    link" tree-wide -- so a detail page that ever grows an unrelated
+    `CaseDetail.aspx?CaseID=` cross-reference link (D-20/ci_scan's related-case
+    context already anticipates this exists) is never misidentified as a search-
+    results row.
+    """
+    seen_tables: set[int] = set()
+    tables = []
+    for header in soup.select("th.ssSearchResultHeader"):
+        table = header.find_parent("table")
+        if table is not None and id(table) not in seen_tables:
+            seen_tables.add(id(table))
+            tables.append(table)
+
+    for table in tables:
+        for row in table.find_all("tr"):
+            if row.find("a", href=_CASE_DETAIL_HREF_RE) is None:
+                continue
+            cells = row.find_all("td")
+            if len(cells) < 3:
+                continue
+            for node in cells[2].find_all(string=True):
+                raw = str(node)
+                if not raw.strip():
+                    continue
+                replacements.append((raw, _fake_case_style_for(raw)))
+
+
 def _collect_replacements(html: str) -> list[tuple[str, str]]:
     """Locate every PII value via bs4, WITHOUT ever writing through the soup.
 
@@ -377,6 +503,7 @@ def _collect_replacements(html: str) -> list[tuple[str, str]]:
     replacements: list[tuple[str, str]] = []
 
     _queue_case_caption(soup, replacements)
+    _queue_search_result_style(soup, replacements)
 
     for role_header in soup.select(_ROLE_SELECTOR):
         role_id = role_header.get("id") or ""

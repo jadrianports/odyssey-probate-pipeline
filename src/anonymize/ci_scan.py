@@ -69,6 +69,26 @@ _ESTATE_CAPTION_RE = re.compile(r"Estate of:\s*([^<\n]+)")
 _CASE_ID_QUERY_RE = re.compile(r"CaseID=$")
 _CAUSE_NUMBER_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}-$")
 
+# Search-results-page "Style/Defendant Info" column -- mirrors anonymizer.py's
+# `_fake_case_style_for` classification exactly (same regexes, same structural
+# anchor) so this scanner flags precisely what the anonymizer would otherwise
+# still leave real, and never false-positives on what the anonymizer
+# intentionally leaves alone (boilerplate, the fixed "State of Texas"
+# plaintiff). See anonymizer.py's module comment above `_CASE_DETAIL_HREF_RE`
+# for why this is a second PII surface distinct from `_scan_names`/
+# `_scan_case_caption` above -- search-results markup carries no id/class on
+# this column at all, so neither existing scanner ever visited it.
+_CASE_DETAIL_HREF_RE = re.compile(r"CaseDetail\.aspx\?CaseID=")
+_STYLE_LABEL_RE = re.compile(
+    r"^\s*(estate of:|guardianship of:|ex parte:|in re:)\s*", re.IGNORECASE
+)
+_STYLE_VS_SPLIT_RE = re.compile(r"\s+vs?\.\s+", re.IGNORECASE)
+_STYLE_BOILERPLATE_RE = re.compile(
+    r"^\s*(location\s*:\s*all county courtshelp|filed in error\s*\(efile tech error\))\s*$",
+    re.IGNORECASE,
+)
+_STATE_PLAINTIFF_RE = re.compile(r"^\s*state of texas\s*$", re.IGNORECASE)
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -91,6 +111,7 @@ def scan_text(text: str, source: str = "<text>") -> list[Finding]:
     findings.extend(_scan_phones(text, source))
     findings.extend(_scan_names(text, source))
     findings.extend(_scan_case_caption(text, source))
+    findings.extend(_scan_search_result_style(text, source))
     findings.extend(_scan_addresses(text, source))
     findings.extend(_scan_dates(text, source))
     return findings
@@ -266,6 +287,79 @@ def _scan_case_caption(text: str, source: str) -> list[Finding]:
                 span=(match.start(1), match.end(1)),
             )
         )
+    return findings
+
+
+def _style_cell_is_synthetic(raw: str, pool_words: set[str]) -> bool:
+    """Return True if a search-results "Style/Defendant Info" cell's text contains
+    only synthetic pool-derived name material -- mirrors anonymizer.py's
+    `_fake_case_style_for` classification exactly, so a value the anonymizer would
+    leave alone (boilerplate, the fixed "State of Texas" plaintiff) is not flagged,
+    but every name-shaped substring is checked against the same synthetic pools
+    `_scan_names`/`_scan_case_caption` already check above.
+    """
+    stripped = raw.strip()
+    if not stripped or _STYLE_BOILERPLATE_RE.match(stripped):
+        return True
+
+    label_match = _STYLE_LABEL_RE.match(raw)
+    if label_match:
+        remainder = raw[label_match.end() :].strip()
+        return _name_is_synthetic(remainder, pool_words) if remainder else True
+
+    vs_match = _STYLE_VS_SPLIT_RE.search(raw)
+    if vs_match:
+        left = raw[: vs_match.start()].strip()
+        right = raw[vs_match.end() :].strip()
+        left_ok = bool(_STATE_PLAINTIFF_RE.match(left)) or _name_is_synthetic(
+            left, pool_words
+        )
+        right_ok = _name_is_synthetic(right, pool_words)
+        return left_ok and right_ok
+
+    return _name_is_synthetic(stripped, pool_words)
+
+
+def _scan_search_result_style(text: str, source: str) -> list[Finding]:
+    """Scan every search-results "Style/Defendant Info" cell -- see the
+    module-level comment above `_CASE_DETAIL_HREF_RE` for why this surface needed
+    its own scanner (neither `_scan_names` nor `_scan_case_caption` above ever
+    visits it: search-results markup carries no id/class this scanner or the
+    anonymizer's role-header selector can key off of).
+    """
+    findings = []
+    soup = BeautifulSoup(text, "lxml")
+    pool_words = _name_pool_words()
+
+    seen_tables: set[int] = set()
+    tables = []
+    for header in soup.select("th.ssSearchResultHeader"):
+        table = header.find_parent("table")
+        if table is not None and id(table) not in seen_tables:
+            seen_tables.add(id(table))
+            tables.append(table)
+
+    for table in tables:
+        for row in table.find_all("tr"):
+            if row.find("a", href=_CASE_DETAIL_HREF_RE) is None:
+                continue
+            cells = row.find_all("td")
+            if len(cells) < 3:
+                continue
+            raw = cells[2].get_text()
+            if not raw.strip():
+                continue
+            if _style_cell_is_synthetic(raw, pool_words):
+                continue
+            start, end = _locate_span(text, raw.strip())
+            findings.append(
+                Finding(
+                    file=source,
+                    line=_line_number(text, start),
+                    pattern="search-result-style",
+                    span=(start, end),
+                )
+            )
     return findings
 
 
