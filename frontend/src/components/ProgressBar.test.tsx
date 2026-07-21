@@ -39,6 +39,32 @@ describe("ProgressBar", () => {
     vi.mocked(getJob).mockReset();
   });
 
+  it("renders an indeterminate 'Starting...' track before discovery reports a total (UAT G-05-3)", async () => {
+    // reported_count is null until the consumer finishes seeding work_items.
+    // The component used to return null here, leaving an empty gap where the
+    // bar belongs -- the one thing the UI-SPEC loading state forbids.
+    vi.mocked(getJob).mockResolvedValue({
+      job_id: 1,
+      status: "queued",
+      submitted_at: "2026-07-21T00:00:00Z",
+      reported_count: null,
+      degraded: null,
+      counts: { pending: 0, claimed: 0, done: 0, failed: 0 },
+    });
+    vi.mocked(useJobEvents).mockReturnValue({
+      snapshot: { pending: 0, claimed: 0, done: 0, failed: 0, terminal: false },
+      reconnecting: false,
+      giveUp: false,
+    });
+
+    const { container } = renderBar();
+
+    expect(await screen.findByText("Starting...")).toBeInTheDocument();
+    expect(container.querySelector('[data-state="discovering"]')).toBeInTheDocument();
+    // Still indeterminate: no status segment may claim a width yet.
+    expect(container.querySelector("[data-status]")).toBeNull();
+  });
+
   it("sizes segments proportionally to the snapshot against the reported total, with the Display total (D-19)", async () => {
     vi.mocked(getJob).mockResolvedValue({
       job_id: 1,

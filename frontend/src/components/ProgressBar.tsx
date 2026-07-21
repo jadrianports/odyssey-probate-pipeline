@@ -53,7 +53,29 @@ export function ProgressBar({ jobId, onTerminal }: ProgressBarProps) {
   const counts: JobCounts | null = snapshot ?? jobQuery.data?.counts ?? null;
   const total = jobQuery.data?.reported_count ?? null;
 
-  if (counts === null || total === null) {
+  // Pre-discovery (UAT G-05-3): `reported_count` stays null until the consumer
+  // finishes seeding work_items, so there is a window right after Start Scrape
+  // where the real total is unknowable. Returning null here rendered an empty
+  // gap where the bar belongs -- the one thing the UI-SPEC's loading state says
+  // must never happen ("never a blank or spinner placeholder"). Render an
+  // indeterminate track instead, so the click has visible consequence
+  // immediately and the layout doesn't jump when the real bar replaces it.
+  if (total === null) {
+    return (
+      <div className="flex flex-col gap-2" data-state="discovering">
+        <div className="flex items-baseline gap-3">
+          <span role="status" className="text-xs font-semibold text-zinc-500">
+            Starting...
+          </span>
+        </div>
+        <div className="h-3 w-full overflow-hidden rounded-full bg-zinc-100">
+          <div className="h-full w-1/3 animate-pulse rounded-full bg-zinc-300" />
+        </div>
+      </div>
+    );
+  }
+
+  if (counts === null) {
     return null;
   }
 
