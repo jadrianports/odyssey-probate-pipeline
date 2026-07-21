@@ -44,8 +44,11 @@ HEADERS = [
 # Static query -- no user value is ever interpolated into this SQL text
 # (T-02-01). `ORDER BY id DESC` matches legacy's own ordering intent
 # (montgomery_probate_odyssey_mctx_org.py:1190) -- most-recently-inserted
-# case first.
-_SELECT_SQL = """
+# case first. Split from the (optional) `WHERE` clause `_build_filter_clause`
+# builds, so the unfiltered path stays exactly the query it always was --
+# `_build_filter_clause(None)` returns an empty string, and this base text
+# is untouched (D-13, byte-parity is about row format, not row count).
+_SELECT_SQL_BASE = """
     SELECT
         case_number, filing_date,
         decedent_name, decedent_address, decedent_dod,
@@ -53,14 +56,64 @@ _SELECT_SQL = """
         prop_street, prop_city, prop_state, prop_zip,
         mailing_street, mailing_city, mailing_state, mailing_zip
     FROM crm_export
-    ORDER BY id DESC
 """
 
+_SELECT_SQL_ORDER = "ORDER BY id DESC"
 
-def _fetch_rows(pool: ConnectionPool) -> list[tuple]:
+
+def _build_filter_clause(filters: dict | None) -> tuple[str, dict]:
+    """Return `(where_sql, params)` for the optional `crm_export` filter.
+
+    `filters is None` (the default/unfiltered path) returns an empty string
+    and empty params -- the exact query `_SELECT_SQL_BASE` + `ORDER BY`
+    always was, so the DATA-08 golden's call path is untouched.
+
+    Mirrors `src.api.cases`'s `_LIST_SQL_HEAD` filter clauses over the MV's
+    own columns (case_number, case_id, filing_date, case_status,
+    decedent_name) -- same `CASE WHEN` MM/DD/YYYY date guard (never a bare
+    `AND`-chained regex, since Postgres does not guarantee `AND` operand
+    evaluation order), same `%(name)s`-bound params throughout (D-13,
+    T-05-01b). The `q` free-text filter searches `decedent_name` (the only
+    party name column the MV carries); `degraded` joins live `work_items` by
+    `case_id` at query time, matching `GET /cases`'s own degraded semantics.
+    """
+    if filters is None:
+        return "", {}
+
+    where_sql = """
+    WHERE (%(date_from)s::text IS NULL OR CASE
+                WHEN filing_date ~ '^\\d{2}/\\d{2}/\\d{4}$'
+                THEN to_date(filing_date, 'MM/DD/YYYY') >= to_date(%(date_from)s::text, 'MM/DD/YYYY')
+                ELSE FALSE
+           END)
+      AND (%(date_to)s::text IS NULL OR CASE
+                WHEN filing_date ~ '^\\d{2}/\\d{2}/\\d{4}$'
+                THEN to_date(filing_date, 'MM/DD/YYYY') <= to_date(%(date_to)s::text, 'MM/DD/YYYY')
+                ELSE FALSE
+           END)
+      AND (%(status)s::text IS NULL OR case_status = %(status)s::text)
+      AND (%(q)s::text IS NULL OR decedent_name ILIKE '%%' || %(q)s::text || '%%')
+      AND (%(degraded)s::boolean IS NULL OR (%(degraded)s::boolean = EXISTS (
+                SELECT 1 FROM work_items wi
+                WHERE wi.case_id = crm_export.case_id AND wi.status = 'failed'
+           )))
+    """
+    params = {
+        "date_from": filters.get("date_from"),
+        "date_to": filters.get("date_to"),
+        "status": filters.get("status"),
+        "q": filters.get("q"),
+        "degraded": filters.get("degraded"),
+    }
+    return where_sql, params
+
+
+def _fetch_rows(pool: ConnectionPool, filters: dict | None = None) -> list[tuple]:
+    where_sql, params = _build_filter_clause(filters)
+    sql = _SELECT_SQL_BASE + where_sql + _SELECT_SQL_ORDER
     with pool.connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(_SELECT_SQL)
+            cur.execute(sql, params)
             return cur.fetchall()
 
 
@@ -122,13 +175,19 @@ def _build_row(row: tuple, date_pulled: str) -> list[str]:
     ]
 
 
-def build_rows(pool: ConnectionPool, date_pulled: str) -> list[list[str]]:
+def build_rows(
+    pool: ConnectionPool, date_pulled: str, filters: dict | None = None
+) -> list[list[str]]:
     """Return every CSV row (no header) for the current `crm_export` contents.
 
     Split out from `export_crm_csv` so tests can assert on rows directly
     without round-tripping through a temp file.
+
+    `filters` is optional and defaults to `None` -- every existing call site
+    (including the DATA-08 golden test's call path) is unaffected, and
+    `_build_row`'s per-row formatting is never touched by a filter (D-13).
     """
-    return [_build_row(row, date_pulled) for row in _fetch_rows(pool)]
+    return [_build_row(row, date_pulled) for row in _fetch_rows(pool, filters)]
 
 
 def export_crm_csv(

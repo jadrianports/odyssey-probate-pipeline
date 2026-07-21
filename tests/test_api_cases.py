@@ -334,3 +334,51 @@ def test_cases_csv_matches_export_crm_csv(api_client, db, pg_pool, tmp_path, mon
     expected_bytes = out_path.read_bytes()
 
     assert response.content == expected_bytes
+
+
+def test_cases_csv_filters_reduce_rows_but_keep_headers_and_row_format(
+    api_client, db, pg_pool, monkeypatch
+):
+    _seed_case(db, "CASE-200", "CID-200", "05/01/2026", "Open")
+    _seed_party(
+        db, "CASE-200", 0, "Decedent", "Mary Open",
+        address="123 Main St, Conroe, TX 77301",
+    )
+    _seed_case(db, "CASE-201", "CID-201", "05/02/2026", "Closed")
+    _seed_party(
+        db, "CASE-201", 0, "Decedent", "Sam Closed",
+        address="456 Oak St, Conroe, TX 77301",
+    )
+
+    assert refresh_crm_export(pg_pool) is True
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 7, 1, tzinfo=tz)
+
+    monkeypatch.setattr("src.api.cases.datetime", _FrozenDatetime)
+
+    token = _viewer_token()
+
+    unfiltered = api_client.get("/cases.csv", headers=_auth_headers(token))
+    assert unfiltered.status_code == 200
+    unfiltered_lines = unfiltered.content.decode("utf-8").splitlines()
+    assert len(unfiltered_lines) == 3  # header + 2 rows
+
+    filtered = api_client.get(
+        "/cases.csv", params={"status": "Closed"}, headers=_auth_headers(token)
+    )
+    assert filtered.status_code == 200
+    filtered_lines = filtered.content.decode("utf-8").splitlines()
+
+    # Identical header row -- filtering never changes column shape.
+    assert filtered_lines[0] == unfiltered_lines[0]
+    # Fewer rows: only the "Closed" case matches.
+    assert len(filtered_lines) == 2  # header + 1 row
+    assert "Sam" in filtered_lines[1] and "Closed" in filtered_lines[1]
+
+    # Per-row formatting is unchanged -- the matching row is byte-identical
+    # to its counterpart in the unfiltered export (D-13: byte-parity is
+    # about row format, not row count).
+    assert filtered_lines[1] in unfiltered_lines

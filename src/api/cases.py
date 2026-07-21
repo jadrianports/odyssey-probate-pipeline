@@ -174,13 +174,31 @@ def list_cases(
 
 
 @router.get("/cases.csv", dependencies=[Depends(get_current_user)])
-def cases_csv(pool=Depends(get_pool)):
-    """Byte-identical CRM CSV download (API-04, D-24) -- reuses
+def cases_csv(
+    date_from: str | None = None,
+    date_to: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
+    degraded: bool | None = None,
+    pool=Depends(get_pool),
+):
+    """Byte-identical CRM CSV download (API-04, D-13, D-24) -- reuses
     `build_rows`/`HEADERS` verbatim over the `crm_export` MV, the exact
     representation `export_crm_csv`'s own golden-file test guards. No row
-    shaping/pivoting is re-derived here."""
+    shaping/pivoting is re-derived here. Accepts the same filter params as
+    `GET /cases`; when none are set, `filters` stays `None` so this call is
+    byte-identical to the unfiltered/golden path (D-13)."""
     date_pulled = datetime.now(timezone.utc).strftime("%m/%Y")
-    rows = build_rows(pool, date_pulled)
+    filters: dict | None = None
+    if any(v is not None for v in (date_from, date_to, status, q, degraded)):
+        filters = {
+            "date_from": date_from,
+            "date_to": date_to,
+            "status": status,
+            "q": q,
+            "degraded": degraded,
+        }
+    rows = build_rows(pool, date_pulled, filters=filters)
 
     buf = io.StringIO()
     writer = csv.writer(buf)
