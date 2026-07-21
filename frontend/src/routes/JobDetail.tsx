@@ -11,10 +11,17 @@
 // have nowhere to render inside the running app -- undemonstrable per the
 // phase's own manual walkthrough ("open a degraded run -> its job -> a
 // failed item's error -> requeue it").
+//
+// WR-05 (05-REVIEW.md): mounts useJobEvents (same as ProgressBar, D-19/
+// D-20) so an in-progress job's counts/status refresh live via SSE-driven
+// query invalidation -- without this, GET /jobs/{id} was only ever fetched
+// once and this page showed a permanently stale snapshot for a still-
+// running job.
 
 import { useParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "../hooks/useAuth";
+import { useJobEvents } from "../hooks/useJobEvents";
 import { getJob } from "../api/jobs";
 import { FailedItemDrawer } from "../components/FailedItemDrawer";
 import { StatusBadge } from "../components/StatusBadge";
@@ -32,6 +39,13 @@ export default function JobDetail() {
     queryFn: () => getJob(id),
     enabled: Number.isFinite(id),
   });
+
+  // WR-05: mounted unconditionally (Rules of Hooks) -- useJobEvents' own
+  // invalidateQueries calls (["jobs", id] among them) are what keeps
+  // query.data's counts/status live while this page is open; the snapshot
+  // itself is not rendered here, only the reconnecting indicator, same UX
+  // as ProgressBar.
+  const { reconnecting } = useJobEvents(id);
 
   if (query.isLoading) {
     return (
@@ -60,6 +74,11 @@ export default function JobDetail() {
       <div className="flex items-center gap-3">
         <h1 className="text-xl font-semibold text-zinc-900">Job #{job.job_id}</h1>
         <StatusBadge status={job.status} />
+        {reconnecting ? (
+          <span role="status" className="text-xs font-semibold text-zinc-500">
+            reconnecting...
+          </span>
+        ) : null}
       </div>
 
       <dl className="grid grid-cols-4 gap-4 text-sm">
