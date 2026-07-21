@@ -43,6 +43,19 @@ router = APIRouter()
 _PORTAL_URL = "https://odyssey.mctx.org"
 _PORTAL_PROBE_TIMEOUT_SECONDS = 3.0
 
+# D-15: the exact date range the committed tests/fixtures/happy_path/ set
+# resolves end-to-end through the real discovery replay path --
+# collect_all_pages' midpoint-narrowing recursion over 06/01/2026-06/30/2026
+# terminates at exactly two non-truncated committed search_* fixtures
+# (05-01-PLAN.md Task 3b: search_ad4e8237feb7 covers 06/01/2026-06/15/2026,
+# search_b91829353f59 covers 06/16/2026-06/30/2026). A hardcoded constant,
+# same pinned-literal pattern as src/bench/caseids.py, rather than scanning
+# fixture sidecars at request time -- this is the one range with a committed
+# fixture for every step of the real replay path, not merely "a fixture
+# happens to exist somewhere for it". Any other range either has no search
+# fixture at all or raises UnmatchedFixtureError partway through narrowing.
+_REPLAY_RANGE = {"date_from": "06/01/2026", "date_to": "06/30/2026"}
+
 
 def _env_flag(name: str, default: bool = False) -> bool:
     """Copied verbatim from `src.queue.worker`/`src.api.main` -- see those
@@ -107,6 +120,12 @@ def healthz(pool=Depends(get_pool), redis_client=Depends(get_sync_redis)):
     redis_ok = _check_redis(redis_client)
     portal_status = _check_portal()
     body = {"db": db_ok, "redis": redis_ok, "portal": portal_status}
+    # D-15: only disclosed in replay mode -- a live deployment has no fixed
+    # covered range to report, and fabricating one would be the exact quiet
+    # wrongness this project refuses everywhere else. Purely informational,
+    # like "portal" above -- never affects the status code.
+    if _env_flag("REPLAY"):
+        body["replay_range"] = _REPLAY_RANGE
     status_code = 200 if (db_ok and redis_ok) else 503
     return JSONResponse(body, status_code=status_code)
 

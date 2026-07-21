@@ -27,20 +27,27 @@ def test_app_boots_and_serves_docs(api_client):
 
 def test_healthz_replay_mode_never_blocks_on_portal(api_client, monkeypatch):
     # REPLAY mode: portal reported "skipped" (D-16), db+redis healthy -> 200.
+    # replay_range is present (D-15, Phase 5 05-04) since REPLAY is set.
     monkeypatch.setenv("REPLAY", "true")
     response = api_client.get("/healthz")
     assert response.status_code == 200
-    assert response.json() == {"db": True, "redis": True, "portal": "skipped"}
+    assert response.json() == {
+        "db": True,
+        "redis": True,
+        "portal": "skipped",
+        "replay_range": {"date_from": "06/01/2026", "date_to": "06/30/2026"},
+    }
 
     # A "down" live portal never flips the status code (D-15) -- db+redis
-    # still up, portal down, status stays 200.
+    # still up, portal down, status stays 200. REPLAY unset -> no replay_range.
     monkeypatch.delenv("REPLAY", raising=False)
     monkeypatch.setattr(health, "_check_portal_live", lambda: "down")
     response = api_client.get("/healthz")
     assert response.status_code == 200
     assert response.json() == {"db": True, "redis": True, "portal": "down"}
 
-    # Redis down -> 503; the body still carries all three keys (D-17).
+    # Redis down -> 503; the body still carries all three keys (D-17), and no
+    # replay_range since REPLAY is unset in this branch.
     monkeypatch.setattr(health, "_check_redis", lambda redis_client: False)
     response = api_client.get("/healthz")
     assert response.status_code == 503
@@ -48,6 +55,23 @@ def test_healthz_replay_mode_never_blocks_on_portal(api_client, monkeypatch):
     assert set(body.keys()) == {"db", "redis", "portal"}
     assert body["redis"] is False
     assert body["db"] is True
+
+
+def test_healthz_replay_range_present_only_under_replay(api_client, monkeypatch):
+    """Phase 5 05-04-PLAN.md Task 1 (D-15): replay_range appears with MM/DD/YYYY
+    date_from/date_to matching the committed happy_path fixture set's real
+    end-to-end-replayable range when REPLAY is set, and is absent otherwise --
+    regardless of db/redis health, since it never affects the status code."""
+    monkeypatch.setenv("REPLAY", "true")
+    response = api_client.get("/healthz")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["replay_range"] == {"date_from": "06/01/2026", "date_to": "06/30/2026"}
+
+    monkeypatch.delenv("REPLAY", raising=False)
+    response = api_client.get("/healthz")
+    assert response.status_code == 200
+    assert "replay_range" not in response.json()
 
 
 def _metric_values(metrics_text: str) -> dict[str, float]:
