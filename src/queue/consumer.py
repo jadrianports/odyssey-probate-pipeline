@@ -51,6 +51,7 @@ import socket
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
+import psycopg
 import redis as redis_module
 
 from src.common.logging import get_logger
@@ -58,6 +59,7 @@ from src.data.migrate import run_migrations
 from src.data.pool import build_pool
 from src.replay.happy_path import load_replay_fixtures
 from src.replay.transport import FixtureReplayTransport
+from src.sources.odyssey.errors import OdysseyError
 from src.sources.odyssey.factory import build_source
 from src.sources.odyssey.pager import PaginationLoopError
 from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC
@@ -318,24 +320,30 @@ def consume_once(
     within `block_ms` (the caller's normal poll-loop no-op case).
 
     05-01 Task 3 deviation (Rule 2 -- runtime-wiring checkpoint finding): the
-    `run_discovery` call is wrapped in a broad `try/except` so a single bad
-    message can never crash this function's caller. `run_discovery` already
-    catches `PaginationLoopError` internally and marks the job degraded
-    (see its own docstring); this `except` is the same treatment for
-    whatever escapes it instead -- most concretely `UnmatchedFixtureError`
-    (a still-truncated real search fixture whose narrowed sub-range was
-    never captured), but the guard is intentionally not narrowed to that one
-    type, since any uncaught per-message exception here would otherwise
-    propagate out of `main()`'s forever loop and crash-loop the whole
-    consumer container (05-01's Task 3 checkpoint finding). Mirrors
-    `reclaim_stale_discoveries`' poison-pill branch: mark the job degraded
-    directly (never merely logged, T-03-02) and still `XACK`, chosen over
-    leaving the message pending because this class of failure is
-    deterministic for this exact message -- the same date range raises
-    identically on redelivery, so leaving it pending would only let
-    `XAUTOCLAIM` re-attempt and re-fail it forever until it happened to
-    cross `POISON_THRESHOLD`; XACKing now reaches the same terminal outcome
-    without inflating that message's delivery count in the meantime.
+    `run_discovery` call is wrapped in a `try/except OdysseyError` so a
+    single bad message can never crash this function's caller.
+    `run_discovery` already catches `PaginationLoopError` internally and
+    marks the job degraded (see its own docstring); this `except` is the
+    same treatment for whatever `OdysseyError` subclass escapes it instead
+    -- most concretely `UnmatchedFixtureError` (a still-truncated real
+    search fixture whose narrowed sub-range was never captured), which
+    would otherwise propagate out of `main()`'s forever loop and crash-loop
+    the whole consumer container (05-01's Task 3 checkpoint finding).
+    Deliberately scoped to `OdysseyError` (the scraper/source-layer typed
+    hierarchy), not a bare `Exception` (`tests/test_no_silent_except.py`'s
+    static gate forbids that, and for good reason here too): a genuine
+    infra fault -- a `psycopg`/Postgres or redis-py error from this same
+    call -- is not a per-message content problem and should still propagate
+    and crash this process rather than be silently attributed to "this job
+    is bad data". Mirrors `reclaim_stale_discoveries`' poison-pill branch:
+    mark the job degraded directly (never merely logged, T-03-02) and
+    still `XACK`, chosen over leaving the message pending because this
+    class of failure is deterministic for this exact message -- the same
+    date range raises identically on redelivery, so leaving it pending
+    would only let `XAUTOCLAIM` re-attempt and re-fail it forever until it
+    happened to cross `POISON_THRESHOLD`; XACKing now reaches the same
+    terminal outcome without inflating that message's delivery count in
+    the meantime.
     """
     resp = redis_client.xreadgroup(
         groupname=GROUP,
@@ -358,7 +366,7 @@ def consume_once(
             throttle=throttle,
             transport=transport,
         )
-    except Exception:
+    except OdysseyError:
         job_id_raw = fields.get("job_id")
         logger.exception(
             "consume_once: discovery failed -- marking job degraded, not "
@@ -368,7 +376,7 @@ def consume_once(
         if job_id_raw is not None:
             try:
                 _mark_degraded(pool, int(job_id_raw))
-            except Exception:
+            except psycopg.Error:
                 logger.exception(
                     "consume_once: failed to mark job degraded after "
                     "discovery error",
