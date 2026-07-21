@@ -10,6 +10,7 @@ import { clearToken, getToken, setToken } from "../api/client";
 
 interface DecodedPayload {
   exp?: unknown;
+  role?: unknown;
 }
 
 // Base64-decodes the JWT's middle (payload) segment for its `exp` claim.
@@ -30,6 +31,24 @@ export function decodeExp(token: string): number | null {
   }
 }
 
+// Decodes the JWT's `role` claim the same no-signature-verification way
+// decodeExp does (D-26): the browser only ever reads this to decide whether
+// to render an admin control disabled -- the server's own require_role
+// dependency (src/api/deps.py) is the actual security boundary, proven by a
+// viewer-token test at that layer, not by this client-side read.
+export function decodeRole(token: string): string | null {
+  try {
+    const [, payloadSegment] = token.split(".");
+    if (!payloadSegment) {
+      return null;
+    }
+    const payload = JSON.parse(atob(payloadSegment)) as DecodedPayload;
+    return typeof payload.role === "string" ? payload.role : null;
+  } catch {
+    return null;
+  }
+}
+
 export function useAuth() {
   const [token, setTokenState] = useState<string | null>(() => getToken());
 
@@ -45,6 +64,7 @@ export function useAuth() {
 
   const exp = token ? decodeExp(token) : null;
   const isAuthenticated = exp !== null && Date.now() < exp;
+  const role = token ? decodeRole(token) : null;
 
-  return { token, login, logout, isAuthenticated, decodeExp };
+  return { token, login, logout, isAuthenticated, decodeExp, role };
 }
