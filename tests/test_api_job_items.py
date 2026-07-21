@@ -1,5 +1,7 @@
 """UI-06 backend surface tests: `GET /jobs/{job_id}/items` (per-job,
-status-filterable work-item read, D-02/D-03/D-04).
+status-filterable work-item read, D-02/D-03/D-04) and
+`POST /jobs/{job_id}/items/{item_id}/requeue` (admin-only single-item
+requeue, D-05/D-06/D-07).
 
 Mirrors `tests/test_api_jobs.py`'s `requires_postgres` shape (04-PATTERNS.md
 Test Patterns) and reuses `tests/test_requeue.py`'s claim/fail-terminal
@@ -19,6 +21,15 @@ from src.queue.claims import claim_next, fail_item_terminal
 from src.sources.odyssey.errors import ParserDriftError
 
 pytestmark = pytest.mark.requires_postgres
+
+
+def _admin_token() -> str:
+    payload = {
+        "sub": "admin",
+        "role": "admin",
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
 def _viewer_token() -> str:
@@ -43,6 +54,16 @@ def _seed_job(db, source="odyssey", date_from="01/01/2026", date_to="01/31/2026"
         job_id = cur.fetchone()[0]
     db.commit()
     return job_id
+
+
+def _seed_job_run(db, job_id, engine="odyssey"):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO job_runs (engine, started_at, finished_at, duration_seconds, "
+            "cases_found, job_id) VALUES (%s, now(), now(), 1.5, 1, %s)",
+            (engine, job_id),
+        )
+    db.commit()
 
 
 def _seed_work_item(db, job_id, case_id, status="pending"):
@@ -139,3 +160,95 @@ def test_list_job_items_empty_job_returns_zero_total(api_client, db):
     body = response.json()
     assert body["items"] == []
     assert body["total"] == 0
+
+
+# -- POST /jobs/{job_id}/items/{item_id}/requeue (UI-06, D-05/D-06/D-07) -----
+
+
+def test_requeue_happy_path_flips_item_to_pending(api_client, db, pg_pool):
+    admin_token = _admin_token()
+    job_id = _seed_job(db)
+    item_id = _seed_failed_item(db, pg_pool, job_id, "CID-3")
+
+    response = api_client.post(
+        f"/jobs/{job_id}/items/{item_id}/requeue", headers=_auth_headers(admin_token)
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"item_id": item_id, "status": "requeued"}
+    with pg_pool.connection() as conn:
+        (status_after,) = conn.execute(
+            "SELECT status FROM work_items WHERE id = %(id)s", {"id": item_id}
+        ).fetchone()
+    assert status_after == "pending"
+
+
+def test_requeue_on_claimed_or_absent_item_returns_409_never_500(api_client, db, pg_pool):
+    admin_token = _admin_token()
+    job_id = _seed_job(db)
+    claimed_item_id = _seed_work_item(db, job_id, "CID-4", status="pending")
+    claim_next(pg_pool, job_id, worker_id="w1")  # now status='claimed'
+
+    claimed_response = api_client.post(
+        f"/jobs/{job_id}/items/{claimed_item_id}/requeue", headers=_auth_headers(admin_token)
+    )
+    assert claimed_response.status_code == 409
+
+    absent_response = api_client.post(
+        f"/jobs/{job_id}/items/9999999/requeue", headers=_auth_headers(admin_token)
+    )
+    assert absent_response.status_code == 409
+
+
+def test_requeue_viewer_403_admin_200(api_client, db, pg_pool):
+    job_id = _seed_job(db)
+    item_id = _seed_failed_item(db, pg_pool, job_id, "CID-5")
+
+    viewer_response = api_client.post(
+        f"/jobs/{job_id}/items/{item_id}/requeue", headers=_auth_headers(_viewer_token())
+    )
+    assert viewer_response.status_code == 403
+
+    admin_response = api_client.post(
+        f"/jobs/{job_id}/items/{item_id}/requeue", headers=_auth_headers(_admin_token())
+    )
+    assert admin_response.status_code == 200
+
+
+def test_requeue_after_finalize_refreshes_crm_export_without_second_job_run(
+    api_client, db, pg_pool
+):
+    """D-07: a requeue completing on an already-finalized job refreshes
+    `crm_export` directly (never re-runs `maybe_finalize()`), so the
+    reworked case reaches the CSV export and no second `job_runs` row or
+    webhook is produced.
+    """
+    admin_token = _admin_token()
+    job_id = _seed_job(db)
+    _seed_job_run(db, job_id)  # simulates the job already having finalized
+    item_id = _seed_failed_item(db, pg_pool, job_id, "CID-D07")
+
+    # Simulate the item's rework already landing in the normalized tables
+    # (a worker upsert) -- the crm_export MV has not yet been refreshed to
+    # pick it up.
+    _seed_case(db, "CASE-D07", "CID-D07")
+    with pg_pool.connection() as conn:
+        (before_count,) = conn.execute(
+            "SELECT COUNT(*) FROM crm_export WHERE case_number = %s", ("CASE-D07",)
+        ).fetchone()
+    assert before_count == 0
+
+    response = api_client.post(
+        f"/jobs/{job_id}/items/{item_id}/requeue", headers=_auth_headers(admin_token)
+    )
+    assert response.status_code == 200
+
+    with pg_pool.connection() as conn:
+        (after_count,) = conn.execute(
+            "SELECT COUNT(*) FROM crm_export WHERE case_number = %s", ("CASE-D07",)
+        ).fetchone()
+        (job_run_count,) = conn.execute(
+            "SELECT COUNT(*) FROM job_runs WHERE job_id = %(job_id)s", {"job_id": job_id}
+        ).fetchone()
+    assert after_count == 1
+    assert job_run_count == 1  # unchanged -- no second finalize/job_runs row

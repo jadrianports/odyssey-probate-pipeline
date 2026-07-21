@@ -26,6 +26,8 @@ from pydantic import BaseModel
 
 from src.api.deps import get_current_user, get_pool, get_sync_redis, require_role
 from src.common.logging import get_logger
+from src.data.refresh import refresh_crm_export
+from src.queue.claims import requeue_item
 from src.queue.dispatch import dispatch
 from src.queue.finalize import count_by_status
 
@@ -176,3 +178,28 @@ def list_job_items(
     ]
     total = rows[0][11] if rows else 0
     return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@router.post(
+    "/jobs/{job_id}/items/{item_id}/requeue",
+    dependencies=[Depends(require_role("admin"))],
+)
+def requeue_job_item(job_id: int, item_id: int, pool=Depends(get_pool)):
+    """Admin-only single-item requeue (UI-06, D-05/D-06/D-07).
+
+    Wraps `requeue_item()` verbatim -- no re-implemented claim/requeue logic
+    (tests/test_requeue.py already covers its semantics). A claimed/done/
+    absent item id is a documented safe no-op (D-06): mapped to 409, never a
+    500. On success, `refresh_crm_export()` is called DIRECTLY and
+    unconditionally (D-07) -- never `maybe_finalize()` again, whose
+    `job_runs`-exists guard would silently no-op on an already-finalized job
+    and never refresh the export.
+    """
+    ok = requeue_item(pool, item_id)
+    if not ok:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Item already reworked or in progress")
+
+    refresh_crm_export(pool)
+
+    logger.info("work item requeued via API", extra={"job_id": job_id, "item_id": item_id})
+    return {"item_id": item_id, "status": "requeued"}
