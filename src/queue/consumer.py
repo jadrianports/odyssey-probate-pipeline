@@ -35,6 +35,14 @@ reuse `run_discovery` unchanged, exercising the same `ON CONFLICT (job_id,
 case_id) DO NOTHING` idempotent reseed path a normal `consume_once` delivery
 does.
 
+05-REVIEW.md CR-02: `reclaim_stale_discoveries` was implemented and tested
+in isolation but never actually invoked by the running process -- `main()`'s
+own `while True` loop only ever called `consume_once`, so a discoverer dying
+mid-message left its PEL entry stranded forever. `run_forever` is the fix:
+`main()`'s long-lived loop, extracted as its own testable piece, calling
+`reclaim_stale_discoveries` every `POLLS_PER_RECLAIM`th poll with the SAME
+`source_builder`/`throttle`/`transport` `consume_once` uses.
+
 No case-level data (party name, address, DOD, attorney phone) is ever
 placed in a Redis key, a Stream message field, or a log line here -- the
 Stream carries only job/source/date metadata, and every log call below logs
@@ -83,6 +91,13 @@ CONSUMER_NAME = f"worker-{socket.gethostname()}-{os.getpid()}"
 # (RESEARCH.md § Stream Topology's poison-pill circuit breaker) -- its jobs
 # row is marked degraded directly rather than reclaimed forever.
 POISON_THRESHOLD = 3
+
+# 05-REVIEW.md CR-02: `reclaim_stale_discoveries` was fully implemented and
+# tested but never actually invoked by the running process -- `main()`'s
+# `while True` loop only ever called `consume_once`, so a discoverer that
+# died mid-message left its PEL entry stranded forever. `run_forever` (below)
+# calls the XAUTOCLAIM sweep once every this-many `consume_once` polls.
+POLLS_PER_RECLAIM = 30
 
 # 03-08 deviation (Rule 2): this module had no process entry point before
 # Plan 08 -- see main()'s own docstring. REPLAY=true (compose env) /
@@ -497,6 +512,54 @@ def reclaim_stale_discoveries(
     return results
 
 
+def run_forever(
+    redis_client: "redis.Redis",
+    pool: "ConnectionPool",
+    *,
+    source_builder: Callable[..., "OdysseySource"] = _default_source_builder,
+    throttle: object | None = None,
+    transport: object | None = None,
+    block_ms: int = 5000,
+    polls_per_reclaim: int = POLLS_PER_RECLAIM,
+    max_iterations: int | None = None,
+) -> int:
+    """Poll `consume_once` forever, calling `reclaim_stale_discoveries` every
+    `polls_per_reclaim`th iteration -- 05-REVIEW.md CR-02's fix for the
+    never-invoked XAUTOCLAIM sweep.
+
+    Extracted out of `main()`'s prior inlined `while True: consume_once(...)`
+    loop specifically so this cadence is unit-testable without spinning a
+    real forever-loop or needing a real Redis/Postgres (`max_iterations`,
+    default `None` = run forever, is a test-only seam; `main()` never passes
+    it). CR-02's own caution: `reclaim_stale_discoveries` re-runs discovery,
+    so it MUST reuse the exact same `source_builder`/`throttle`/`transport`
+    `consume_once` is called with here -- never defaults, which would risk
+    the reclaim path hitting the live network in a `--replay` run. Returns
+    the total number of `consume_once` polls performed (test seam; `main()`
+    ignores the return value since it never sets `max_iterations`).
+    """
+    poll_count = 0
+    while max_iterations is None or poll_count < max_iterations:
+        consume_once(
+            redis_client,
+            pool,
+            source_builder=source_builder,
+            throttle=throttle,
+            transport=transport,
+            block_ms=block_ms,
+        )
+        poll_count += 1
+        if poll_count % polls_per_reclaim == 0:
+            reclaim_stale_discoveries(
+                redis_client,
+                pool,
+                source_builder=source_builder,
+                throttle=throttle,
+                transport=transport,
+            )
+    return poll_count
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: apply pending migrations, build the pool + Redis
     client + token bucket, ensure the `discoverers` consumer group exists,
@@ -554,8 +617,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.once:
             consume_once(redis_client, pool, throttle=bucket, transport=transport, block_ms=block_ms)
         else:
-            while True:
-                consume_once(redis_client, pool, throttle=bucket, transport=transport, block_ms=block_ms)
+            # CR-02: run_forever wires the periodic reclaim_stale_discoveries
+            # sweep in, reusing this SAME bucket/transport -- never defaults
+            # (would risk hitting the live network in a --replay run).
+            run_forever(redis_client, pool, throttle=bucket, transport=transport, block_ms=block_ms)
     finally:
         pool.close()
         redis_client.close()

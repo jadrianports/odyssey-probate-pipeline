@@ -38,6 +38,7 @@ from src.queue.consumer import (
     extract_case_ids,
     reclaim_stale_discoveries,
     run_discovery,
+    run_forever,
 )
 from src.queue.dispatch import dispatch, main as dispatch_main
 from src.replay.keys import SemanticKey, semantic_key
@@ -558,3 +559,73 @@ def test_reclaim_stale_discoveries_returns_empty_list_when_nothing_pending(redis
     ensure_group(redis_client)
     results = reclaim_stale_discoveries(redis_client, pg_pool, min_idle_ms=0)
     assert results == []
+
+
+# -- 05-REVIEW.md CR-02: reclaim_stale_discoveries must actually be invoked --
+# -- by the running consumer, not just implemented + tested in isolation. ---
+
+
+def test_run_forever_calls_reclaim_every_polls_per_reclaim_iterations_with_same_seam(
+    monkeypatch,
+):
+    """`main()`'s prior inlined `while True: consume_once(...)` loop never
+    called `reclaim_stale_discoveries` -- a dead discoverer's stranded PEL
+    entry was never reclaimed. `run_forever` is the extracted, testable
+    replacement: it calls `consume_once` every iteration and
+    `reclaim_stale_discoveries` every `polls_per_reclaim`th iteration, using
+    the EXACT SAME `source_builder`/`throttle`/`transport` seam for both
+    calls (CR-02's caution -- reclaim must never fall back to defaults that
+    would hit the live network). `consume_once`/`reclaim_stale_discoveries`
+    are monkeypatched here so this test needs no real Redis/Postgres and
+    never spins a real forever-loop (`max_iterations` is a test-only seam).
+    """
+    consume_calls: list[tuple[object, object, object]] = []
+    reclaim_calls: list[tuple[object, object, object]] = []
+
+    def _fake_consume_once(redis_client, pool, *, source_builder, throttle, transport, block_ms):
+        consume_calls.append((source_builder, throttle, transport))
+        return None
+
+    def _fake_reclaim(redis_client, pool, *, source_builder, throttle, transport):
+        reclaim_calls.append((source_builder, throttle, transport))
+        return []
+
+    monkeypatch.setattr("src.queue.consumer.consume_once", _fake_consume_once)
+    monkeypatch.setattr("src.queue.consumer.reclaim_stale_discoveries", _fake_reclaim)
+
+    sentinel_builder = object()
+    sentinel_throttle = object()
+    sentinel_transport = object()
+
+    poll_count = run_forever(
+        object(),
+        object(),
+        source_builder=sentinel_builder,
+        throttle=sentinel_throttle,
+        transport=sentinel_transport,
+        polls_per_reclaim=2,
+        max_iterations=5,
+    )
+
+    assert poll_count == 5
+    assert len(consume_calls) == 5
+    # Fires at iteration 2 and 4 (5 // 2 == 2), never at 1/3/5.
+    assert len(reclaim_calls) == 2
+    assert all(
+        call == (sentinel_builder, sentinel_throttle, sentinel_transport) for call in consume_calls
+    )
+    assert all(
+        call == (sentinel_builder, sentinel_throttle, sentinel_transport) for call in reclaim_calls
+    )
+
+
+def test_run_forever_default_cadence_matches_polls_per_reclaim_constant():
+    """The default `polls_per_reclaim` argument mirrors the module-level
+    `POLLS_PER_RECLAIM` constant `main()` relies on -- not an independent
+    hardcoded default that could silently drift from it."""
+    import inspect
+
+    from src.queue.consumer import POLLS_PER_RECLAIM
+
+    signature = inspect.signature(run_forever)
+    assert signature.parameters["polls_per_reclaim"].default == POLLS_PER_RECLAIM
