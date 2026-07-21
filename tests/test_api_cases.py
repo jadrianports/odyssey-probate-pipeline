@@ -174,6 +174,127 @@ def test_get_cases_filters_and_paginates(api_client, db):
     assert [item["case_number"] for item in body["items"]] == ["CASE-002", "CASE-001"]
 
 
+def test_get_cases_returns_decedent_name_inline(api_client, db):
+    token = _viewer_token()
+
+    _seed_case(db, "CASE-010", "CID-010", "01/15/2026", "Open")
+    _seed_party(db, "CASE-010", 0, "Applicant", "John Applicant")
+    _seed_party(db, "CASE-010", 1, "Decedent", "Mary Decedent")
+
+    # No decedent party at all -- must return null, not raise.
+    _seed_case(db, "CASE-011", "CID-011", "01/16/2026", "Open")
+    _seed_party(db, "CASE-011", 0, "Applicant", "Jane Applicant")
+
+    response = api_client.get("/cases", headers=_auth_headers(token))
+    assert response.status_code == 200
+    by_case = {item["case_number"]: item["decedent_name"] for item in response.json()["items"]}
+    assert by_case["CASE-010"] == "Mary Decedent"
+    assert by_case["CASE-011"] is None
+
+
+def test_get_cases_sort_allowlist_columns_asc_and_desc(api_client, db):
+    token = _viewer_token()
+
+    _seed_case(db, "CASE-020", "CID-020", "01/15/2026", "Closed")
+    _seed_party(db, "CASE-020", 0, "Decedent", "Zed Decedent")
+    _seed_case(db, "CASE-021", "CID-021", "02/15/2026", "Open")
+    _seed_party(db, "CASE-021", 0, "Decedent", "Amy Decedent")
+
+    # case_number ascending.
+    response = api_client.get(
+        "/cases", params={"sort": "case_number", "order": "asc"}, headers=_auth_headers(token)
+    )
+    assert [item["case_number"] for item in response.json()["items"]] == [
+        "CASE-020", "CASE-021",
+    ]
+
+    # case_number descending.
+    response = api_client.get(
+        "/cases", params={"sort": "case_number", "order": "desc"}, headers=_auth_headers(token)
+    )
+    assert [item["case_number"] for item in response.json()["items"]] == [
+        "CASE-021", "CASE-020",
+    ]
+
+    # case_status ascending ("Closed" < "Open" lexically).
+    response = api_client.get(
+        "/cases", params={"sort": "case_status", "order": "asc"}, headers=_auth_headers(token)
+    )
+    assert [item["case_number"] for item in response.json()["items"]] == [
+        "CASE-020", "CASE-021",
+    ]
+
+    # decedent_name ascending ("Amy" < "Zed").
+    response = api_client.get(
+        "/cases", params={"sort": "decedent_name", "order": "asc"}, headers=_auth_headers(token)
+    )
+    assert [item["case_number"] for item in response.json()["items"]] == [
+        "CASE-021", "CASE-020",
+    ]
+
+
+def test_get_cases_filing_date_sorts_chronologically_not_lexically(api_client, db):
+    token = _viewer_token()
+
+    # Lexical (string) order would put "01/01/2026" before "12/01/2025"
+    # (comparing the leading "0" vs "1" character), but "12/01/2025"
+    # (Dec 2025) is chronologically EARLIER than "01/01/2026" (Jan 2026) --
+    # exactly the divergence D-12 exists to guard against.
+    _seed_case(db, "CASE-030", "CID-030", "01/01/2026", "Open")
+    _seed_case(db, "CASE-031", "CID-031", "12/01/2025", "Open")
+
+    response = api_client.get(
+        "/cases",
+        params={"sort": "filing_date", "order": "asc"},
+        headers=_auth_headers(token),
+    )
+    assert response.status_code == 200
+    assert [item["case_number"] for item in response.json()["items"]] == [
+        "CASE-031", "CASE-030",
+    ]
+
+    response = api_client.get(
+        "/cases",
+        params={"sort": "filing_date", "order": "desc"},
+        headers=_auth_headers(token),
+    )
+    assert [item["case_number"] for item in response.json()["items"]] == [
+        "CASE-030", "CASE-031",
+    ]
+
+
+def test_get_cases_bogus_sort_falls_back_to_default_order_never_injects(api_client, db):
+    token = _viewer_token()
+
+    _seed_case(db, "CASE-040", "CID-040", "01/15/2026", "Open")
+    _seed_case(db, "CASE-041", "CID-041", "02/15/2026", "Open")
+
+    # Adversarial: a SQL-fragment-shaped ?sort= value must never reach SQL --
+    # it falls back to the default ORDER BY c.id DESC and returns rows
+    # unharmed rather than erroring or injecting (V5, T-05-01).
+    response = api_client.get(
+        "/cases",
+        params={"sort": "case_number; DROP TABLE cases;--", "order": "asc; SELECT 1"},
+        headers=_auth_headers(token),
+    )
+    assert response.status_code == 200
+    body = response.json()
+    # Default order is c.id DESC -- most-recently-inserted first, same as
+    # the unfiltered/unsorted baseline in test_get_cases_filters_and_paginates.
+    assert [item["case_number"] for item in body["items"]] == ["CASE-041", "CASE-040"]
+
+    # A bogus column falls back to c.id, but a recognized order still
+    # applies to that fallback column -- order=asc means c.id ASC (oldest,
+    # i.e. lowest id, first).
+    response = api_client.get(
+        "/cases", params={"sort": "not_a_real_column", "order": "asc"}, headers=_auth_headers(token)
+    )
+    assert response.status_code == 200
+    assert [item["case_number"] for item in response.json()["items"]] == [
+        "CASE-040", "CASE-041",
+    ]
+
+
 # -- GET /cases.csv (API-04, D-24) -------------------------------------------
 
 

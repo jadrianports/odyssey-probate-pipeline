@@ -45,10 +45,30 @@ router = APIRouter()
 # is compared only to another expression (e.g. `%(date_from)s IS NULL`),
 # psycopg/Postgres's server-side prepare can't infer a type for it on its
 # own and raises `AmbiguousParameter`.
-_LIST_SQL = r"""
+#
+# `dec` resolves the last-in-document-order decedent party name per case,
+# reusing migrations/0004_create_crm_export_mv.sql's own
+# `DISTINCT ON (case_number) ... ORDER BY party_ordinal DESC` last-match
+# rule (D-11) -- not a second, invented rule.
+#
+# The `WHERE`/`SELECT`/`FROM` portion is split from the `ORDER BY`/`LIMIT`
+# portion so the sort fragment (built in Python from the `_SORT_COLUMNS`
+# allowlist, D-12) can be concatenated in between via plain string
+# concatenation, never `.format()`/f-string of user input -- and never
+# `.format()` at all, since the `^\d{2}/\d{2}/\d{4}$` regex literals above
+# contain brace pairs that `.format()` would otherwise try to interpret as
+# replacement fields.
+_LIST_SQL_HEAD = r"""
 SELECT c.id, c.case_number, c.filing_date, c.case_type, c.case_status,
+       dec.name AS decedent_name,
        COUNT(*) OVER() AS total_count
 FROM cases c
+LEFT JOIN (
+    SELECT DISTINCT ON (case_number) case_number, name
+    FROM parties
+    WHERE role ILIKE '%%decedent%%' OR role ILIKE '%%deceased%%'
+    ORDER BY case_number, party_ordinal DESC
+) dec ON dec.case_number = c.case_number
 WHERE (%(date_from)s::text IS NULL OR CASE
             WHEN c.filing_date ~ '^\d{2}/\d{2}/\d{4}$'
             THEN to_date(c.filing_date, 'MM/DD/YYYY') >= to_date(%(date_from)s::text, 'MM/DD/YYYY')
@@ -68,9 +88,42 @@ WHERE (%(date_from)s::text IS NULL OR CASE
             SELECT 1 FROM parties p
             WHERE p.case_number = c.case_number AND p.name ILIKE '%%' || %(q)s::text || '%%'
        ))
-ORDER BY c.id DESC
+"""
+
+_LIST_SQL_TAIL = """
 LIMIT %(limit)s::int OFFSET %(offset)s::int
 """
+
+# Static Python-side allowlist -- the injection defense for `?sort=` (D-12,
+# T-05-01): `ORDER BY` cannot be a bound parameter, so the column fragment
+# is chosen here from a fixed mapping and never built from an f-string or
+# `.format()` of the raw query value. `filing_date` reuses the exact
+# `CASE WHEN ... THEN to_date(...) END` guard the date filter above uses --
+# never a lexical TEXT sort, which would order by month.
+_SORT_COLUMNS = {
+    "case_number": "c.case_number",
+    "case_status": "c.case_status",
+    "decedent_name": "dec.name",
+    "filing_date": r"""CASE
+            WHEN c.filing_date ~ '^\d{2}/\d{2}/\d{4}$'
+            THEN to_date(c.filing_date, 'MM/DD/YYYY')
+       END""",
+}
+_SORT_DIRECTIONS = {"asc": "ASC", "desc": "DESC"}
+
+
+def _order_by_clause(sort: str | None, order: str | None) -> str:
+    """Build a static `ORDER BY` fragment from the allowlists above.
+
+    An unrecognized `sort` falls back to `c.id`; an unrecognized `order`
+    falls back to `DESC`. Every `ORDER BY` ends with a `c.id DESC` stable
+    tiebreak so equal-key rows have a deterministic, page-safe order
+    (D-12). Neither `sort` nor `order` is ever concatenated/interpolated
+    directly -- only the allowlist's own static string values are used.
+    """
+    column = _SORT_COLUMNS.get(sort, "c.id")
+    direction = _SORT_DIRECTIONS.get((order or "").lower(), "DESC")
+    return f"ORDER BY {column} {direction}, c.id DESC"
 
 
 @router.get("/cases", dependencies=[Depends(get_current_user)])
@@ -80,16 +133,20 @@ def list_cases(
     status: str | None = None,
     degraded: bool | None = None,
     q: str | None = None,
+    sort: str | None = None,
+    order: str | None = None,
     limit: int = 50,
     offset: int = 0,
     pool=Depends(get_pool),
 ):
-    """Filterable, offset/limit-paginated read over normalized `cases`
-    (joining `parties`/`work_items`) -- API-03, D-25/D-26. Any authenticated
-    role (admin or viewer) may read; there is no write here to gate."""
+    """Filterable, sortable, offset/limit-paginated read over normalized
+    `cases` (joining `parties`/`work_items`) -- API-03, D-11/D-12, D-25/D-26.
+    Any authenticated role (admin or viewer) may read; there is no write
+    here to gate."""
+    sql = _LIST_SQL_HEAD + _order_by_clause(sort, order) + _LIST_SQL_TAIL
     with pool.connection() as conn:
         rows = conn.execute(
-            _LIST_SQL,
+            sql,
             {
                 "date_from": date_from,
                 "date_to": date_to,
@@ -108,10 +165,11 @@ def list_cases(
             "filing_date": row[2],
             "case_type": row[3],
             "case_status": row[4],
+            "decedent_name": row[5],
         }
         for row in rows
     ]
-    total = rows[0][5] if rows else 0
+    total = rows[0][6] if rows else 0
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
