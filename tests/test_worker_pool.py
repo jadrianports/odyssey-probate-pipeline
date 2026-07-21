@@ -18,6 +18,7 @@ the live speedup.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -278,3 +279,54 @@ def test_daemon_selects_oldest_job_with_pending_work_and_skips_all_terminal(db, 
     db.commit()
 
     assert _select_next_pending_job(pg_pool) is None
+
+
+# -- 05-REVIEW.md WR-03: a worker thread raising anything outside the three --
+# -- handled exception types must not die silently with no operator visibility.
+
+
+def test_run_pool_logs_when_a_worker_thread_raises_an_unexpected_exception(db, pg_pool, caplog):
+    """`_process_item` only maps `(ParserDriftError, IncompleteCaseError)`
+    and `BlockedError` -- anything else (simulated here via a `source_builder`
+    that raises a plain `RuntimeError`, the same call site every real worker
+    thread uses exactly once, QUEUE-05) propagates out of `_run_worker_thread`
+    and is captured by its `ThreadPoolExecutor` Future. Before WR-03's fix,
+    nothing ever inspected that Future, so the pool silently lost a worker
+    with zero operator-visible signal. The fix (an `add_done_callback` on
+    each submitted Future, not a bare `except Exception` in
+    `_run_worker_thread`'s own body -- see `_log_worker_thread_result`'s
+    docstring for why) must log an ERROR record carrying worker_id/job_id/
+    error_code.
+    """
+    job_id = _seed_job(db)
+
+    def _raising_builder():
+        raise RuntimeError("simulated unexpected worker failure")
+
+    stop_event = threading.Event()
+    with caplog.at_level(logging.ERROR, logger="src.queue.worker"):
+        handle = run_pool(
+            pg_pool,
+            _NoOpBucket(),
+            _StubEnricher(),
+            job_id,
+            concurrency=1,
+            source_builder=_raising_builder,
+            poll_interval=_POLL_INTERVAL,
+            stop_event=stop_event,
+        )
+        try:
+            assert _wait_until(
+                lambda: any(
+                    "worker thread died unexpectedly" in r.getMessage() for r in caplog.records
+                )
+            )
+        finally:
+            handle.shutdown(wait=True)
+
+    record = next(
+        r for r in caplog.records if "worker thread died unexpectedly" in r.getMessage()
+    )
+    assert record.worker_id.startswith("worker-")
+    assert record.job_id == job_id
+    assert record.error_code == "RuntimeError"

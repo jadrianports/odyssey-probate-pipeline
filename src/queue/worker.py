@@ -65,7 +65,7 @@ import re
 import socket
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
@@ -353,6 +353,41 @@ def _run_worker_thread(
     )
 
 
+def _log_worker_thread_result(worker_id: str, job_id: int, future: "Future[None]") -> None:
+    """`add_done_callback` target for every worker thread's `Future`
+    (05-REVIEW.md WR-03 fix).
+
+    `_process_item` only maps `(ParserDriftError, IncompleteCaseError)` and
+    `BlockedError` (see this module's own docstring, D-09) -- anything else
+    raised inside a worker's claim loop (an unmapped `OdysseyError`
+    subclass, an `upsert_case`/`complete_item` failure, `source_builder()`
+    itself raising) propagates out of `_run_worker_thread` uncaught.
+    `ThreadPoolExecutor` swallows an unhandled exception inside a submitted
+    callable unless something inspects its `Future` (`.result()`/
+    `.exception()`) -- before this fix, nothing did, so that worker thread
+    simply exited: permanently, silently, with zero signal that concurrency
+    degraded from N workers to N-1, N-2, etc.
+
+    Deliberately NOT a bare `try/except Exception` wrapped around
+    `_run_worker_thread`'s own body (the finding's own suggested snippet) --
+    `tests/test_no_silent_except.py`'s static gate over `src/` forbids any
+    `except` clause naming bare `Exception` as its only caught type,
+    precisely because a generic catch-and-continue is easy to write in a
+    way that swallows real signal. Inspecting an already-completed `Future`
+    from the CALLING thread (here, whichever thread completes it) achieves
+    the same visibility -- turning a silently-lost worker into one ERROR log
+    line -- without adding any new exception-handling control flow to the
+    worker's own claim loop.
+    """
+    exc = future.exception()
+    if exc is not None:
+        logger.error(
+            "worker thread died unexpectedly -- pool permanently lost this worker",
+            extra={"worker_id": worker_id, "job_id": job_id, "error_code": type(exc).__name__},
+            exc_info=exc,
+        )
+
+
 def run_pool(
     pool: "ConnectionPool",
     bucket: "RateLimiter",
@@ -387,7 +422,7 @@ def run_pool(
     executor = ThreadPoolExecutor(max_workers=resolved_concurrency)
     for i in range(resolved_concurrency):
         worker_id = f"worker-{socket.gethostname()}-{os.getpid()}-{i}"
-        executor.submit(
+        future = executor.submit(
             _run_worker_thread,
             worker_id,
             job_id,
@@ -398,6 +433,14 @@ def run_pool(
             poll_interval,
             resolved_stop_event,
             redis_client,
+        )
+        # WR-03: without inspecting this Future, an exception _run_worker_thread
+        # doesn't itself handle would silently end this worker thread with no
+        # operator-visible signal -- see _log_worker_thread_result's docstring.
+        future.add_done_callback(
+            lambda f, worker_id=worker_id, job_id=job_id: _log_worker_thread_result(
+                worker_id, job_id, f
+            )
         )
     return WorkerPoolHandle(executor=executor, stop_event=resolved_stop_event)
 
