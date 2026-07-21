@@ -1,0 +1,20 @@
+{
+  "captured_at": "2026-07-21T00:00:00Z",
+  "request_url": "https://odyssey.mctx.org/County/Search.aspx?ID=200",
+  "semantic_key": {
+    "fields": {
+      "DateFiledOnAfter": "06/01/2026",
+      "DateFiledOnBefore": "06/15/2026",
+      "NodeID": "100,105,110,120,130,140,150,160,180",
+      "SearchBy": "6",
+      "SearchMode": "FILED",
+      "SearchType": "CASE"
+    },
+    "method": "POST",
+    "url": "https://odyssey.mctx.org/County/Search.aspx"
+  },
+  "served_viewstate": "",
+  "synthesized": true,
+  "synthesized_from": "search_bcf4f7431282.html",
+  "synthesized_reason": "05-01 Task 3b: search_bcf4f7431282's live 06/01/2026-06/30/2026 range now exceeds the portal's 200-row cap (measured truncated at capture time), so collect_all_pages's midpoint narrowing recurses into this sub-range. This fixture is the first (older) half, trimmed to the 10 pinned benchmark CaseIDs that already have committed detail_*.json fixtures and fall within 06/01-06/15 (all rows kept verbatim from the already-anonymized 200-row capture; only row count and the Record Count label changed, and the truncation warning removed since 10 rows is well under the 200-row cap)."
+}

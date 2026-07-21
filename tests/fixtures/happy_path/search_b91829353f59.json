@@ -1,0 +1,20 @@
+{
+  "captured_at": "2026-07-21T00:00:00Z",
+  "request_url": "https://odyssey.mctx.org/County/Search.aspx?ID=200",
+  "semantic_key": {
+    "fields": {
+      "DateFiledOnAfter": "06/16/2026",
+      "DateFiledOnBefore": "06/30/2026",
+      "NodeID": "100,105,110,120,130,140,150,160,180",
+      "SearchBy": "6",
+      "SearchMode": "FILED",
+      "SearchType": "CASE"
+    },
+    "method": "POST",
+    "url": "https://odyssey.mctx.org/County/Search.aspx"
+  },
+  "served_viewstate": "",
+  "synthesized": true,
+  "synthesized_from": null,
+  "synthesized_reason": "05-01 Task 3b: the second (newer) half of collect_all_pages's midpoint split of 06/01/2026-06/30/2026 (none of the 10 pinned benchmark CaseIDs fall in this half -- all are 06/01 or 06/02). A minimal zero-result page (no CaseID anchors, no truncation warning) is a legitimate, non-fabricated shape for this sub-range: it terminates the recursion for this branch with zero seeded work_items, matching how a real empty result page collects zero rows and issues zero further requests."
+}
