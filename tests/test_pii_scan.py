@@ -184,3 +184,117 @@ def test_finding_is_a_frozen_dataclass_without_a_value_field():
     assert finding.pattern == "phone"
     assert finding.span == (0, 5)
     assert not hasattr(finding, "value")
+
+
+# --- Search-results-page "Style/Defendant Info" regression ---------------------------
+#
+# Regression coverage for the blind spot this task fixed: `_scan_names` keys off
+# `th.ssTableHeader[id^='PIr1']` (detail-page-only markup) and `_collect_replacements`
+# keys off the matching `_ROLE_SELECTOR`, so neither ever visited a search-results
+# page's "Style/Defendant Info" column -- confirmed against real captured
+# `tests/fixtures/happy_path/search_*.html`, which committed real, unanonymized
+# case-party names under that blind spot. Every "real" value here is hand-authored and
+# fictional, matching this file's own header note.
+
+
+def _search_result_row(case_id: str, case_number: str, style: str) -> str:
+    return (
+        '<tr><td valign="top">'
+        f'<a href="CaseDetail.aspx?CaseID={case_id}">{case_number}</a>'
+        "</td><td></td>"
+        f'<td valign="top"><div>{style}</div></td></tr>'
+    )
+
+
+def _search_results_page(*rows: str) -> str:
+    header = (
+        "<table><tr>"
+        '<th class="ssSearchResultHeader"><b>Case Number</b></th>'
+        '<th class="ssSearchResultHeader"><b>Citation Number</b></th>'
+        '<th class="ssSearchResultHeader"><b>Style/Defendant Info</b></th>'
+        "</tr>"
+    )
+    return header + "".join(rows) + "</table>"
+
+
+REAL_SHAPED_SEARCH_RESULTS = _search_results_page(
+    _search_result_row(
+        "1234567", "26-99999-P", "Estate of: WHITMORE-BRACKETT, TABITHA"
+    ),
+    _search_result_row(
+        "1234568",
+        "26-99998-C",
+        "Larkspur Holdings, Ltd. vs. Corwin Delacroix, All Other Occupants",
+    ),
+    _search_result_row("1234569", "26-99997-G", "GUARDIANSHIP OF:  Nolan Fairbrook"),
+    _search_result_row("1234570", "26-99996-C", "State of Texas vs. Delia Marchetti"),
+)
+
+
+def test_scan_text_flags_real_shaped_search_result_style():
+    """Pre-fix, `_scan_names`'s `th.ssTableHeader[id^='PIr1']` selector matches
+    nothing on this markup, so this must not be the only detector exercised --
+    the search-results-specific scanner is what should trip here."""
+    findings = scan_text(REAL_SHAPED_SEARCH_RESULTS, source="real-search-results")
+    style_findings = [f for f in findings if f.pattern == "search-result-style"]
+    assert len(style_findings) >= 4, (
+        "expected every planted real search-result style cell to be flagged"
+    )
+
+
+def test_scan_text_flags_real_shaped_search_result_style_does_not_carry_the_value():
+    findings = scan_text(REAL_SHAPED_SEARCH_RESULTS, source="<t>")
+    style_findings = [f for f in findings if f.pattern == "search-result-style"]
+    assert style_findings
+    for finding in style_findings:
+        for value in vars(finding).values():
+            if isinstance(value, str):
+                assert "WHITMORE" not in value
+                assert "TABITHA" not in value
+                assert "Delacroix" not in value
+
+
+def test_anonymize_html_scrubs_search_result_style_names():
+    out = anonymize_html(REAL_SHAPED_SEARCH_RESULTS)
+    assert "WHITMORE" not in out
+    assert "TABITHA" not in out
+    assert "Larkspur Holdings" not in out
+    assert "Delacroix" not in out
+    assert "Fairbrook" not in out
+    assert "Marchetti" not in out
+    # CaseIDs and case numbers must survive byte-identical.
+    assert "CaseID=1234567" in out
+    assert "26-99999-P" in out
+    assert "CaseID=1234570" in out
+    assert "26-99996-C" in out
+    # Structural labels/connectors are preserved verbatim.
+    assert "Estate of:" in out
+    assert " vs. " in out
+    assert "GUARDIANSHIP OF:" in out
+    assert "State of Texas" in out
+
+
+def test_scan_text_passes_search_result_style_after_anonymization():
+    """The anonymizer's own output over the real-shaped corpus above must not trip
+    the scanner it is meant to satisfy -- the same "two corpora" discipline this
+    file's module docstring establishes for every other PII pattern."""
+    out = anonymize_html(REAL_SHAPED_SEARCH_RESULTS)
+    findings = scan_text(out, source="anonymized-search-results")
+    style_findings = [f for f in findings if f.pattern == "search-result-style"]
+    assert style_findings == []
+
+
+def test_scan_text_does_not_flag_state_of_texas_or_boilerplate_style_cells():
+    """The fixed government plaintiff and known UI boilerplate must never be
+    misidentified as a person's name."""
+    boilerplate_page = _search_results_page(
+        _search_result_row(
+            "1111111", "26-11111-C", "State of Texas vs. ASHWORTH, AUGUSTINE"
+        ),
+        _search_result_row("1111112", "26-11112-C", "Location : All County CourtsHelp"),
+        _search_result_row(
+            "1111113", "26-11113-C", "FILED IN ERROR\n(EFILE TECH ERROR)"
+        ),
+    )
+    findings = scan_text(boilerplate_page, source="<t>")
+    assert [f for f in findings if f.pattern == "search-result-style"] == []
