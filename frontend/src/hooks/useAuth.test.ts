@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clearToken, getToken, setToken } from "../api/client";
-import { decodeExp } from "./useAuth";
+import { decodeExp, decodeRole } from "./useAuth";
 
 function makeToken(payloadJson: string): string {
   const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }));
@@ -38,6 +38,41 @@ describe("decodeExp", () => {
     const header = btoa(JSON.stringify({ alg: "HS256" }));
     const payload = btoa(JSON.stringify({ exp: 42 }));
     expect(decodeExp(`${header}.${payload}.this-is-not-a-real-signature`)).toBe(42_000);
+  });
+
+  // WR-01 (05-REVIEW.md): a real JWT payload segment is base64URL (RFC 7519)
+  // -- '+'/'/' replaced with '-'/'_', no '=' padding -- not standard base64.
+  // `atob()` alone throws InvalidCharacterError on '-'/'_'. Standard base64
+  // of {"sub":"admin","role":"\x80\xfb\xf0","exp":1800000000} is
+  // "eyJzdWIiOiJhZG1pbiIsInJvbGUiOiKA+/AiLCJleHAiOjE4MDAwMDAwMDB9" --
+  // contains both '+' and '/'; converted here to its base64URL form.
+  it("decodes a base64url payload containing '-' and '_' substitution characters", () => {
+    const header = btoa(JSON.stringify({ alg: "HS256" }));
+    const base64UrlPayload = "eyJzdWIiOiJhZG1pbiIsInJvbGUiOiKA+/AiLCJleHAiOjE4MDAwMDAwMDB9"
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    const token = `${header}.${base64UrlPayload}.signature`;
+
+    // Sanity: this specific payload segment must actually exercise both
+    // substitutions, or this test would pass vacuously.
+    expect(base64UrlPayload).toMatch(/-/);
+    expect(base64UrlPayload).toMatch(/_/);
+
+    expect(decodeExp(token)).toBe(1_800_000_000 * 1000);
+    expect(decodeRole(token)).toBe("\x80ûð");
+  });
+});
+
+describe("decodeRole", () => {
+  it("returns the role claim for a well-formed token", () => {
+    const token = makeToken(JSON.stringify({ sub: "admin", role: "admin", exp: 1_800_000_000 }));
+    expect(decodeRole(token)).toBe("admin");
+  });
+
+  it("returns null when the decoded payload has no string role claim", () => {
+    const token = makeToken(JSON.stringify({ sub: "admin", exp: 1_800_000_000 }));
+    expect(decodeRole(token)).toBeNull();
   });
 });
 

@@ -13,7 +13,18 @@ interface DecodedPayload {
   role?: unknown;
 }
 
-// Base64-decodes the JWT's middle (payload) segment for its `exp` claim.
+// WR-01 (05-REVIEW.md): a JWT payload segment is base64URL-encoded (RFC
+// 7519) -- '+'/'/' are replaced with '-'/'_', and there is no '=' padding --
+// NOT standard base64. `atob()` only understands standard base64 and throws
+// `InvalidCharacterError` on '-'/'_'. Converts back to standard base64
+// (re-adding the padding `atob` requires) before decoding.
+function base64UrlDecode(segment: string): string {
+  const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+  return atob(padded);
+}
+
+// Base64url-decodes the JWT's middle (payload) segment for its `exp` claim.
 // No signature verification is performed or needed here -- this is a
 // client-side UX helper only (D-25). Returns null on any malformed/
 // missing-exp token so callers can treat "can't tell" the same as "not
@@ -24,7 +35,7 @@ export function decodeExp(token: string): number | null {
     if (!payloadSegment) {
       return null;
     }
-    const payload = JSON.parse(atob(payloadSegment)) as DecodedPayload;
+    const payload = JSON.parse(base64UrlDecode(payloadSegment)) as DecodedPayload;
     return typeof payload.exp === "number" ? payload.exp * 1000 : null;
   } catch {
     return null;
@@ -42,7 +53,7 @@ export function decodeRole(token: string): string | null {
     if (!payloadSegment) {
       return null;
     }
-    const payload = JSON.parse(atob(payloadSegment)) as DecodedPayload;
+    const payload = JSON.parse(base64UrlDecode(payloadSegment)) as DecodedPayload;
     return typeof payload.role === "string" ? payload.role : null;
   } catch {
     return null;
