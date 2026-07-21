@@ -20,35 +20,45 @@ services:
     ports:
       - "6379:6379"
 
-  # Phase 3 durability topology's other two legs (03-08-PLAN.md): worker
-  # (QUEUE-05, the ThreadPoolExecutor pool -- one Odyssey session per
-  # thread) and reaper (QUEUE-03, the standalone lease-expiry sweeper).
-  # Built from the repo's own lean Dockerfile (only [project] deps, no
-  # Playwright). Dev-only DATABASE_URL/REDIS_URL below, same accepted risk
-  # as postgres/redis above (T-02-05: not internet-exposed, no real data).
-  # Hardening (healthcheck-gated migrations, nginx, .env.example, Playwright
-  # profile) is Phase 6 (OPS) -- kept minimal here on purpose.
+  # Phase 3 durability topology's other two legs (03-08-PLAN.md), now joined
+  # by Phase 5's consumer service (05-01-PLAN.md, D-08): worker (QUEUE-05,
+  # the ThreadPoolExecutor pool -- one Odyssey session per thread), reaper
+  # (QUEUE-03, the standalone lease-expiry sweeper), and consumer (the
+  # discoverer, QUEUE-01, seeding work_items from jobs:discover). Built from
+  # the repo's own lean Dockerfile (only [project] deps, no Playwright).
+  # Dev-only DATABASE_URL/REDIS_URL below, same accepted risk as
+  # postgres/redis above (T-02-05: not internet-exposed, no real data).
+  # Hardening (healthcheck-gated migrations, nginx, .env.example, restart
+  # policies, startup ordering, Playwright profile) is Phase 6 (OPS) --
+  # kept minimal here on purpose (D-08).
   #
   # REPLAY=true makes both python -m src.queue.worker and
-  # python -m src.queue.consumer (the discoverer, invoked via
-  # `docker compose run --rm worker python -m src.queue.consumer`) ride
-  # FixtureReplayTransport over the bind-mounted tests/fixtures/happy_path
-  # set instead of the live, VPN-gated portal -- PROJECT.md's offline-demo
-  # constraint. python -m src.queue.worker also requires --job-id (03-07's
-  # one-job-per-invocation contract), so the docker-kill demo runs it via
-  # `docker compose run --rm worker python -m src.queue.worker --job-id N`,
-  # not this service's bare default command -- see 03-08-SUMMARY.md.
+  # python -m src.queue.consumer ride FixtureReplayTransport over the
+  # bind-mounted tests/fixtures/happy_path set instead of the live,
+  # VPN-gated portal -- PROJECT.md's offline-demo constraint.
+  #
+  # worker's command now runs the long-lived poll mode (05-01-PLAN.md Task
+  # 1: --job-id omitted) instead of crash-looping on the old
+  # `--job-id required=True` (03-07's one-job-per-invocation CLI) -- the
+  # daemon discovers a submitted job's work_items (seeded by the consumer
+  # service below) with no hand-invoked worker. A hand-run one-job
+  # invocation (`docker compose run --rm worker python -m src.queue.worker
+  # --job-id N`) still works exactly as before for the docker-kill demo
+  # (03-08-SUMMARY.md) or ad-hoc reruns.
   #
   # tools/ is bind-mounted (not baked into the lean image) so
   # tools/seed_demo_work_items.py is reachable via `docker compose run --rm
   # worker python -m tools.seed_demo_work_items --job-id N` (module form,
   # not a bare /app/... path -- Git Bash on Windows mangles a leading-slash
-  # CLI argument into a drive-letter path, per 03-08-SUMMARY.md) -- the
-  # docker-kill demo's work_items seeding step, since every captured
-  # search_*.html happy-path fixture is itself over the portal's 200-row
-  # display cap, and the real search/discovery replay path cannot terminate
-  # its date-range narrowing without a live-VPN-captured, non-truncated
-  # search fixture this environment cannot capture (03-08-SUMMARY.md).
+  # CLI argument into a drive-letter path, per 03-08-SUMMARY.md) -- a
+  # demo-only work_items seeder, since every captured search_*.html
+  # happy-path fixture is itself over the portal's 200-row display cap, and
+  # the real search/discovery replay path cannot terminate its date-range
+  # narrowing without a live-VPN-captured, non-truncated search fixture
+  # this environment cannot capture (03-08-SUMMARY.md). The consumer
+  # service below covers the real POST /jobs -> jobs:discover -> work_items
+  # path this plan's checkpoint verifies; the tool above remains for the
+  # docker-kill demo's truncated-fixture workaround only.
   worker:
     build: .
     command: python -m src.queue.worker
@@ -60,6 +70,27 @@ services:
     volumes:
       - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
       - ./tools:/app/tools:ro
+    depends_on:
+      - postgres
+      - redis
+
+  # 05-01-PLAN.md Task 2 (D-08): the discoverer daemon
+  # (src/queue/consumer.py::main(), no --once, loops forever) that consumes
+  # jobs:discover and seeds work_items -- was not a compose service at all
+  # before this plan, so a POST /jobs submission produced a jobs row that
+  # nothing ever worked. Same dev-only DATABASE_URL/REDIS_URL/REPLAY
+  # environment and fixture bind mount as worker above (T-02-05 accepted
+  # risk); tools/ is not needed here (seed_demo_work_items.py is a
+  # worker-only, docker-kill-demo helper, see the comment above).
+  consumer:
+    build: .
+    command: python -m src.queue.consumer
+    environment:
+      DATABASE_URL: postgresql://odyssey:odyssey@postgres:5432/odyssey
+      REDIS_URL: redis://redis:6379/0
+      REPLAY: "true"
+    volumes:
+      - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
     depends_on:
       - postgres
       - redis
