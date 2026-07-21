@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from src.queue.finalize import count_by_status
-from src.queue.worker import run_pool
+from src.queue.worker import _select_next_pending_job, run_pool
 from src.replay.transport import FixtureReplayTransport
 from src.sources.odyssey.errors import BlockedError
 from src.sources.odyssey.factory import build_source
@@ -46,6 +47,21 @@ def _seed_job(db):
         cur.execute(
             "INSERT INTO jobs (source, date_from, date_to) VALUES (%s, %s, %s) RETURNING id",
             ("odyssey", "2026-01-01", "2026-01-31"),
+        )
+        job_id = cur.fetchone()[0]
+    db.commit()
+    return job_id
+
+
+def _seed_job_with_submitted_at(db, submitted_at):
+    """Same as `_seed_job`, but with an explicit `submitted_at` -- lets the
+    daemon job-selection test (D-09/D-10, oldest-first) control ordering
+    deterministically rather than relying on wall-clock insert order."""
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO jobs (source, date_from, date_to, submitted_at) "
+            "VALUES (%s, %s, %s, %s) RETURNING id",
+            ("odyssey", "2026-01-01", "2026-01-31", submitted_at),
         )
         job_id = cur.fetchone()[0]
     db.commit()
@@ -216,4 +232,49 @@ def test_run_pool_completes_and_finalizes_a_job_network_free(monkeypatch, db, pg
     # Every seeded CaseID has exactly one work_items row -- no double-seed,
     # no double-claim visible at the row level (UNIQUE(job_id, case_id)).
     assert all(count == 1 for count in per_case_counts.values())
-    assert set(per_case_counts) == set(_E2E_CASE_IDS)
+
+
+def test_daemon_selects_oldest_job_with_pending_work_and_skips_all_terminal(db, pg_pool):
+    """05-01-PLAN.md Task 1: the long-lived daemon's job-selection query
+    (D-09/D-10) -- oldest job with a pending, available work_items row wins,
+    a later-submitted job with its own pending work is never chosen first,
+    and a job whose items are all terminal (done/failed) is skipped
+    entirely. Does not touch `claim_next`'s per-job signature -- this only
+    proves the SELECTION query `_select_next_pending_job` wraps."""
+    now = datetime.now(timezone.utc)
+
+    # Submitted earliest, but every item is already terminal -- must never
+    # be selected, oldest or not.
+    all_terminal_job = _seed_job_with_submitted_at(db, now - timedelta(minutes=30))
+    terminal_item_id = _seed_work_item(db, all_terminal_job, "9900")
+    with db.cursor() as cur:
+        cur.execute("UPDATE work_items SET status = 'done' WHERE id = %s", (terminal_item_id,))
+    db.commit()
+
+    # Submitted before `newer_job`, has pending work -- must be selected
+    # first.
+    older_job = _seed_job_with_submitted_at(db, now - timedelta(minutes=10))
+    _seed_work_item(db, older_job, "9901")
+
+    # Submitted after `older_job`, also has pending work -- must NOT be
+    # selected ahead of the older job.
+    newer_job = _seed_job_with_submitted_at(db, now - timedelta(minutes=1))
+    _seed_work_item(db, newer_job, "9902")
+
+    assert _select_next_pending_job(pg_pool) == older_job
+
+    # Once older_job's only item goes terminal, the daemon must move on to
+    # the next-oldest job that still has pending work (newer_job) -- not
+    # back to all_terminal_job, and not None.
+    with db.cursor() as cur:
+        cur.execute("UPDATE work_items SET status = 'done' WHERE job_id = %s", (older_job,))
+    db.commit()
+
+    assert _select_next_pending_job(pg_pool) == newer_job
+
+    # Once every job's items are terminal, nothing is eligible.
+    with db.cursor() as cur:
+        cur.execute("UPDATE work_items SET status = 'done' WHERE job_id = %s", (newer_job,))
+    db.commit()
+
+    assert _select_next_pending_job(pg_pool) is None

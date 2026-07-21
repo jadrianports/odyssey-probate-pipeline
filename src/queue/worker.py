@@ -410,24 +410,104 @@ def _wait_for_job_terminal(pool: "ConnectionPool", job_id: int, poll_interval: f
         time.sleep(poll_interval)
 
 
+# D-08/D-09/D-10: the long-lived daemon's job-selection query. Oldest job
+# (by jobs.submitted_at, then id as a deterministic tiebreak) that has at
+# least one pending, ready-to-run (available_at <= now()) work_items row --
+# the exact same eligibility a claim_next(pool, job_id, ...) call would see
+# for that job. A job whose items are all done/failed (no pending row left)
+# is never selected. Reuses work_items_claim_idx (job_id, available_at)
+# WHERE status = 'pending' (migrations/0006_create_work_items.sql) via the
+# EXISTS subquery's own WHERE clause.
+_SELECT_NEXT_JOB_SQL = """
+SELECT j.id
+FROM jobs j
+WHERE EXISTS (
+    SELECT 1
+    FROM work_items wi
+    WHERE wi.job_id = j.id
+      AND wi.status = 'pending'
+      AND wi.available_at <= now()
+)
+ORDER BY j.submitted_at ASC, j.id ASC
+LIMIT 1
+"""
+
+
+def _select_next_pending_job(pool: "ConnectionPool") -> int | None:
+    """The daemon's job-selection query (D-09/D-10): the oldest job with at
+    least one pending, available work_items row, or `None` if nothing is
+    eligible right now. Does NOT change `claim_next`'s per-job signature --
+    this only picks which `job_id` the daemon hands to the existing
+    per-job `run_pool`/`claim_next` path next."""
+    with pool.connection() as conn:
+        row = conn.execute(_SELECT_NEXT_JOB_SQL).fetchone()
+    return row[0] if row is not None else None
+
+
+def _run_one_job_to_terminal(
+    pool: "ConnectionPool",
+    bucket: "RateLimiter",
+    enricher: "McadEnricher",
+    job_id: int,
+    *,
+    concurrency: int | None,
+    source_builder: Callable[[], "OdysseySource"],
+    redis_client: "redis_module.Redis | None",
+) -> None:
+    """Run `job_id` to terminal via the existing per-job `run_pool` +
+    `_wait_for_job_terminal` path, then shut the pool down -- the single-job
+    body shared by both the one-shot `--job-id` CLI path and each iteration
+    of the long-lived daemon's discover-loop (D-09). `claim_next`'s per-job
+    signature is untouched; this only decides WHICH job_id to hand it."""
+    handle = run_pool(
+        pool,
+        bucket,
+        enricher,
+        job_id,
+        concurrency=concurrency,
+        source_builder=source_builder,
+        redis_client=redis_client,
+    )
+    try:
+        _wait_for_job_terminal(pool, job_id, poll_interval=_DEFAULT_POLL_INTERVAL_SECONDS)
+    finally:
+        handle.shutdown(wait=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: apply pending migrations, build the pool + Redis
-    token bucket + MCAD enricher, run the worker pool for one `--job-id`
-    until every item is terminal, then shut down.
+    token bucket + MCAD enricher, then either work one named job
+    (`--job-id`) to terminal and exit, or -- when `--job-id` is omitted --
+    run the long-lived poll-for-pending-work daemon (D-08/D-09/D-10).
 
-    Runnable as `python -m src.queue.worker --job-id 1 [--concurrency 8]
-    [--engine httpx] [--replay]`. `--job-id` is this module's own addition
-    (not spelled out in 03-07-PLAN.md's action text) -- `run_pool`/
-    `claim_next` are structurally scoped to one job (`claims.py`'s
-    `claim_next(pool, job_id, ...)`), so the CLI needs a way to name which
-    job to work; see 03-07-SUMMARY.md. `--replay` (default from the `REPLAY`
-    env var, see `REPLAY_ENV`) is Plan 08's own addition (03-08-SUMMARY.md)
-    for the network-free docker-kill demo.
+    Runnable as `python -m src.queue.worker [--job-id 1] [--concurrency 8]
+    [--engine httpx] [--replay] [--poll-interval 1.0]`.
+
+    **One-job mode** (`--job-id` given): identical to the pre-Phase-5
+    behavior -- work exactly that job to terminal, then exit. `--job-id` is
+    this module's own addition (not spelled out in 03-07-PLAN.md's action
+    text) -- `run_pool`/`claim_next` are structurally scoped to one job
+    (`claims.py`'s `claim_next(pool, job_id, ...)`); see 03-07-SUMMARY.md.
+
+    **Poll mode** (`--job-id` omitted, the new compose default, D-08): loop
+    forever calling `_select_next_pending_job` (the oldest job with pending,
+    available work_items -- D-09/D-10) and running that ONE job to terminal
+    via the same `run_pool`/`_wait_for_job_terminal` path as one-job mode,
+    never building two pools concurrently. A requeued item (a row flipped
+    back to `pending`, `src/queue/claims.py::requeue_item`) is discovered
+    automatically on the next poll iteration with no extra signal. When
+    nothing is eligible, sleeps `poll_interval` and re-polls. This is what
+    replaces the compose `worker` service's prior crash-loop on
+    `--job-id required=True` (05-01-PLAN.md Task 2).
+
+    `--replay` (default from the `REPLAY` env var, see `REPLAY_ENV`) is
+    Plan 08's own addition (03-08-SUMMARY.md) for the network-free
+    docker-kill demo; unchanged by either mode.
     """
     arg_parser = argparse.ArgumentParser(
-        description="Run the worker pool for one job to completion (QUEUE-05)."
+        description="Run the worker pool for one job, or poll forever for pending work (QUEUE-05)."
     )
-    arg_parser.add_argument("--job-id", type=int, required=True, dest="job_id")
+    arg_parser.add_argument("--job-id", type=int, default=None, dest="job_id")
     arg_parser.add_argument("--concurrency", type=int, default=None)
     arg_parser.add_argument("--engine", default=DEFAULT_ENGINE)
     arg_parser.add_argument(
@@ -436,6 +516,14 @@ def main(argv: list[str] | None = None) -> int:
         default=_env_flag(REPLAY_ENV),
         help="Ride FixtureReplayTransport over tests/fixtures/happy_path instead of "
         "the live portal (default: the REPLAY env var).",
+    )
+    arg_parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=_DEFAULT_POLL_INTERVAL_SECONDS,
+        dest="poll_interval",
+        help="Poll-mode only: seconds to sleep between job-selection attempts "
+        "when nothing is currently eligible (default: %(default)s).",
     )
     args = arg_parser.parse_args(argv)
 
@@ -454,34 +542,60 @@ def main(argv: list[str] | None = None) -> int:
 
     engine = "httpx" if args.replay else args.engine
     transport = FixtureReplayTransport(load_replay_fixtures()) if args.replay else None
+    source_builder = lambda: build_source(engine=engine, throttle=bucket, transport=transport)
 
-    logger.info(
-        "worker pool starting",
-        extra={
-            "job_id": args.job_id,
-            "concurrency": args.concurrency,
-            "engine": engine,
-            "replay": args.replay,
-        },
-    )
-    handle = run_pool(
-        pool,
-        bucket,
-        enricher,
-        args.job_id,
-        concurrency=args.concurrency,
-        source_builder=lambda: build_source(engine=engine, throttle=bucket, transport=transport),
-        redis_client=redis_client,
-    )
     try:
-        _wait_for_job_terminal(pool, args.job_id, poll_interval=_DEFAULT_POLL_INTERVAL_SECONDS)
+        if args.job_id is not None:
+            logger.info(
+                "worker pool starting (one-job mode)",
+                extra={
+                    "job_id": args.job_id,
+                    "concurrency": args.concurrency,
+                    "engine": engine,
+                    "replay": args.replay,
+                },
+            )
+            _run_one_job_to_terminal(
+                pool,
+                bucket,
+                enricher,
+                args.job_id,
+                concurrency=args.concurrency,
+                source_builder=source_builder,
+                redis_client=redis_client,
+            )
+            logger.info("worker pool finished", extra={"job_id": args.job_id})
+        else:
+            logger.info(
+                "worker daemon starting (poll mode)",
+                extra={
+                    "concurrency": args.concurrency,
+                    "engine": engine,
+                    "replay": args.replay,
+                    "poll_interval": args.poll_interval,
+                },
+            )
+            while True:
+                job_id = _select_next_pending_job(pool)
+                if job_id is None:
+                    time.sleep(args.poll_interval)
+                    continue
+                logger.info("daemon selected next pending job", extra={"job_id": job_id})
+                _run_one_job_to_terminal(
+                    pool,
+                    bucket,
+                    enricher,
+                    job_id,
+                    concurrency=args.concurrency,
+                    source_builder=source_builder,
+                    redis_client=redis_client,
+                )
+                logger.info("daemon finished job, resuming poll", extra={"job_id": job_id})
     finally:
-        handle.shutdown(wait=True)
         mcad_client.close()
         redis_client.close()
         pool.close()
 
-    logger.info("worker pool finished", extra={"job_id": args.job_id})
     return 0
 
 
