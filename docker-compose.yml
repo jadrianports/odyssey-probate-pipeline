@@ -51,14 +51,17 @@ services:
   # worker python -m tools.seed_demo_work_items --job-id N` (module form,
   # not a bare /app/... path -- Git Bash on Windows mangles a leading-slash
   # CLI argument into a drive-letter path, per 03-08-SUMMARY.md) -- a
-  # demo-only work_items seeder, since every captured search_*.html
-  # happy-path fixture is itself over the portal's 200-row display cap, and
-  # the real search/discovery replay path cannot terminate its date-range
-  # narrowing without a live-VPN-captured, non-truncated search fixture
-  # this environment cannot capture (03-08-SUMMARY.md). The consumer
-  # service below covers the real POST /jobs -> jobs:discover -> work_items
-  # path this plan's checkpoint verifies; the tool above remains for the
-  # docker-kill demo's truncated-fixture workaround only.
+  # demo-only, alternate work_items seeder kept for the docker-kill
+  # durability demo (03-08-SUMMARY.md). The real search/discovery replay
+  # path for 06/01/2026-06/30/2026 (POST /jobs's replay-bounded date range,
+  # 05-04-PLAN.md D-15) DOES now terminate on its own: 05-01-PLAN.md Task 3b
+  # added two non-truncated committed search_* fixtures
+  # (search_ad4e8237feb7.html covering 06/01-06/15, search_b91829353f59.html
+  # covering 06/16-06/30) that collect_all_pages' midpoint-narrowing
+  # recursion resolves to, with zero hand-invoked worker/seeder commands
+  # (proven live, 05-01-SUMMARY.md). The tool above remains available for
+  # the docker-kill demo's specific truncated-fixture workaround and ad-hoc
+  # reruns, not because the real path is otherwise unreachable.
   worker:
     build: .
     command: python -m src.queue.worker
