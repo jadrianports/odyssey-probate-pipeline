@@ -51,6 +51,7 @@ describe("ProgressBar", () => {
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 20, claimed: 30, done: 40, failed: 10, terminal: false },
       reconnecting: false,
+      giveUp: false,
     });
 
     renderBar();
@@ -74,6 +75,7 @@ describe("ProgressBar", () => {
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 0, claimed: 0, done: 10, failed: 0, terminal: true },
       reconnecting: false,
+      giveUp: false,
     });
 
     renderBar();
@@ -92,7 +94,7 @@ describe("ProgressBar", () => {
       degraded: null,
       counts: { pending: 0, claimed: 0, done: 0, failed: 0 },
     });
-    vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: false });
+    vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: false, giveUp: false });
 
     renderBar();
 
@@ -111,6 +113,7 @@ describe("ProgressBar", () => {
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 10, claimed: 0, done: 20, failed: 0, terminal: false },
       reconnecting: false,
+      giveUp: false,
     });
 
     renderBar();
@@ -135,7 +138,7 @@ describe("ProgressBar", () => {
       degraded: null,
       counts: { pending: 5, claimed: 0, done: 0, failed: 0 },
     });
-    vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: false });
+    vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: false, giveUp: false });
 
     renderBar();
 
