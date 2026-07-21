@@ -127,7 +127,7 @@ describe("CaseTable", () => {
     expect(caseNumberCells.length).toBeGreaterThan(0);
     expect(caseNumberCells.some((el) => el.className.includes("font-mono"))).toBe(true);
     expect(screen.getByText("01/15/2026")).toBeInTheDocument();
-    expect(screen.getByText("Open")).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="badge"][data-status="open"]')).toHaveTextContent("Open");
   });
 
   it("falls back to case-number-only when decedent_name is null, not a blank cell (partial backstop)", async () => {
@@ -139,10 +139,10 @@ describe("CaseTable", () => {
     });
     renderWithClient(<CaseTable />);
 
-    await screen.findByText("CASE-002");
     // Two cells show CASE-002: the case-number column, and the decedent-
     // name cell's fallback -- never a blank name cell.
-    expect(screen.getAllByText("CASE-002")).toHaveLength(2);
+    const matches = await screen.findAllByText("CASE-002");
+    expect(matches).toHaveLength(2);
   });
 
   it("clicking a sortable header sets ?sort=&order= and triggers a server refetch, never a client re-sort (D-12)", async () => {
