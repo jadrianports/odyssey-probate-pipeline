@@ -1,7 +1,7 @@
 // GET /cases, GET /cases.csv (src/api/cases.py) -- API-03/API-04, D-11/D-12/
 // D-13.
 
-import { fetchWithAuth, request } from "./client";
+import { fetchWithAuth, request, toQueryString } from "./client";
 
 export interface Case {
   id: number;
@@ -38,17 +38,6 @@ export type CasesCsvFilters = Pick<
   ListCasesParams,
   "date_from" | "date_to" | "status" | "q" | "degraded"
 >;
-
-function toQueryString(params: object): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== null && value !== "") {
-      search.set(key, String(value));
-    }
-  }
-  const qs = search.toString();
-  return qs ? `?${qs}` : "";
-}
 
 export function listCases(params: ListCasesParams = {}): Promise<ListCasesResult> {
   return request<ListCasesResult>(`/cases${toQueryString(params)}`);

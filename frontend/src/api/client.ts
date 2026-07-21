@@ -28,6 +28,22 @@ export function clearToken(): void {
   sessionStorage.removeItem(TOKEN_KEY);
 }
 
+// IN-01 (05-REVIEW.md): the exact same helper was copy-pasted verbatim
+// between cases.ts and jobs.ts -- moved here as the single shared
+// implementation both import instead. Omits any param whose value is
+// undefined, null, or an empty string; every included value is coerced to
+// a string via URLSearchParams.
+export function toQueryString(params: object): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") {
+      search.set(key, String(value));
+    }
+  }
+  const qs = search.toString();
+  return qs ? `?${qs}` : "";
+}
+
 export class ApiError extends Error {
   status: number;
 
