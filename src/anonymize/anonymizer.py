@@ -151,19 +151,47 @@ def _fake_primary_name(name: str) -> str:
     given_token, *rest_tokens = tokens
     surname_text = rest_tokens[-1]
     middle_tokens = rest_tokens[:-1]
-    fake_given = pools.pick(pools.GIVEN_NAMES, given_token)
-    fake_middles = [pools.pick(pools.MIDDLE_NAMES, t) for t in middle_tokens]
+    given_and_middle_fake = _fake_given_and_middle_tokens([given_token, *middle_tokens])
     fake_surname = _pick_surname_matching_shape(surname_text)
-    return " ".join([fake_given, *fake_middles, fake_surname])
+    return " ".join([*given_and_middle_fake, fake_surname])
 
 
 def _fake_given_and_middle_tokens(tokens: list[str]) -> list[str]:
+    """D-16: bound the output to at most surname + given + one middle token.
+
+    A scrubbed name with many middle tokens (an "Also Known As" chain with
+    several aliases, each contributing a real token to the same primary name)
+    otherwise produces an unbounded synthetic middle-token list -- a 20+ token
+    chain that renders unrealistically in the case table and the CSV export.
+    De-duping repeated real tokens BEFORE mapping (case-insensitively, since
+    `pools.pick` itself normalizes case) means a name with the same real token
+    repeated several times doesn't inflate the middle-token count for no
+    reason. `pools.pick(pool, seed)` stays seeded off the original token text
+    exactly as before -- the deterministic salted mapping for a given real
+    token is unchanged; only how many middle tokens get mapped at all is
+    bounded.
+    """
     if not tokens:
         return []
     fake = [pools.pick(pools.GIVEN_NAMES, tokens[0])]
-    for token in tokens[1:]:
-        fake.append(pools.pick(pools.MIDDLE_NAMES, token))
+    deduped_middles = _dedupe_preserve_order(tokens[1:])
+    if deduped_middles:
+        fake.append(pools.pick(pools.MIDDLE_NAMES, deduped_middles[0]))
     return fake
+
+
+def _dedupe_preserve_order(tokens: list[str]) -> list[str]:
+    """De-dupe `tokens` case-insensitively (matching `pools.pick`'s own case
+    normalization), keeping first-seen order and dropping empty/whitespace-only
+    entries."""
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for token in tokens:
+        key = token.strip().upper()
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(token)
+    return deduped
 
 
 def _pick_surname_matching_shape(real_surname: str) -> str:

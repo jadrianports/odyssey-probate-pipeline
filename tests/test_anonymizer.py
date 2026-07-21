@@ -261,6 +261,32 @@ def test_fake_name_for_deterministic():
     assert fake_name_for("SMITH, JOHN") == fake_name_for("SMITH, JOHN")
 
 
+def test_fake_name_for_bounds_many_middle_tokens_no_comma_form():
+    """D-16: a many-middle-token real name (the shape an "Also Known As" chain
+    with several aliases produces) yields surname + given + at most one middle,
+    de-duped -- never a 20-token chain."""
+    real = "KIERAN ALDER JUNIPER DASHIELL BEAUMONT BEAUMONT CASPIAN FAIRFAX SMITH"
+    fake = fake_name_for(real)
+    tokens = fake.split()
+    assert len(tokens) <= 3
+    assert len(tokens) == len(set(tokens))
+
+
+def test_fake_name_for_bounds_many_middle_tokens_comma_form():
+    real = "SMITH, KIERAN ALDER JUNIPER DASHIELL BEAUMONT BEAUMONT CASPIAN FAIRFAX"
+    fake = fake_name_for(real)
+    surname_part, _, given_part = fake.partition(",")
+    given_tokens = given_part.split()
+    assert len(given_tokens) <= 2
+    assert len(given_tokens) == len(set(given_tokens))
+    assert surname_part.strip()
+
+
+def test_fake_name_for_bounded_output_still_deterministic():
+    real = "SMITH, KIERAN ALDER JUNIPER DASHIELL BEAUMONT BEAUMONT CASPIAN FAIRFAX"
+    assert fake_name_for(real) == fake_name_for(real)
+
+
 def test_shape_preservation():
     """Pinned by RESEARCH.md's validation map for FIX-01/02: LAST,FIRST reversal,
     Also Known As suffixes, and hyphenated surnames all survive anonymization."""
