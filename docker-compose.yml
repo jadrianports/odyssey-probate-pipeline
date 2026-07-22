@@ -258,5 +258,32 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # 06-05-PLAN.md (D-08/D-10/D-38, OPS-01): the boot-time seeder that makes
+  # the dashboard populated before a reviewer ever looks at it. Every row it
+  # produces is genuine pipeline output -- it holds no database client and
+  # drives POST /jobs exactly as a human operator would from the dashboard's
+  # own submit form, never injecting rows directly (D-08). It no-ops (D-10)
+  # when a completed job already exists, so a repeated `docker compose up`
+  # never piles up duplicate runs, and submits two runs over the two
+  # committed replay sub-ranges so run history has more than one row and the
+  # second run exercises the upsert's update path (D-38). Same lean root
+  # image as worker/consumer/reaper (httpx is already a core dependency, no
+  # new build target); tools/ is bind-mounted for the same reason worker's
+  # own mount exists -- the root Dockerfile does not copy tools/. Talks to
+  # api on the compose-internal address, not the published front door.
+  # No `restart:` key (D-32) -- a one-shot that exits 0 must stay exited.
+  demo-seed:
+    build: .
+    command: python -m tools.demo_seed
+    environment:
+      API_BASE: http://api:8000
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./tools:/app/tools:ro
+    depends_on:
+      api:
+        condition: service_healthy
+
 volumes:
   postgres_data:
