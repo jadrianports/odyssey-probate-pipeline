@@ -654,6 +654,7 @@ def test_main_with_no_live_flag_still_runs_modeled_path(monkeypatch, tmp_path, d
 
 
 @pytest.mark.requires_postgres
+@pytest.mark.timing_sensitive
 def test_run_session_benchmark_meets_speedup_floor_with_equal_work(db, pg_pool):
     """The standing SC#4 assertion: run_session_benchmark over the real
     run_pool meets the 2.0x floor, and both arms completed the identical,

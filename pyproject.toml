@@ -24,6 +24,7 @@ dev = [
     "pytest-asyncio>=1.4",
     "ruff>=0.9",
     "playwright>=1.60",
+    "pyyaml>=6",
 ]
 
 [tool.pytest.ini_options]
@@ -32,6 +33,7 @@ markers = [
     "live: requires US/VPN egress to odyssey.mctx.org",
     "requires_postgres: requires a running Postgres (docker compose up -d postgres)",
     "requires_redis: requires a running Redis (docker compose up -d redis)",
+    "timing_sensitive: needs a quiet machine, deselected in CI",
 ]
 
 [tool.ruff]
