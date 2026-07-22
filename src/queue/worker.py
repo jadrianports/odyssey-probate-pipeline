@@ -66,7 +66,7 @@ import socket
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
 import httpx
@@ -328,10 +328,18 @@ def worker_loop(
 class WorkerPoolHandle:
     """A running pool: the `ThreadPoolExecutor` and the `stop_event` that
     signals every worker thread to exit its claim loop after its current
-    `poll_interval` wait."""
+    `poll_interval` wait.
+
+    `futures` (WR-04, 06-REVIEW.md) is every worker thread's `Future`,
+    threaded through so `_wait_for_job_terminal` can detect "every worker
+    thread has already exited" -- distinct from `stop_event`, which only
+    ever transitions worker-side (this handle's own `shutdown`), never
+    worker threads dying on their own.
+    """
 
     executor: ThreadPoolExecutor
     stop_event: threading.Event
+    futures: list["Future[None]"] = field(default_factory=list)
 
     def shutdown(self, wait: bool = True) -> None:
         self.stop_event.set()
@@ -444,6 +452,7 @@ def run_pool(
     build = source_builder or _default_source_builder(bucket=bucket, transport=transport)
 
     executor = ThreadPoolExecutor(max_workers=resolved_concurrency)
+    futures: list["Future[None]"] = []
     for i in range(resolved_concurrency):
         worker_id = f"worker-{socket.gethostname()}-{os.getpid()}-{i}"
         future = executor.submit(
@@ -467,14 +476,58 @@ def run_pool(
                 worker_id, job_id, f
             )
         )
-    return WorkerPoolHandle(executor=executor, stop_event=resolved_stop_event)
+        futures.append(future)
+    return WorkerPoolHandle(executor=executor, stop_event=resolved_stop_event, futures=futures)
 
 
-def _wait_for_job_terminal(pool: "ConnectionPool", job_id: int, poll_interval: float) -> None:
+# Same shape as src/queue/consumer.py::_MARK_DEGRADED_SQL -- a run-level
+# failure is always persisted to the live `jobs` row directly, never merely
+# logged (threat T-03-02). Kept as this module's own copy rather than a
+# cross-module import (IN-04, 06-REVIEW.md: same duplication already noted
+# between consumer.py/worker.py's _env_flag/finalize-publish helpers).
+_MARK_DEGRADED_SQL = """
+UPDATE jobs SET status = 'degraded', degraded = true WHERE id = %(job_id)s
+"""
+
+
+def _mark_degraded(pool: "ConnectionPool", job_id: int) -> None:
+    """Persist a run-level failure directly to the live `jobs` row (WR-04,
+    06-REVIEW.md) -- used when every worker thread has died and the job can
+    never reach a terminal state on its own."""
+    with pool.connection() as conn:
+        conn.execute(_MARK_DEGRADED_SQL, {"job_id": job_id})
+
+
+def _wait_for_job_terminal(
+    pool: "ConnectionPool",
+    job_id: int,
+    poll_interval: float,
+    futures: "list[Future[None]] | None" = None,
+) -> None:
     """Block the calling (main) thread until every `work_items` row for
     `job_id` is terminal -- `main()`'s own poll, distinct from each worker
-    thread's claim-poll loop."""
+    thread's claim-poll loop.
+
+    `futures` (WR-04, 06-REVIEW.md) is the pool's worker `Future`s, an
+    optional seam so this stays callable with no pool at all (tests). When
+    every submitted worker `Future` has already completed (each worker
+    thread's claim loop only ever exits via `stop_event` -- which nothing
+    sets while this function is running -- or an unhandled exception,
+    `_log_worker_thread_result`'s own WR-03 signal), the pool is dead and
+    can never claim another item, so `all_terminal` would otherwise never
+    return `True` and this would block the daemon forever on one job. In
+    that case the job is marked degraded directly and control returns to
+    the caller instead of hanging indefinitely.
+    """
     while not all_terminal(pool, job_id):
+        if futures and all(f.done() for f in futures):
+            logger.error(
+                "every worker thread has exited but job has pending work_items -- "
+                "marking job degraded rather than hanging forever",
+                extra={"job_id": job_id},
+            )
+            _mark_degraded(pool, job_id)
+            return
         time.sleep(poll_interval)
 
 
@@ -539,7 +592,12 @@ def _run_one_job_to_terminal(
         engine=engine,
     )
     try:
-        _wait_for_job_terminal(pool, job_id, poll_interval=_DEFAULT_POLL_INTERVAL_SECONDS)
+        _wait_for_job_terminal(
+            pool,
+            job_id,
+            poll_interval=_DEFAULT_POLL_INTERVAL_SECONDS,
+            futures=handle.futures,
+        )
     finally:
         handle.shutdown(wait=True)
 
