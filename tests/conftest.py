@@ -19,6 +19,7 @@ import psycopg
 import pytest
 import redis
 from fastapi.testclient import TestClient
+from psycopg import sql
 
 from src.api.deps import get_pool, get_sync_redis
 from src.api.main import app as fastapi_app
@@ -80,6 +81,13 @@ def _ensure_database_exists(dsn: str) -> None:
     swallowed as a bare `except Exception` (`tests/test_no_silent_except.py`'s
     AST gate forbids that in `src/`; this file follows the same discipline).
     Every other `psycopg.Error` propagates.
+
+    `dbname` cannot be bound as a `%s` parameter (psycopg's parameter
+    binding only covers values, not identifiers), so `CREATE DATABASE` is
+    built with `psycopg.sql.Identifier` (WR-03, 06-REVIEW.md) rather than an
+    f-string -- matching the project's stated SQL discipline elsewhere
+    ("All SQL is bound via `%(name)s` parameters, never f-string-built") and
+    correctly quoting/escaping `dbname` even if it ever contains a `"`.
     """
     target = psycopg.conninfo.conninfo_to_dict(dsn)
     dbname = target["dbname"]
@@ -91,7 +99,7 @@ def _ensure_database_exists(dsn: str) -> None:
         if not exists:
             try:
                 with conn.cursor() as cur:
-                    cur.execute(f'CREATE DATABASE "{dbname}"')
+                    cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(dbname)))
             except psycopg.errors.DuplicateDatabase:
                 pass
 
