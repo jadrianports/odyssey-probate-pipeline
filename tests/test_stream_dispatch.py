@@ -568,6 +568,115 @@ def test_reclaim_stale_discoveries_returns_empty_list_when_nothing_pending(redis
     assert results == []
 
 
+# -- CR-01 (06-REVIEW.md): reclaim_stale_discoveries must survive the exact --
+# -- same per-message failure classes consume_once was hardened against --
+# -- (05-REVIEW.md CR-01/CR-02) -- this path had no equivalent coverage. ----
+
+
+def test_reclaim_stale_discoveries_survives_malformed_message_missing_job_id_and_still_acks(
+    redis_client, pg_pool
+):
+    """A reclaimed Stream entry missing the `job_id` field entirely must not
+    crash `reclaim_stale_discoveries` -- before CR-01's fix,
+    `job_id = int(fields["job_id"])` ran unconditionally and raised `KeyError`
+    uncaught, and neither `run_forever` nor `main()` wrap this call in
+    try/except, so the crash would propagate all the way out of the
+    consumer process."""
+    ensure_group(redis_client)
+    redis_client.xadd(
+        STREAM,
+        {
+            "source": "odyssey",
+            "date_from": "10/01/2026",
+            "date_to": "10/02/2026",
+            "overlap_days": "0",
+        },
+    )
+    resp = redis_client.xreadgroup(
+        groupname=GROUP, consumername="dead-consumer", streams={STREAM: ">"}, count=1, block=1000
+    )
+    [(_stream_name, messages)] = resp
+    assert len(messages) == 1
+
+    results = reclaim_stale_discoveries(redis_client, pg_pool, min_idle_ms=0)
+
+    assert results == [None]
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
+def test_reclaim_stale_discoveries_survives_malformed_message_non_numeric_job_id_and_still_acks(
+    redis_client, pg_pool
+):
+    """A reclaimed Stream entry with a non-numeric `job_id` must not crash
+    `reclaim_stale_discoveries` -- `job_id` is present but unsalvageable as
+    an int, so mark-degraded is skipped (there's no valid job row to
+    update), but the message is still XACK'd, not left pending forever."""
+    ensure_group(redis_client)
+    redis_client.xadd(
+        STREAM,
+        {
+            "job_id": "not-a-number",
+            "source": "odyssey",
+            "date_from": "10/03/2026",
+            "date_to": "10/04/2026",
+            "overlap_days": "0",
+        },
+    )
+    resp = redis_client.xreadgroup(
+        groupname=GROUP, consumername="dead-consumer", streams={STREAM: ">"}, count=1, block=1000
+    )
+    [(_stream_name, messages)] = resp
+    assert len(messages) == 1
+
+    results = reclaim_stale_discoveries(redis_client, pg_pool, min_idle_ms=0)
+
+    assert results == [None]
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
+def test_reclaim_stale_discoveries_survives_run_discovery_odyssey_error_and_marks_degraded(
+    db, redis_client, pg_pool
+):
+    """A reclaimed message with `job_id` present but another required field
+    missing (or any non-`PaginationLoopError` `OdysseyError`, e.g.
+    `UnmatchedFixtureError`) must not crash `reclaim_stale_discoveries` --
+    before CR-01's fix, the `run_discovery` call inside the reclaim loop had
+    no try/except at all. The job is marked degraded directly (never merely
+    logged) and the message is XACK'd, not left pending."""
+    ensure_group(redis_client)
+    job_id = dispatch(redis_client, pg_pool, "odyssey", "10/05/2026", "10/06/2026")
+
+    resp = redis_client.xreadgroup(
+        groupname=GROUP, consumername="dead-consumer", streams={STREAM: ">"}, count=1, block=1000
+    )
+    [(_stream_name, messages)] = resp
+    assert len(messages) == 1
+
+    def builder(*, throttle=None, transport=None):
+        del throttle, transport
+        return _RaisingSource()
+
+    results = reclaim_stale_discoveries(redis_client, pg_pool, min_idle_ms=0, source_builder=builder)
+
+    assert len(results) == 1
+    assert results[0].reported_count == 0
+    assert results[0].collected_count == 0
+
+    with db.cursor() as cur:
+        cur.execute("SELECT status, degraded FROM jobs WHERE id = %s", (job_id,))
+        row = cur.fetchone()
+    assert row == ("degraded", True)
+
+    with db.cursor() as cur:
+        cur.execute("SELECT count(*) FROM work_items WHERE job_id = %s", (job_id,))
+        assert cur.fetchone()[0] == 0
+
+    pending = redis_client.xpending(STREAM, GROUP)
+    assert pending["pending"] == 0
+
+
 # -- 05-REVIEW.md CR-02: reclaim_stale_discoveries must actually be invoked --
 # -- by the running consumer, not just implemented + tested in isolation. ---
 
