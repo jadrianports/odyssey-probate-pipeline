@@ -91,3 +91,102 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
       - run: pytest tests/ -q -m "not live and not timing_sensitive"
+
+  # D-19: a broken frontend serve path once made a whole phase's headline claims
+  # false while the backend suite stayed green (Phase 5's nginx-proxy blocker,
+  # UAT G-05-1). Node is pinned to 22 to match node:22-alpine in
+  # frontend/Dockerfile's build stage (D-23) -- the honest signal even though the
+  # local dev machine runs a newer Node.
+  frontend-tests:
+    needs: pii-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm test -- --run
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+
+  # D-22/D-25: a GitHub runner *is* the "clean stranger's machine" this whole phase
+  # exists to prove works. This job deliberately has NO `services:` block (Pitfall
+  # 4, 06-RESEARCH.md) -- GitHub Actions' `services:` syntax runs sibling containers
+  # alongside the job, not the repo's own compose topology. Reusing backend-tests'
+  # service containers here would skip exactly what this job exists to exercise:
+  # the healthchecks, the one-shot `migrate` service, and the `depends_on:
+  # condition: service_healthy` ordering that a shortcut would never touch -- the
+  # same ordering gap that caused Phase 5's nginx-proxy blocker (UAT G-05-1).
+  compose-smoke:
+    needs: [backend-tests, frontend-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # Pre-flight (research assumption A1): ubuntu-latest ships Docker Engine +
+      # the Compose v2 CLI plugin preinstalled. Fails fast and loudly if that ever
+      # stops being true, rather than failing obscurely three steps later.
+      - run: docker compose version
+
+      # --wait is Compose's own native replacement for a hand-rolled polling loop:
+      # it blocks until every service reports running-or-healthy, and honours
+      # `service_completed_successfully` for one-shot dependencies (the `migrate`
+      # container), so it does not hang waiting for a one-shot to become
+      # "healthy" in a sense a one-shot never reports.
+      - run: docker compose up -d --build --wait --wait-timeout 300
+
+      # Assert the boot seeder succeeded by exit code, not by inference or a
+      # sleep. `docker compose wait <service>` returns that container's own exit
+      # code once it stops; fall back to reading the container's state out of
+      # `docker compose ps -a --format json` if the runner's Compose version does
+      # not support the `wait` subcommand.
+      - name: Verify demo-seed exited zero
+        run: |
+          set +e
+          WAIT_OUTPUT=$(docker compose wait demo-seed 2>&1)
+          WAIT_RC=$?
+          set -e
+          if echo "$WAIT_OUTPUT" | grep -qiE "unknown (command|flag|shorthand)|is not a docker command"; then
+            echo "docker compose wait unsupported on this runner; falling back to ps -a" >&2
+            EXIT_CODE=$(docker compose ps -a --format json | python3 -c "import sys, json; rows = [json.loads(l) for l in sys.stdin if l.strip()]; codes = [r.get('ExitCode', 1) for r in rows if r.get('Service') == 'demo-seed']; print(codes[0] if codes else 1)")
+            echo "demo-seed exit code (via ps -a): $EXIT_CODE"
+            test "$EXIT_CODE" = "0"
+          else
+            echo "$WAIT_OUTPUT"
+            test "$WAIT_RC" -eq 0
+          fi
+
+      # D-25: walk scrape -> store -> export end to end, through the front door on
+      # the default published port (nginx, not a CI service-container shortcut).
+      # This is the one contract with a real downstream consumer (the CRM CSV).
+      - name: Authenticate and export the CRM CSV
+        run: |
+          TOKEN=$(curl -sf -X POST http://localhost:8080/api/token \
+            -d "username=admin&password=admin" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+          curl -sf http://localhost:8080/api/cases.csv \
+            -H "Authorization: Bearer $TOKEN" -o cases.csv
+          test "$(wc -l < cases.csv)" -ge 2
+
+      # D-27: on failure, dump every service's logs so a red compose job is
+      # remotely debuggable -- this is precisely where a migration-ordering or
+      # startup-ordering regression would surface.
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color > compose-logs.txt
+      - name: Upload compose logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-logs
+          path: compose-logs.txt
+
+      - name: Tear down the stack
+        if: always()
+        run: docker compose down -v
