@@ -1,0 +1,57 @@
+{
+  "name": "Odyssey Probate Pipeline — Job Completion",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "odyssey-job-completion",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-300, 0],
+      "id": "b1a2c3d4-0001-4a2b-9c3d-000000000001",
+      "name": "Webhook",
+      "webhookId": "odyssey-job-completion"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "1", "name": "job_id", "type": "string", "value": "={{$json.body.job_id}}" },
+            { "id": "2", "name": "status", "type": "string", "value": "={{$json.body.status}}" },
+            { "id": "3", "name": "engine", "type": "string", "value": "={{$json.body.engine}}" },
+            { "id": "4", "name": "duration", "type": "string", "value": "={{$json.body.duration}}" },
+            { "id": "5", "name": "counts", "type": "string", "value": "={{$json.body.counts}}" },
+            {
+              "id": "6",
+              "name": "reported_vs_collected",
+              "type": "string",
+              "value": "={{$json.body.reported_vs_collected}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [-60, 0],
+      "id": "b1a2c3d4-0002-4a2b-9c3d-000000000002",
+      "name": "Surface Run Summary",
+      "notes": "The Odyssey pipeline stringifies every completion-event field before it reaches this webhook (xadd_webhook_event writes {k: str(v) for k, v in payload.items()} to a Redis Stream, and the consumer posts the Stream entry verbatim). counts and reported_vs_collected therefore arrive as flat strings, not nested objects -- do not add an expression that dereferences a sub-key of either field; it will evaluate to undefined against this producer."
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook": {
+      "main": [[{ "node": "Surface Run Summary", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "versionId": "00000000-0000-0000-0000-000000000000",
+  "meta": { "instanceId": "odyssey-probate-pipeline-demo" },
+  "id": "odyssey-job-completion-demo",
+  "tags": []
+}
