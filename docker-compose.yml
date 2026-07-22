@@ -285,5 +285,51 @@ services:
       api:
         condition: service_healthy
 
+  # 06-06-PLAN.md (D-29, OPS-06): the browser-driven benchmark control
+  # group, built from Dockerfile.playwright (dev extra + chromium) instead
+  # of the lean root Dockerfile every service above uses. `profiles:
+  # [playwright]` is the entire mechanism (06-RESEARCH.md Pattern 2) -- it
+  # excludes this service from the loaded project at load time: a bare
+  # `docker compose up` never builds it, never pulls it, never starts it,
+  # never even lists it in `docker compose ps`/`config --services`.
+  # Activate it explicitly:
+  #   docker compose --profile playwright up playwright-bench
+  #   COMPOSE_PROFILES=playwright docker compose up
+  # Pitfall 3 (06-RESEARCH.md): a profile-disabled service is deliberately
+  # NOT orphan-flagged, so `docker compose down` and a bare `up` coexist
+  # safely with this service sitting unbuilt in the compose file.
+  #
+  # The command below runs the offline-safe replay leg (httpx only, D-09 --
+  # Playwright cannot ride a replay transport, so `--replay`'s own default
+  # engine list is httpx-only) so a reviewer who activates the profile
+  # without VPN egress still gets a real, meaningful invocation rather than
+  # an immediate failure. To run the live two-engine comparison this image
+  # exists for, override the command once portal egress is available, e.g.:
+  #   docker compose --profile playwright run --rm playwright-bench \
+  #     python -m src.bench.runner --live --engines httpx,playwright --images
+  # (see the README's benchmark section, 06-09-PLAN.md).
+  #
+  # Same dev-only DATABASE_URL/REDIS_URL as the other services (T-02-05
+  # accepted risk, not internet-exposed, no real data) -- src/bench/
+  # runner.py makes no DB/Redis call today, but this keeps every built
+  # service's environment shape consistent. The fixtures bind mount is the
+  # same one worker/consumer/demo-seed use, needed for `--replay` to find
+  # tests/fixtures/happy_path (the root Dockerfile's COPY set, which
+  # Dockerfile.playwright mirrors, never bakes tests/ into the image). No
+  # `restart:` key (D-32) -- this is an on-demand one-shot, not a long-lived
+  # service.
+  playwright-bench:
+    build:
+      context: .
+      dockerfile: Dockerfile.playwright
+    profiles:
+      - playwright
+    command: python -m src.bench.runner --replay --images
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
+
 volumes:
   postgres_data:
