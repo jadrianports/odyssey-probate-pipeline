@@ -539,40 +539,90 @@ def reclaim_stale_discoveries(
             count=10,
         )
         for message_id, fields in claimed_entries:
-            job_id = int(fields["job_id"])
+            job_id_raw = fields.get("job_id")
+            try:
+                job_id = int(job_id_raw)
+            except (TypeError, ValueError):
+                # CR-01 (06-REVIEW.md): mirror consume_once's guard -- a
+                # reclaimed message with a missing/non-numeric job_id has no
+                # valid jobs row to mark degraded. Still XACK below rather
+                # than leave this deterministically-bad message pending
+                # (it would otherwise be reclaimed again on the same
+                # cadence, crash-looping the consumer under restart:
+                # unless-stopped).
+                logger.warning(
+                    "reclaim: job_id field is not salvageable as an int -- "
+                    "skipping mark-degraded, still acking",
+                    extra={"job_id_raw": job_id_raw, "message_id": message_id},
+                )
+                redis_client.xack(STREAM, GROUP, message_id)
+                results.append(None)
+                continue
+
             pending = redis_client.xpending_range(
                 STREAM, GROUP, min=message_id, max=message_id, count=1
             )
             times_delivered = pending[0]["times_delivered"] if pending else 0
 
             if times_delivered > POISON_THRESHOLD:
-                _mark_degraded(pool, job_id)
-                logger.warning(
-                    "discovery message poison-pilled -- marking job degraded, "
-                    "no longer reclaiming",
-                    extra={
-                        "job_id": job_id,
-                        "message_id": message_id,
-                        "times_delivered": times_delivered,
-                    },
-                )
-                # 06-05 gap closure: same explicit finalize as run_discovery's
-                # own zero-items paths, in case this job never seeded any
-                # work_items before being poison-pilled.
-                _maybe_finalize_and_publish(redis_client, pool, job_id, engine)
+                try:
+                    _mark_degraded(pool, job_id)
+                except psycopg.Error:
+                    logger.exception(
+                        "reclaim: failed to mark job degraded",
+                        extra={"job_id": job_id, "message_id": message_id},
+                    )
+                else:
+                    logger.warning(
+                        "discovery message poison-pilled -- marking job degraded, "
+                        "no longer reclaiming",
+                        extra={
+                            "job_id": job_id,
+                            "message_id": message_id,
+                            "times_delivered": times_delivered,
+                        },
+                    )
+                    # 06-05 gap closure: same explicit finalize as
+                    # run_discovery's own zero-items paths, in case this job
+                    # never seeded any work_items before being poison-pilled.
+                    _maybe_finalize_and_publish(redis_client, pool, job_id, engine)
                 redis_client.xack(STREAM, GROUP, message_id)
                 results.append(None)
                 continue
 
-            result = run_discovery(
-                redis_client,
-                pool,
-                fields,
-                source_builder=source_builder,
-                throttle=throttle,
-                transport=transport,
-                engine=engine,
-            )
+            try:
+                result = run_discovery(
+                    redis_client,
+                    pool,
+                    fields,
+                    source_builder=source_builder,
+                    throttle=throttle,
+                    transport=transport,
+                    engine=engine,
+                )
+            except (OdysseyError, KeyError, ValueError):
+                # CR-01 (06-REVIEW.md): mirror consume_once's exact guard --
+                # a message reclaimed with job_id present but another
+                # required field missing (or a non-PaginationLoopError
+                # OdysseyError such as UnmatchedFixtureError) must not
+                # propagate out of reclaim_stale_discoveries, since neither
+                # run_forever nor main() wrap this call in try/except.
+                logger.exception(
+                    "reclaim: discovery failed -- marking job degraded, not "
+                    "crashing consumer",
+                    extra={"job_id": job_id, "message_id": message_id},
+                )
+                try:
+                    _mark_degraded(pool, job_id)
+                except psycopg.Error:
+                    logger.exception(
+                        "reclaim: failed to mark job degraded",
+                        extra={"job_id": job_id, "message_id": message_id},
+                    )
+                else:
+                    _maybe_finalize_and_publish(redis_client, pool, job_id, engine)
+                result = DiscoveryResult(reported_count=0, collected_count=0)
+
             redis_client.xack(STREAM, GROUP, message_id)
             results.append(result)
 
