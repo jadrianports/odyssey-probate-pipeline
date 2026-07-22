@@ -195,11 +195,18 @@ def test_dispatch_different_params_do_not_dedup(db, redis_client, pg_pool):
 
 
 def test_dispatch_cli_prints_job_id(db, redis_client, pg_pool, monkeypatch, capsys):
+    # Fallbacks mirror tests/conftest.py's `_TEST_DATABASE_URL_DEFAULT` /
+    # `_TEST_REDIS_URL_DEFAULT` (D-12) -- `dispatch_main` opens its own
+    # pool/client from these env vars, independent of the `db`/`redis_client`
+    # fixtures, so a bare run must still land in the suite's own database and
+    # keyspace, never the demo stack's.
     monkeypatch.setenv(
         "DATABASE_URL",
-        os.environ.get("TEST_DATABASE_URL", "postgresql://odyssey:odyssey@localhost:5433/odyssey"),
+        os.environ.get(
+            "TEST_DATABASE_URL", "postgresql://odyssey:odyssey@localhost:5433/odyssey_test"
+        ),
     )
-    monkeypatch.setenv("REDIS_URL", os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
+    monkeypatch.setenv("REDIS_URL", os.environ.get("REDIS_URL", "redis://localhost:6380/15"))
 
     job_id = dispatch_main(
         ["--source", "odyssey", "--date-from", "03/01/2026", "--date-to", "03/02/2026"]

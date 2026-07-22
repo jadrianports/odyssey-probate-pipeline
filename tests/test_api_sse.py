@@ -52,7 +52,12 @@ from src.realtime.publisher import publish_progress
 pytestmark = [pytest.mark.requires_postgres, pytest.mark.requires_redis]
 
 _ANEXT_TIMEOUT = 5.0
-_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+# Mirrors tests/conftest.py's `_TEST_REDIS_URL_DEFAULT` (D-12) -- this file
+# opens its own Redis connection independent of the `redis_client` fixture
+# (`_job_progress_events` takes a URL, not a client), so it must resolve to
+# the exact same instance/DB `redis_client` does, or `publish_progress`
+# writes never reach `_job_progress_events`'s reader.
+_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6380/15")
 
 
 def _viewer_token() -> str:

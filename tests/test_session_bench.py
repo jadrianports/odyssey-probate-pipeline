@@ -639,9 +639,15 @@ def test_main_with_no_live_flag_still_runs_modeled_path(monkeypatch, tmp_path, d
     never touches the committed benchmarks/ directory; `--workers`/`--runs`/
     `--delay-ms` are shrunk only for test speed, not to change which branch
     runs."""
+    # Fallback mirrors tests/conftest.py's `_TEST_DATABASE_URL_DEFAULT`
+    # (D-12) -- `main()` opens its own pool from this env var, independent
+    # of the `pg_pool` fixture, so a bare run must still land in the
+    # suite's own database, never the demo stack's.
     monkeypatch.setenv(
         "DATABASE_URL",
-        os.environ.get("TEST_DATABASE_URL", "postgresql://odyssey:odyssey@localhost:5433/odyssey"),
+        os.environ.get(
+            "TEST_DATABASE_URL", "postgresql://odyssey:odyssey@localhost:5433/odyssey_test"
+        ),
     )
     main(["--out-dir", str(tmp_path), "--workers", "2", "--runs", "2", "--delay-ms", "10"])
 

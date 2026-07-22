@@ -31,7 +31,11 @@ from src.webhook.recovery import sweep
 
 pytestmark = pytest.mark.requires_redis
 
-_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+# Mirrors tests/conftest.py's `_TEST_REDIS_URL_DEFAULT` (D-12) -- this file's
+# `_xadd_and_read_one` opens its own async Redis connection independent of
+# the `redis_client` fixture, so it must resolve to the exact same
+# instance/DB `redis_client`'s own `_clean_webhook_stream` cleans.
+_REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6380/15")
 _WEBHOOK_URL = "http://webhook.test/deliver"
 
 # A D-23-shaped payload as it actually arrives off the Stream: every value

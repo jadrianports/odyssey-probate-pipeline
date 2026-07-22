@@ -23,7 +23,12 @@ from src.data.refresh import _REFRESH_LOCK_KEY, refresh_crm_export
 
 pytestmark = pytest.mark.requires_postgres
 
-_TEST_DATABASE_URL_DEFAULT = "postgresql://odyssey:odyssey@localhost:5433/odyssey"
+# Mirrors tests/conftest.py's own `_TEST_DATABASE_URL_DEFAULT` (D-12) -- this
+# file connects independently of the `pg_pool` fixture (it needs a second,
+# concurrent session to hold the advisory lock), so it must resolve to the
+# exact same database `pg_pool` does, or the lock and the refresh call land
+# in two different databases and the non-blocking-skip assertion goes stale.
+_TEST_DATABASE_URL_DEFAULT = "postgresql://odyssey:odyssey@localhost:5433/odyssey_test"
 
 
 def _dsn() -> str:

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import bcrypt
 import httpx
+import psycopg
 import pytest
 import redis
 from fastapi.testclient import TestClient
@@ -28,11 +29,21 @@ FIXTURES_DIR = Path(__file__).parent / "fixtures"
 HAPPY_PATH_DIR = FIXTURES_DIR / "happy_path"
 SCENARIOS_DIR = FIXTURES_DIR / "scenarios"
 
-# Default matches docker-compose.yml's postgres service (host port 5433).
-_TEST_DATABASE_URL_DEFAULT = "postgresql://odyssey:odyssey@localhost:5433/odyssey"
+# Deliberately OFF the demo stack (D-12): same server/port as
+# docker-compose.yml's postgres service (host port 5433), but a distinct
+# database (`odyssey_test`, not `odyssey`) so the `db` fixture's TRUNCATE
+# teardown can never reach the demo stack's seeded rows. `pg_pool` below
+# creates this database on demand if it does not exist yet. Override with
+# TEST_DATABASE_URL (e.g. in CI, to point at its own service containers).
+_TEST_DATABASE_URL_DEFAULT = "postgresql://odyssey:odyssey@localhost:5433/odyssey_test"
 
-# Default matches docker-compose.yml's redis service (host port 6379).
-_TEST_REDIS_URL_DEFAULT = "redis://localhost:6379/0"
+# Deliberately OFF the demo stack (D-12): port 6380 is the REDIS_PORT
+# default plan 06-04 publishes in docker-compose.yml/.env.example (the demo
+# stack's own services still talk to Redis internally at redis:6379/0);
+# logical DB 15 (not 0, which every compose service uses) keeps test keys
+# from colliding with the demo's Stream/Pub-Sub keys. Override with
+# REDIS_URL (e.g. in CI, to point at its own service containers).
+_TEST_REDIS_URL_DEFAULT = "redis://localhost:6380/15"
 
 # Tables truncated between `requires_postgres` tests. The Phase 2 migrations
 # create parties/cases/job_runs; Phase 3 Plan 01's migrations add
@@ -58,17 +69,49 @@ def redis_client():
     client.close()
 
 
+def _ensure_database_exists(dsn: str) -> None:
+    """Create the database named in `dsn` if it does not exist yet (T-06-02).
+
+    Connects to the same server's `postgres` maintenance database with
+    `autocommit=True` (`CREATE DATABASE` cannot run inside a transaction
+    block), checks `pg_database` for a matching row, and issues `CREATE
+    DATABASE` only when absent. A concurrent creation racing this check is
+    caught narrowly as `psycopg.errors.DuplicateDatabase` -- benign, not
+    swallowed as a bare `except Exception` (`tests/test_no_silent_except.py`'s
+    AST gate forbids that in `src/`; this file follows the same discipline).
+    Every other `psycopg.Error` propagates.
+    """
+    target = psycopg.conninfo.conninfo_to_dict(dsn)
+    dbname = target["dbname"]
+    maintenance_dsn = psycopg.conninfo.make_conninfo(**{**target, "dbname": "postgres"})
+    with psycopg.connect(maintenance_dsn, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
+            exists = cur.fetchone() is not None
+        if not exists:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(f'CREATE DATABASE "{dbname}"')
+            except psycopg.errors.DuplicateDatabase:
+                pass
+
+
 @pytest.fixture(scope="session")
 def pg_pool():
     """Session-scoped `psycopg_pool.ConnectionPool` for `requires_postgres` tests.
 
-    Points at `TEST_DATABASE_URL`, defaulting to the compose Postgres service.
-    This is the one pool every `requires_postgres`-marked test shares -- see
-    DATA-03 and `src/data/pool.py`. Applies pending migrations once, at
-    session start, via `src.data.migrate.run` (DATA-02) so the schema exists
-    for every DB test in the run.
+    Points at `TEST_DATABASE_URL`, defaulting to the suite's own
+    `odyssey_test` database (D-12) -- never the demo stack's `odyssey`
+    database. Self-provisions that database on a fresh clone's first run
+    (`_ensure_database_exists`) so a developer who has never created a test
+    database does not just get a connection error. This is the one pool
+    every `requires_postgres`-marked test shares -- see DATA-03 and
+    `src/data/pool.py`. Applies pending migrations once, at session start,
+    via `src.data.migrate.run` (DATA-02) so the schema exists for every DB
+    test in the run.
     """
     dsn = os.environ.get("TEST_DATABASE_URL", _TEST_DATABASE_URL_DEFAULT)
+    _ensure_database_exists(dsn)
     pool = build_pool(dsn=dsn)
     run_migrations(pool)
     yield pool
