@@ -103,4 +103,88 @@ to fill this cell — that would be a new measurement of a different thing,
 presented in a column of benchmark numbers. The gap is recorded exactly as
 the shortfall it is.
 
-<!-- gsd:write-continue -->
+## Cold Start (D-43, D-44)
+
+**These figures are recorded as evidence, not enforced as a pass/fail
+gate** — build time depends on the reviewer's own machine and network in
+ways this project does not control (D-44).
+
+**Measuring host:**
+
+| | |
+|---|---|
+| OS | Windows 11 Home, build 10.0.26200 |
+| CPU | 12 logical processors (1 physical package) |
+| RAM | 15,658 MB (~15.3 GiB / commonly-advertised 16 GB) |
+
+### First run (including build)
+
+```
+docker compose down -v
+docker rmi redis-scrape-assessment-demo-seed:latest redis-scrape-assessment-migrate:latest \
+  redis-scrape-assessment-reaper:latest redis-scrape-assessment-api:latest \
+  redis-scrape-assessment-consumer:latest redis-scrape-assessment-worker:latest \
+  redis-scrape-assessment-frontend:latest
+docker compose up -d --build --wait --wait-timeout 600
+```
+
+| Measurement | Elapsed from `up` start |
+|---|---|
+| Full stack reports healthy/running (`up --wait` returns) | **31s** |
+| Dashboard first answers on the published front-door port (`:8080`) | **~30s** (nginx's own startup log line, `frontend` container `StartedAt`) |
+| Boot seeder (`demo-seed`) reaches a terminal state (exit 0) | **45s** (`docker inspect`'s `State.FinishedAt` minus the timed command's start) |
+
+### Subsequent run ("thereafter")
+
+```
+docker compose down
+docker compose up -d --wait --wait-timeout 600
+```
+
+| Measurement | Elapsed from `up` start |
+|---|---|
+| Full stack reports healthy/running (`up --wait` returns) | **22s** |
+
+`demo-seed` correctly no-op'd on this run (`"demo data already present, submitting nothing (D-10)"`, `completed_jobs: 2`) — the named `postgres_data` volume was not removed for this leg, matching D-13's persistence contract.
+
+### Honest caveat on what "cold" measured here
+
+Per D-43's own text, removing this project's *tagged output images*
+(`redis-scrape-assessment-*`) is what was done before the first-run timing
+— and it is genuinely sufficient to catch a stale-layer-reliance bug,
+which is D-43's stated purpose. It is **not**, however, a from-scratch
+build on a machine with an empty Docker cache: this dev machine has built
+these same Dockerfiles dozens of times across Phases 1–6, so Docker's
+BuildKit layer cache and the underlying base-image layers were still warm.
+The build log for the first run shows every base-image resolution
+completing in 0.1–2.0s with no visible layer download, and the `RUN pip
+install`/`RUN npm ci`/`RUN npm run build` steps all reported `CACHED`
+rather than re-executing. Checking `docker images` for `python:3.12-slim`,
+`node:22-alpine`, and `nginx:1.27-alpine` by name shows none tagged
+locally (BuildKit's own cache store, not the classic image list, is what
+served them) — consistent with a fully warm cache, not a fresh pull.
+
+A reviewer's genuinely first-ever `docker compose up` on a clean machine
+will pay real network + install time this measurement did not capture:
+pulling `python:3.12-slim`, `node:22-alpine`, `nginx:1.27-alpine`,
+`postgres:16-alpine`, and `redis:8-alpine` from the registry, plus a cold
+`pip install`/`npm ci` with no local package cache. `postgres:16-alpine`
+and `redis:8-alpine` were independently confirmed already present in this
+machine's classic image list before this run (from unrelated projects on
+this machine), so even a from-scratch clone here would not pay for those
+two. The 31s/22s figures above should be read as "rebuild-only" timings on
+a machine with a warm Docker build cache, not as a stranger's very first
+run — which is exactly why D-44 treats this as disclosed evidence, not a
+gate.
+
+### Acceptance lines (captured against the first-run/cold stack, before the warm-run teardown)
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Migration one-shot (`migrate`) reached exit code 0 | **PASS** (`docker compose ps -a`: `migrate exited exit=0`) |
+| 2 | Boot seeder (`demo-seed`) reached exit code 0 | **PASS** (`docker compose ps -a`: `demo-seed exited exit=0`) |
+| 3 | Two runs visible via the run-history endpoint through the front door | **PASS** — `curl -s http://localhost:8080/api/token` (auth) then `GET http://localhost:8080/api/jobs`: `"total": 2`, `job_id: 1` (`cases_found: 10`) and `job_id: 2` (`cases_found: 0`), both `status: "completed"`, `engine: "httpx-replay"` |
+| 4 | The CRM CSV export returns its header row plus at least one data row | **PASS** — `GET http://localhost:8080/api/cases.csv` through the front door: 1 header row + 10 data rows (`wc -l` = 11) |
+| 5 | The API is not reachable on any directly published host port | **PASS** — `curl --max-time 3 http://localhost:8000/healthz` failed to connect (curl exit 7, "Failed to connect" — `api`'s own `ports:` publication was removed entirely, D-09; it is reachable only through nginx's `/api` proxy on `:8080`) |
+
+All five acceptance lines read pass.
