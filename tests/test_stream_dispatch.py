@@ -589,11 +589,13 @@ def test_run_forever_calls_reclaim_every_polls_per_reclaim_iterations_with_same_
     consume_calls: list[tuple[object, object, object]] = []
     reclaim_calls: list[tuple[object, object, object]] = []
 
-    def _fake_consume_once(redis_client, pool, *, source_builder, throttle, transport, block_ms):
+    def _fake_consume_once(
+        redis_client, pool, *, source_builder, throttle, transport, block_ms, engine
+    ):
         consume_calls.append((source_builder, throttle, transport))
         return None
 
-    def _fake_reclaim(redis_client, pool, *, source_builder, throttle, transport):
+    def _fake_reclaim(redis_client, pool, *, source_builder, throttle, transport, engine):
         reclaim_calls.append((source_builder, throttle, transport))
         return []
 

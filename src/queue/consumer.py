@@ -65,10 +65,12 @@ import redis as redis_module
 from src.common.logging import get_logger
 from src.data.migrate import run_migrations
 from src.data.pool import build_pool
+from src.queue.finalize import maybe_finalize
+from src.realtime.publisher import build_webhook_payload, publish_progress, xadd_webhook_event
 from src.replay.happy_path import load_replay_fixtures
 from src.replay.transport import FixtureReplayTransport
 from src.sources.odyssey.errors import OdysseyError
-from src.sources.odyssey.factory import build_source
+from src.sources.odyssey.factory import DEFAULT_ENGINE, build_source
 from src.sources.odyssey.pager import PaginationLoopError
 from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC
 from src.throttle.redis_bucket import RedisTokenBucket
@@ -244,22 +246,72 @@ def _default_source_builder(
     return build_source(throttle=throttle, transport=transport)
 
 
+def _maybe_finalize_and_publish(
+    redis_client: "redis.Redis | None", pool: "ConnectionPool", job_id: int, engine: str
+) -> None:
+    """06-05 gap closure (Rule 3): a job whose `work_items` count is zero
+    right after discovery seeding -- either a genuine "no records found"
+    page for the requested date range, or a `PaginationLoopError` (which
+    always seeds zero) -- is never selected by `src/queue/worker.py`'s
+    poll-mode daemon (`_select_next_pending_job` only selects jobs with at
+    least one *pending* item), so no worker thread ever calls
+    `maybe_finalize` for it (that call lives at the bottom of each worker's
+    per-item body, `src/queue/worker.py::worker_loop`). Left unfixed, such a
+    job sits at `status='queued'` forever: never surfacing in run history,
+    never returned as terminal by `GET /jobs/{job_id}`, and (discovered
+    live while verifying 06-05-PLAN.md) hanging its own boot-time demo
+    seeder's poll until a timeout.
+
+    `maybe_finalize` is documented as safe to call speculatively -- its own
+    advisory-lock guard makes every call except the true last one a cheap
+    no-op, so calling it here after EVERY discovery (not only the zero-item
+    case) is safe: for a normal non-empty discovery, work_items are still
+    `pending` immediately after this seed, so the call below simply returns
+    `False` and changes nothing; a worker thread finalizes it normally,
+    later, exactly as before this fix.
+
+    Mirrors `src/queue/worker.py::_publish_finalize_events` (SSE nudge +
+    durable webhook XADD, never crashing this loop on a Redis hiccup, and
+    the same `redis_client is None` no-op for callers/tests that pass no
+    Redis client at all) -- duplicated rather than imported, since that
+    function is module-private to `worker.py`.
+    """
+    if not maybe_finalize(pool, job_id, engine=engine):
+        return
+    if redis_client is None:
+        return
+    publish_progress(redis_client, job_id)
+    try:
+        xadd_webhook_event(redis_client, build_webhook_payload(pool, job_id))
+    except redis_module.RedisError as exc:
+        logger.warning(
+            "webhook completion XADD failed -- job finalized in Postgres regardless",
+            extra={"job_id": job_id, "error_code": type(exc).__name__},
+        )
+
+
 def run_discovery(
-    redis_client: "redis.Redis",
+    redis_client: "redis.Redis | None",
     pool: "ConnectionPool",
     fields: dict[str, str],
     *,
     source_builder: Callable[..., "OdysseySource"] = _default_source_builder,
     throttle: object | None = None,
     transport: object | None = None,
+    engine: str = DEFAULT_ENGINE,
 ) -> DiscoveryResult:
     """Run one discovery: build a source, collect all pages, seed work_items.
 
     `fields` is the Stream message's field dict (`job_id`, `source`,
     `date_from`, `date_to`, `overlap_days` -- all strings, as XADD/XREADGROUP
-    carry them). `redis_client` is accepted for symmetry with `consume_once`
-    and as Plan 06's extension point (a poison-pill delivery-count check
-    against the Stream); this function itself does not need it.
+    carry them). `redis_client` is used to nudge SSE and durably XADD a
+    completion webhook event on the zero-items finalize path this function
+    now covers (see `_maybe_finalize_and_publish`) -- previously accepted
+    only for symmetry with `consume_once`/as Plan 06's extension point.
+    `engine` (D-39/D-40, mirrors `src/queue/worker.py`'s own literal) is the
+    value recorded on `job_runs.engine` for a discovery-triggered finalize,
+    so a replay run's zero-item row is just as honestly labelled as any
+    worker-finalized row -- `main()` passes `"httpx-replay"` under `REPLAY`.
 
     Builds its own `OdysseySource` via `source_builder` exactly once -- this
     IS the one-session-per-worker mechanism (QUEUE-05 for the discovery
@@ -275,9 +327,9 @@ def run_discovery(
     and a `DiscoveryResult(0, 0)` is returned so the caller (`consume_once`
     / `reclaim_stale_discoveries`) still XACKs the message -- retrying the
     same date range would only fail identically, this is a durable, terminal
-    signal, not a transient one to reclaim again.
+    signal, not a transient one to reclaim again. This branch also seeds
+    zero work_items, so it finalizes via the same gap-closure call below.
     """
-    del redis_client  # not needed by this function; see docstring
     job_id = int(fields["job_id"])
     source = source_builder(throttle=throttle, transport=transport)
     try:
@@ -294,6 +346,7 @@ def run_discovery(
                 "error_code": getattr(exc, "error_code", "pagination-loop"),
             },
         )
+        _maybe_finalize_and_publish(redis_client, pool, job_id, engine)
         return DiscoveryResult(reported_count=0, collected_count=0)
 
     reported_count = 0
@@ -318,17 +371,19 @@ def run_discovery(
             "collected_count": collected_count,
         },
     )
+    _maybe_finalize_and_publish(redis_client, pool, job_id, engine)
     return result
 
 
 def consume_once(
-    redis_client: "redis.Redis",
+    redis_client: "redis.Redis | None",
     pool: "ConnectionPool",
     *,
     source_builder: Callable[..., "OdysseySource"] = _default_source_builder,
     throttle: object | None = None,
     transport: object | None = None,
     block_ms: int = 5000,
+    engine: str = DEFAULT_ENGINE,
 ) -> DiscoveryResult | None:
     """Read one new discovery message via `XREADGROUP streams={STREAM: '>'}`,
     run discovery, and `XACK` it. Returns `None` if nothing was available
@@ -393,6 +448,7 @@ def consume_once(
             source_builder=source_builder,
             throttle=throttle,
             transport=transport,
+            engine=engine,
         )
     except (OdysseyError, KeyError, ValueError):
         job_id_raw = fields.get("job_id")
@@ -422,6 +478,13 @@ def consume_once(
                         "discovery error",
                         extra={"job_id": job_id_int, "message_id": message_id},
                     )
+                else:
+                    # 06-05 gap closure: this job seeded zero work_items
+                    # (the error happened before/without a successful seed
+                    # loop), so it needs the same explicit finalize as
+                    # run_discovery's own zero-items paths -- see
+                    # _maybe_finalize_and_publish's docstring.
+                    _maybe_finalize_and_publish(redis_client, pool, job_id_int, engine)
         redis_client.xack(STREAM, GROUP, message_id)
         return DiscoveryResult(reported_count=0, collected_count=0)
 
@@ -430,13 +493,14 @@ def consume_once(
 
 
 def reclaim_stale_discoveries(
-    redis_client: "redis.Redis",
+    redis_client: "redis.Redis | None",
     pool: "ConnectionPool",
     min_idle_ms: int = 120_000,
     *,
     source_builder: Callable[..., "OdysseySource"] = _default_source_builder,
     throttle: object | None = None,
     transport: object | None = None,
+    engine: str = DEFAULT_ENGINE,
 ) -> list[DiscoveryResult | None]:
     """Recover a dead discoverer's unacked message via a separate `XAUTOCLAIM`
     sweep (QUEUE-11, RESEARCH.md § Stream Topology) -- never inside
@@ -492,6 +556,10 @@ def reclaim_stale_discoveries(
                         "times_delivered": times_delivered,
                     },
                 )
+                # 06-05 gap closure: same explicit finalize as run_discovery's
+                # own zero-items paths, in case this job never seeded any
+                # work_items before being poison-pilled.
+                _maybe_finalize_and_publish(redis_client, pool, job_id, engine)
                 redis_client.xack(STREAM, GROUP, message_id)
                 results.append(None)
                 continue
@@ -503,6 +571,7 @@ def reclaim_stale_discoveries(
                 source_builder=source_builder,
                 throttle=throttle,
                 transport=transport,
+                engine=engine,
             )
             redis_client.xack(STREAM, GROUP, message_id)
             results.append(result)
@@ -513,7 +582,7 @@ def reclaim_stale_discoveries(
 
 
 def run_forever(
-    redis_client: "redis.Redis",
+    redis_client: "redis.Redis | None",
     pool: "ConnectionPool",
     *,
     source_builder: Callable[..., "OdysseySource"] = _default_source_builder,
@@ -522,6 +591,7 @@ def run_forever(
     block_ms: int = 5000,
     polls_per_reclaim: int = POLLS_PER_RECLAIM,
     max_iterations: int | None = None,
+    engine: str = DEFAULT_ENGINE,
 ) -> int:
     """Poll `consume_once` forever, calling `reclaim_stale_discoveries` every
     `polls_per_reclaim`th iteration -- 05-REVIEW.md CR-02's fix for the
@@ -547,6 +617,7 @@ def run_forever(
             throttle=throttle,
             transport=transport,
             block_ms=block_ms,
+            engine=engine,
         )
         poll_count += 1
         if poll_count % polls_per_reclaim == 0:
@@ -556,6 +627,7 @@ def run_forever(
                 source_builder=source_builder,
                 throttle=throttle,
                 transport=transport,
+                engine=engine,
             )
     return poll_count
 
@@ -608,6 +680,12 @@ def main(argv: list[str] | None = None) -> int:
     bucket = RedisTokenBucket(redis_client, ODYSSEY_RATE_PER_SEC, ODYSSEY_BURST)
     transport = FixtureReplayTransport(load_replay_fixtures()) if args.replay else None
 
+    # D-39/D-40, mirrors src/queue/worker.py's own literal: a discovery-
+    # triggered finalize (06-05 gap closure, _maybe_finalize_and_publish)
+    # writes job_runs.engine too, and a replayed run's zero-item row must be
+    # just as honestly labelled as a worker-finalized one.
+    engine = "httpx-replay" if args.replay else DEFAULT_ENGINE
+
     ensure_group(redis_client)
     logger.info(
         "discoverer starting", extra={"once": args.once, "replay": args.replay}
@@ -615,12 +693,26 @@ def main(argv: list[str] | None = None) -> int:
     block_ms = int(args.poll_interval * 1000)
     try:
         if args.once:
-            consume_once(redis_client, pool, throttle=bucket, transport=transport, block_ms=block_ms)
+            consume_once(
+                redis_client,
+                pool,
+                throttle=bucket,
+                transport=transport,
+                block_ms=block_ms,
+                engine=engine,
+            )
         else:
             # CR-02: run_forever wires the periodic reclaim_stale_discoveries
             # sweep in, reusing this SAME bucket/transport -- never defaults
             # (would risk hitting the live network in a --replay run).
-            run_forever(redis_client, pool, throttle=bucket, transport=transport, block_ms=block_ms)
+            run_forever(
+                redis_client,
+                pool,
+                throttle=bucket,
+                transport=transport,
+                block_ms=block_ms,
+                engine=engine,
+            )
     finally:
         pool.close()
         redis_client.close()
