@@ -112,14 +112,22 @@ def authenticate(
 
 
 def count_completed_jobs(client: httpx.Client, headers: dict) -> int:
-    """`GET /jobs?limit=50` and count items whose `status` is `completed`
-    (D-10's no-op check) -- reuses an existing, tested endpoint rather than
-    a one-off SQL query. See 06-RESEARCH.md assumption A2 on the `limit=50`
-    scale assumption."""
+    """`GET /jobs?limit=50` and count items whose `status` is a terminal
+    "already ran" status -- `completed` or `degraded` (D-10's no-op check).
+    `degraded` is included alongside `completed` because a prior seeded run
+    that finished degraded (e.g. a transient reported-vs-collected mismatch,
+    or the reclaim-path poison-pill circuit breaker, CR-01) is still a run
+    that happened -- treating it as "not seeded" would resubmit both date
+    ranges again on the next `docker compose up`, the exact duplicate-run
+    pile-up this check exists to prevent. `failed` is deliberately excluded:
+    a job whose own attempt to run failed outright is not "demo data
+    present" and should be retried. Reuses an existing, tested endpoint
+    rather than a one-off SQL query. See 06-RESEARCH.md assumption A2 on the
+    `limit=50` scale assumption."""
     response = client.get("/jobs", params={"limit": 50}, headers=headers)
     response.raise_for_status()
     items = response.json().get("items", [])
-    return sum(1 for item in items if item.get("status") == "completed")
+    return sum(1 for item in items if item.get("status") in {"completed", "degraded"})
 
 
 def submit_job(client: httpx.Client, headers: dict, date_from: str, date_to: str) -> int:
