@@ -120,8 +120,16 @@ _DEFAULT_CONCURRENCY = 8
 # `FixtureReplayTransport` over the committed `tests/fixtures/happy_path/`
 # set instead of the live, VPN-gated portal, so the docker-kill durability
 # demo this plan packages is network-free (PROJECT.md offline demo). Forces
-# `engine="httpx"` regardless of `--engine` -- `build_source` already
-# refuses `engine="playwright"` combined with `transport=` (D-09).
+# `build_source`'s own `engine="httpx"` regardless of `--engine` --
+# `build_source` already refuses `engine="playwright"` combined with
+# `transport=` (D-09). The RECORDED `job_runs.engine` value diverges from
+# this forced build-source engine on the replay branch (06-05-PLAN.md,
+# D-39/D-40): a replayed run's sub-second duration attributed to a bare
+# `httpx` engine would, once a reviewer understood it was a fixture replay,
+# discount every other number in the repo, so the finalize call below
+# records `"httpx-replay"` instead -- distinguishing the two at the data
+# layer, with no change to any other module (RunHistory.tsx renders
+# whatever `GET /jobs` reports verbatim, D-41).
 REPLAY_ENV = "REPLAY"
 
 
@@ -274,6 +282,7 @@ def worker_loop(
     poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
     stop_event: threading.Event | None = None,
     redis_client: "redis_module.Redis | None" = None,
+    engine: str = DEFAULT_ENGINE,
 ) -> None:
     """One worker thread's claim/process loop for `job_id`. `source` is
     already built (once, by the caller -- QUEUE-05) and reused for this
@@ -290,6 +299,15 @@ def worker_loop(
     production container always publishes. `claims.py`/`finalize.py`
     themselves stay Redis-agnostic (RESEARCH.md Anti-Pattern) -- the seam
     lives entirely here, at the call site.
+
+    `engine` (06-05-PLAN.md gap closure, D-39/D-40) is the value recorded
+    on `job_runs.engine` when THIS worker's `maybe_finalize` call is the one
+    that wins -- before this fix, `maybe_finalize` was called with no
+    `engine` argument at all here, so every event-driven finalize silently
+    recorded `finalize.py`'s own default (`DEFAULT_ENGINE`, `"httpx"`)
+    regardless of what `--engine`/`--replay` `main()` actually selected;
+    `main()` now passes the same `engine` variable its `source_builder`
+    closure already captures.
     """
     stop_event = stop_event or threading.Event()
     while not stop_event.is_set():
@@ -301,7 +319,7 @@ def worker_loop(
         _process_item(item, source, enricher, pool, bucket)
         if redis_client is not None:
             publish_progress(redis_client, item.job_id)
-        finalized = maybe_finalize(pool, item.job_id)
+        finalized = maybe_finalize(pool, item.job_id, engine=engine)
         if finalized:
             _publish_finalize_events(redis_client, pool, item.job_id)
 
@@ -336,6 +354,7 @@ def _run_worker_thread(
     poll_interval: float,
     stop_event: threading.Event,
     redis_client: "redis_module.Redis | None" = None,
+    engine: str = DEFAULT_ENGINE,
 ) -> None:
     # Built ONCE per thread -- this call site IS the one-session-per-worker
     # mechanism (QUEUE-05).
@@ -350,6 +369,7 @@ def _run_worker_thread(
         poll_interval=poll_interval,
         stop_event=stop_event,
         redis_client=redis_client,
+        engine=engine,
     )
 
 
@@ -400,6 +420,7 @@ def run_pool(
     poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
     stop_event: threading.Event | None = None,
     redis_client: "redis_module.Redis | None" = None,
+    engine: str = DEFAULT_ENGINE,
 ) -> WorkerPoolHandle:
     """Build a `ThreadPoolExecutor(max_workers=concurrency)` for `job_id` and
     submit one `worker_loop` task per worker, each building its OWN source
@@ -411,7 +432,10 @@ def run_pool(
     workers run until `handle.shutdown()` is called (or the process exits).
 
     `redis_client` (Plan 04-06) is optional and threaded straight through to
-    every `worker_loop` call -- see that function's docstring.
+    every `worker_loop` call -- see that function's docstring. `engine`
+    (06-05-PLAN.md gap closure) is threaded the same way, purely for what
+    gets recorded on `job_runs.engine` at finalize time -- it plays no part
+    in which transport/session `source_builder` itself constructs.
     """
     resolved_concurrency = concurrency or int(
         os.environ.get(WORKER_CONCURRENCY_ENV, _DEFAULT_CONCURRENCY)
@@ -433,6 +457,7 @@ def run_pool(
             poll_interval,
             resolved_stop_event,
             redis_client,
+            engine,
         )
         # WR-03: without inspecting this Future, an exception _run_worker_thread
         # doesn't itself handle would silently end this worker thread with no
@@ -496,6 +521,7 @@ def _run_one_job_to_terminal(
     concurrency: int | None,
     source_builder: Callable[[], "OdysseySource"],
     redis_client: "redis_module.Redis | None",
+    engine: str = DEFAULT_ENGINE,
 ) -> None:
     """Run `job_id` to terminal via the existing per-job `run_pool` +
     `_wait_for_job_terminal` path, then shut the pool down -- the single-job
@@ -510,6 +536,7 @@ def _run_one_job_to_terminal(
         concurrency=concurrency,
         source_builder=source_builder,
         redis_client=redis_client,
+        engine=engine,
     )
     try:
         _wait_for_job_terminal(pool, job_id, poll_interval=_DEFAULT_POLL_INTERVAL_SECONDS)
@@ -583,9 +610,21 @@ def main(argv: list[str] | None = None) -> int:
     accessor = McadTokenAccessor(mcad_client, mcad_bucket)
     enricher = McadEnricher(mcad_client, accessor, mcad_bucket)
 
-    engine = "httpx" if args.replay else args.engine
+    # `build_engine` is what `build_source` actually constructs a transport
+    # for -- factory.py's own accepted-engines tuple only names the two real
+    # engines, so this value must stay the bare engine name regardless of
+    # replay. `recorded_engine`
+    # (D-39/D-40, 06-05-PLAN.md) is the separate, honest value written to
+    # `job_runs.engine` at finalize time: a replayed run's sub-second
+    # duration attributed to a bare "httpx" engine would, once a reviewer
+    # understood it was a fixture replay, discount every other number in
+    # the repo, so this diverges from `build_engine` on the replay branch --
+    # RunHistory.tsx renders whatever GET /jobs reports verbatim (D-41), so
+    # this recorded value is the whole fix.
+    build_engine = "httpx" if args.replay else args.engine
+    recorded_engine = "httpx-replay" if args.replay else args.engine
     transport = FixtureReplayTransport(load_replay_fixtures()) if args.replay else None
-    source_builder = lambda: build_source(engine=engine, throttle=bucket, transport=transport)
+    source_builder = lambda: build_source(engine=build_engine, throttle=bucket, transport=transport)
 
     try:
         if args.job_id is not None:
@@ -594,7 +633,7 @@ def main(argv: list[str] | None = None) -> int:
                 extra={
                     "job_id": args.job_id,
                     "concurrency": args.concurrency,
-                    "engine": engine,
+                    "engine": recorded_engine,
                     "replay": args.replay,
                 },
             )
@@ -606,6 +645,7 @@ def main(argv: list[str] | None = None) -> int:
                 concurrency=args.concurrency,
                 source_builder=source_builder,
                 redis_client=redis_client,
+                engine=recorded_engine,
             )
             logger.info("worker pool finished", extra={"job_id": args.job_id})
         else:
@@ -613,7 +653,7 @@ def main(argv: list[str] | None = None) -> int:
                 "worker daemon starting (poll mode)",
                 extra={
                     "concurrency": args.concurrency,
-                    "engine": engine,
+                    "engine": recorded_engine,
                     "replay": args.replay,
                     "poll_interval": args.poll_interval,
                 },
@@ -632,6 +672,7 @@ def main(argv: list[str] | None = None) -> int:
                     concurrency=args.concurrency,
                     source_builder=source_builder,
                     redis_client=redis_client,
+                    engine=recorded_engine,
                 )
                 logger.info("daemon finished job, resuming poll", extra={"job_id": job_id})
     finally:

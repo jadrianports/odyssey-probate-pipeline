@@ -235,6 +235,62 @@ def test_run_pool_completes_and_finalizes_a_job_network_free(monkeypatch, db, pg
     assert all(count == 1 for count in per_case_counts.values())
 
 
+def test_run_pool_records_the_passed_engine_value_on_finalize(monkeypatch, db, pg_pool):
+    """06-05-PLAN.md gap closure (D-39/D-40): before this fix, `worker_loop`'s
+    `maybe_finalize` call passed no `engine` at all, so `job_runs.engine`
+    always silently recorded `finalize.py`'s own default regardless of what
+    `run_pool`'s caller passed. `run_pool(..., engine="httpx-replay")` here
+    must reach the finalized row unchanged -- proving `main()`'s
+    replay-vs-live engine distinction actually lands in the data, not just
+    in the local variable that chooses `build_source`'s own engine."""
+
+    def _raise(*args, **kwargs):
+        raise AssertionError("replay run must not open a socket")
+
+    import socket
+
+    monkeypatch.setattr(socket, "socket", _raise)
+    monkeypatch.setattr(socket, "create_connection", _raise)
+
+    job_id = _seed_job(db)
+    for case_id in _E2E_CASE_IDS:
+        _seed_work_item(db, job_id, case_id)
+
+    fixtures = build_full_flow_fixtures()
+    bucket = fast_replay_throttle()
+
+    def source_builder():
+        transport = FixtureReplayTransport(fixtures)
+        return build_source(throttle=bucket, transport=transport)
+
+    stop_event = threading.Event()
+    handle = run_pool(
+        pg_pool,
+        bucket,
+        _StubEnricher(),
+        job_id,
+        concurrency=2,
+        source_builder=source_builder,
+        poll_interval=_POLL_INTERVAL,
+        stop_event=stop_event,
+        engine="httpx-replay",
+    )
+    try:
+        completed = _wait_until(
+            lambda: count_by_status(pg_pool, job_id)["pending"] == 0
+            and count_by_status(pg_pool, job_id)["claimed"] == 0
+        )
+    finally:
+        handle.shutdown(wait=True)
+
+    assert completed, f"items never reached terminal: {count_by_status(pg_pool, job_id)}"
+
+    with db.cursor() as cur:
+        cur.execute("SELECT engine FROM job_runs WHERE job_id = %s", (job_id,))
+        (recorded_engine,) = cur.fetchone()
+    assert recorded_engine == "httpx-replay"
+
+
 def test_daemon_selects_oldest_job_with_pending_work_and_skips_all_terminal(db, pg_pool):
     """05-01-PLAN.md Task 1: the long-lived daemon's job-selection query
     (D-09/D-10) -- oldest job with a pending, available work_items row wins,
