@@ -1,0 +1,41 @@
+# The browser-driven benchmark control group's image (OPS-06, D-01, D-29).
+# Mirrors the root Dockerfile's base image, WORKDIR, and COPY set exactly --
+# the only difference below is the dev extra (which pulls playwright) plus a
+# chromium-only browser install -- so the size delta src/bench/images.py
+# measures between this image and the lean one is attributable to the
+# browser dependency alone, not to a different base image or a broader COPY
+# set. This image is never started by a bare `docker compose up`: it is
+# reachable only via the `playwright-bench` service's `profiles: [playwright]`
+# tag in docker-compose.yml. It exists so the browser-driven benchmark's
+# control group stays runnable, and so the image-size row in the README's
+# benchmark table is a real measured number, not a remembered one --
+# src/bench/images.py::measure_image_size never estimates.
+FROM python:3.12-slim AS playwright
+
+WORKDIR /app
+
+COPY pyproject.toml ./
+COPY src ./src
+COPY migrations ./migrations
+
+# The dev extra is what pulls playwright (pyproject.toml's
+# [project.optional-dependencies].dev) -- the root Dockerfile installs only
+# `.`, never `.[dev]`, and must stay that way (OPS-06's lean-image guarantee).
+RUN pip install --no-cache-dir ".[dev]"
+
+# Chromium only. No other browser engines here -- the benchmark control
+# group drives chromium, and any additional engine would inflate the very
+# number this image exists to report (D-29).
+RUN playwright install --with-deps chromium
+
+# Same three ENV values as the root Dockerfile, so behavior is identical
+# across both images: PYTHONIOENCODING=utf-8 keeps this image's output
+# consistent regardless of host OS; PYTHONPATH=/app makes src.* importable
+# as `python -m src.bench.runner` with no editable install;
+# PYTHONUNBUFFERED=1 means log lines reach `docker compose logs` immediately.
+ENV PYTHONPATH=/app \
+    PYTHONIOENCODING=utf-8 \
+    PYTHONUNBUFFERED=1
+
+# No default CMD, matching the root Dockerfile's convention -- the
+# playwright-bench compose service supplies its own command.
