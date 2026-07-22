@@ -1,24 +1,36 @@
 services:
   # Minimal Phase 2 Postgres for local dev/test. Dev-only credentials below
-  # (T-02-05, accepted risk: not internet-exposed, no real data). Hardening
-  # (.env.example, healthchecks, non-colliding port strategy) is Phase 6 (OPS-03).
+  # (T-02-05, accepted risk: not internet-exposed, no real data). Phase 6
+  # (OPS-03) hardening landed here: every credential and the published port
+  # now resolve through a `${VAR:-default}` so a clean `docker compose up`
+  # with no `.env` file works (D-11), plus a `postgres_data` named volume
+  # so data survives `down`/`up` (D-13). A `healthcheck:` and the
+  # migration-ordering gate that depends on it land in the next plan task
+  # (D-28).
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_DB: odyssey
-      POSTGRES_USER: odyssey
-      POSTGRES_PASSWORD: odyssey
+      POSTGRES_DB: ${POSTGRES_DB:-odyssey}
+      POSTGRES_USER: ${POSTGRES_USER:-odyssey}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-odyssey}
     ports:
-      - "5433:5432"
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
 
   # Minimal Phase 3 Redis for local dev/test (QUEUE-01 Streams, QUEUE-06 Lua
   # token bucket). Dev-only, no auth (T-02-05-style accepted risk: not
-  # internet-exposed, no real data). Hardening is Phase 6 (OPS-03), mirroring
-  # the accepted postgres-credentials risk above.
+  # internet-exposed, no real data). This phase's hardening (OPS-03) moves
+  # the published host port to 6380 -- 6379 is the standard Redis port and
+  # the one genuine collision risk on a reviewer's machine; the
+  # container-internal port stays 6379 so every service's
+  # `redis://redis:6379/0` URL is unchanged.
   redis:
     image: redis:8-alpine
     ports:
-      - "6379:6379"
+      - "${REDIS_PORT:-6380}:6379"
+    restart: unless-stopped
 
   # Phase 3 durability topology's other two legs (03-08-PLAN.md), now joined
   # by Phase 5's consumer service (05-01-PLAN.md, D-08): worker (QUEUE-05,
@@ -28,9 +40,10 @@ services:
   # the repo's own lean Dockerfile (only [project] deps, no Playwright).
   # Dev-only DATABASE_URL/REDIS_URL below, same accepted risk as
   # postgres/redis above (T-02-05: not internet-exposed, no real data).
-  # Hardening (healthcheck-gated migrations, nginx, .env.example, restart
-  # policies, startup ordering, Playwright profile) is Phase 6 (OPS) --
-  # kept minimal here on purpose (D-08).
+  # This phase's hardening landed: DATABASE_URL/WORKER_CONCURRENCY/REPLAY
+  # now resolve through `${VAR:-default}` (D-11) and
+  # `restart: unless-stopped` (D-32). Healthcheck-gated migration ordering
+  # lands in the next plan task (D-28).
   #
   # REPLAY=true makes both python -m src.queue.worker and
   # python -m src.queue.consumer ride FixtureReplayTransport over the
@@ -66,16 +79,17 @@ services:
     build: .
     command: python -m src.queue.worker
     environment:
-      DATABASE_URL: postgresql://odyssey:odyssey@postgres:5432/odyssey
+      DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
       REDIS_URL: redis://redis:6379/0
-      WORKER_CONCURRENCY: "8"
-      REPLAY: "true"
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-8}
+      REPLAY: ${REPLAY:-true}
     volumes:
       - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
       - ./tools:/app/tools:ro
     depends_on:
       - postgres
       - redis
+    restart: unless-stopped
 
   # 05-01-PLAN.md Task 2 (D-08): the discoverer daemon
   # (src/queue/consumer.py::main(), no --once, loops forever) that consumes
@@ -84,74 +98,92 @@ services:
   # nothing ever worked. Same dev-only DATABASE_URL/REDIS_URL/REPLAY
   # environment and fixture bind mount as worker above (T-02-05 accepted
   # risk); tools/ is not needed here (seed_demo_work_items.py is a
-  # worker-only, docker-kill-demo helper, see the comment above).
+  # worker-only, docker-kill-demo helper, see the comment above). Phase 6
+  # (OPS) landed: DATABASE_URL/REPLAY now resolve through `${VAR:-default}`
+  # (D-11) and `restart: unless-stopped` (D-32). Healthcheck-gated
+  # migration ordering lands in the next plan task (D-28).
   consumer:
     build: .
     command: python -m src.queue.consumer
     environment:
-      DATABASE_URL: postgresql://odyssey:odyssey@postgres:5432/odyssey
+      DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
       REDIS_URL: redis://redis:6379/0
-      REPLAY: "true"
+      REPLAY: ${REPLAY:-true}
     volumes:
       - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
     depends_on:
       - postgres
       - redis
+    restart: unless-stopped
 
+  # QUEUE-03's standalone lease-expiry sweeper. Same dev-only DATABASE_URL/
+  # REDIS_URL accepted risk as the services above. This phase's hardening
+  # landed: DATABASE_URL now resolves through `${VAR:-default}` (D-11) and
+  # `restart: unless-stopped` (D-32). Healthcheck-gated migration ordering
+  # lands in the next plan task (D-28).
   reaper:
     build: .
     command: python -m src.queue.reaper
     environment:
-      DATABASE_URL: postgresql://odyssey:odyssey@postgres:5432/odyssey
+      DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
       REDIS_URL: redis://redis:6379/0
     depends_on:
       - postgres
       - redis
+    restart: unless-stopped
 
   # Phase 4's FastAPI surface (API-01...API-10). Dev-only ADMIN_PASSWORD/
   # VIEWER_PASSWORD/JWT_SECRET below -- same accepted risk as postgres/redis
-  # above (T-02-05: not internet-exposed, no real data); .env.example
-  # (Phase 6, OPS) ships labeled demo defaults so a clean `docker compose up`
-  # yields a working login in ~60s (D-02). WEBHOOK_URL is optional -- unset
-  # disables webhook delivery (D-21, logged no-op). REPLAY=true keeps
-  # /healthz's portal check replay-aware (D-16) on this compose profile,
-  # mirroring worker/reaper. nginx same-origin fronting + healthcheck-gated
-  # startup ordering is Phase 6 -- kept minimal here on purpose.
+  # above (T-02-05: not internet-exposed, no real data). This phase's
+  # hardening landed: every credential plus DATABASE_URL/WEBHOOK_URL/REPLAY
+  # now resolve through `${VAR:-default}` (D-11) and `.env.example` ships
+  # labeled demo defaults so a clean `docker compose up` yields a working
+  # login in ~60s (D-02); `restart: unless-stopped` (D-32). The `ports:`
+  # publication is removed entirely (D-09) -- the API is now
+  # container-internal only, reachable exclusively through nginx's `/api`
+  # proxy on the front-door port. Healthcheck-gated startup ordering
+  # (D-28/D-33) lands in the next plan task.
   api:
     build: .
     command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
     environment:
-      DATABASE_URL: postgresql://odyssey:odyssey@postgres:5432/odyssey
+      DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: dev-only-demo-secret-change-me
-      ADMIN_PASSWORD: admin
-      VIEWER_PASSWORD: viewer
-      WEBHOOK_URL: ""
-      REPLAY: "true"
-      # 05-05-PLAN.md (D-28): the Vite dev-server origin, so Phase 4's
-      # existing _cors_origins() escape hatch (src/api/main.py, empty by
-      # default) does its job for `npm run dev` against this compose api.
-      # The `frontend` service below is a separate static container and
-      # makes no cross-origin browser call of its own; Phase 6's nginx
-      # same-origin fronting drops this back to empty.
-      CORS_ALLOW_ORIGINS: http://localhost:5173
-    ports:
-      - "8000:8000"
+      JWT_SECRET: ${JWT_SECRET:-dev-only-demo-secret-change-me}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD:-viewer}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      REPLAY: ${REPLAY:-true}
+      # 05-05-PLAN.md (D-28): Phase 4's existing _cors_origins() escape
+      # hatch (src/api/main.py, empty by default) for a bare `npm run dev`
+      # against this compose api. Phase 6's nginx same-origin fronting
+      # means the `frontend` container itself makes no cross-origin
+      # browser call, so this now defaults back to empty (D-11) and is
+      # opt-in via the env var only when needed.
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-}
     depends_on:
       - postgres
       - redis
+    restart: unless-stopped
 
   # 05-05-PLAN.md (D-28): the multi-stage Node-build -> nginx container that
-  # makes `docker compose up` reach a working dashboard this phase. nginx
-  # serves the built SPA and reverse-proxies /api/* to the api service on the
-  # same origin (frontend/nginx.conf), because client.ts's API_BASE is the
+  # makes `docker compose up` reach a working dashboard. nginx serves the
+  # built SPA and reverse-proxies /api/* to the api service on the same
+  # origin (frontend/nginx.conf), because client.ts's API_BASE is the
   # relative "/api" -- a static-only server answers those calls with
-  # index.html and the dashboard cannot log in (UAT G-05-1). Phase 6 (OPS)
-  # still owns the remaining hardening: non-root user, healthcheck-gated
-  # startup ordering, restart policies, and TLS.
+  # index.html and the dashboard cannot log in (UAT G-05-1). This phase's
+  # hardening landed: the published host port now resolves through
+  # `${FRONTEND_PORT:-8080}` (D-11, container-internal 4173 unchanged --
+  # nginx.conf's `listen 4173` is untouched) and `restart: unless-stopped`
+  # (D-32). Health-gating on api's own healthcheck (D-33) lands in the
+  # next plan task.
   frontend:
     build: ./frontend
     ports:
-      - "4173:4173"
+      - "${FRONTEND_PORT:-8080}:4173"
     depends_on:
       - api
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
