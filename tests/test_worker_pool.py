@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from src.queue.finalize import count_by_status
-from src.queue.worker import _select_next_pending_job, run_pool
+from src.queue.worker import _select_next_pending_job, _wait_for_job_terminal, run_pool
 from src.replay.transport import FixtureReplayTransport
 from src.sources.odyssey.errors import BlockedError
 from src.sources.odyssey.factory import build_source
@@ -386,3 +386,75 @@ def test_run_pool_logs_when_a_worker_thread_raises_an_unexpected_exception(db, p
     assert record.worker_id.startswith("worker-")
     assert record.job_id == job_id
     assert record.error_code == "RuntimeError"
+
+
+# -- 06-REVIEW.md WR-04: a fully-dead worker pool must not hang the daemon -- --
+
+
+def test_wait_for_job_terminal_marks_job_degraded_when_every_worker_dies(db, pg_pool):
+    """WR-04 (06-REVIEW.md): if every worker thread dies at startup (a systemic
+    failure -- simulated by a `source_builder` that raises for every thread),
+    the job's `work_items` never get claimed, so `all_terminal` would never
+    return True. Before the fix, `_wait_for_job_terminal` -- and therefore the
+    whole single-job-at-a-time poll daemon -- blocked forever on that one job,
+    and no other queued job was ever picked up again. The fix detects an
+    all-`Future`s-done pool and marks the job `degraded`, returning control to
+    the daemon. This asserts BOTH halves: the wait RETURNS (does not hang) and
+    the job is left `degraded` with its item never claimed.
+    """
+    job_id = _seed_job(db)
+    # A pending item that will never be claimed because every worker dies
+    # before it can call `claim_next`.
+    _seed_work_item(db, job_id, "9500")
+
+    def _raising_builder():
+        raise RuntimeError("systemic startup failure -- every worker dies")
+
+    stop_event = threading.Event()
+    handle = run_pool(
+        pg_pool,
+        _NoOpBucket(),
+        _StubEnricher(),
+        job_id,
+        concurrency=2,
+        source_builder=_raising_builder,
+        poll_interval=_POLL_INTERVAL,
+        stop_event=stop_event,
+    )
+    try:
+        # Every worker thread raises immediately -- wait until the pool is
+        # fully dead (all Futures completed) before exercising the wait.
+        assert _wait_until(
+            lambda: all(f.done() for f in handle.futures)
+        ), "worker futures never completed"
+
+        # Run the (potentially-blocking) wait on a side thread so a regression
+        # to the old hang-forever behavior surfaces as a bounded timeout
+        # instead of wedging the whole test suite.
+        done = threading.Event()
+
+        def _run_wait():
+            _wait_for_job_terminal(
+                pg_pool, job_id, poll_interval=_POLL_INTERVAL, futures=handle.futures
+            )
+            done.set()
+
+        waiter = threading.Thread(target=_run_wait, daemon=True)
+        waiter.start()
+        assert done.wait(
+            timeout=_WAIT_TIMEOUT_S
+        ), "_wait_for_job_terminal hung -- WR-04 all-workers-dead guard did not fire"
+    finally:
+        handle.shutdown(wait=True)
+
+    with db.cursor() as cur:
+        cur.execute("SELECT status, degraded FROM jobs WHERE id = %s", (job_id,))
+        status, degraded = cur.fetchone()
+        cur.execute("SELECT status FROM work_items WHERE job_id = %s", (job_id,))
+        (item_status,) = cur.fetchone()
+
+    assert status == "degraded"
+    assert degraded is True
+    # The item was never claimed -- it stays `pending`, proving the job was
+    # marked degraded because the pool died, not because work completed.
+    assert item_status == "pending"
