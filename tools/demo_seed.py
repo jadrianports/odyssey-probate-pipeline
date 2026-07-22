@@ -152,14 +152,32 @@ def wait_for_terminal(
     time_fn: Callable[[], float] = time.monotonic,
 ) -> str | None:
     """Poll `GET /jobs/{job_id}` until `status` is terminal, or `None` once
-    `timeout_seconds` has elapsed with no terminal status seen."""
+    `timeout_seconds` has elapsed with no terminal status seen.
+
+    A per-poll `httpx.HTTPStatusError`/`httpx.TransportError` is treated the
+    same as a not-yet-terminal status -- logged, then retried on the next
+    poll -- rather than raised immediately (WR-02, 06-REVIEW.md). Without
+    this, a single transient 5xx or dropped connection anywhere in this
+    multi-minute polling window (plausible right after boot, which is
+    exactly when this script runs) would abort the whole seed run even
+    though the underlying job may well go on to complete fine. Still bounded
+    by the same `deadline` as the happy path, so a genuinely-unreachable API
+    still times out rather than polling forever.
+    """
     deadline = time_fn() + timeout_seconds
     while True:
-        response = client.get(f"/jobs/{job_id}", headers=headers)
-        response.raise_for_status()
-        status = response.json()["status"]
-        if status in _TERMINAL_STATUSES:
-            return status
+        try:
+            response = client.get(f"/jobs/{job_id}", headers=headers)
+            response.raise_for_status()
+            status = response.json()["status"]
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            logger.warning(
+                "demo-seed: transient error polling GET /jobs/{job_id} -- retrying",
+                extra={"job_id": job_id, "error_code": type(exc).__name__},
+            )
+        else:
+            if status in _TERMINAL_STATUSES:
+                return status
         if time_fn() >= deadline:
             return None
         sleep_fn(poll_interval_seconds)
