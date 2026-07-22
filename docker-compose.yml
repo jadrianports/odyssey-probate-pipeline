@@ -1,12 +1,13 @@
 services:
   # Minimal Phase 2 Postgres for local dev/test. Dev-only credentials below
-  # (T-02-05, accepted risk: not internet-exposed, no real data). Phase 6
-  # (OPS-03) hardening landed here: every credential and the published port
-  # now resolve through a `${VAR:-default}` so a clean `docker compose up`
-  # with no `.env` file works (D-11), plus a `postgres_data` named volume
-  # so data survives `down`/`up` (D-13). A `healthcheck:` and the
-  # migration-ordering gate that depends on it land in the next plan task
-  # (D-28).
+  # (T-02-05, accepted risk: not internet-exposed, no real data). This
+  # phase's hardening (OPS-03) landed here: every credential and the
+  # published port now resolve through a `${VAR:-default}` so a clean
+  # `docker compose up` with no `.env` file works (D-11), plus a
+  # `postgres_data` named volume so data survives `down`/`up` (D-13). The
+  # `healthcheck:` below (`pg_isready`) is what the new `migrate` service
+  # gates on (D-28) -- no application process starts before Postgres is
+  # actually accepting connections.
   postgres:
     image: postgres:16-alpine
     environment:
@@ -17,6 +18,12 @@ services:
       - "${POSTGRES_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-odyssey} -d ${POSTGRES_DB:-odyssey}"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
     restart: unless-stopped
 
   # Minimal Phase 3 Redis for local dev/test (QUEUE-01 Streams, QUEUE-06 Lua
@@ -30,6 +37,11 @@ services:
     image: redis:8-alpine
     ports:
       - "${REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
 
   # Phase 3 durability topology's other two legs (03-08-PLAN.md), now joined
@@ -41,9 +53,10 @@ services:
   # Dev-only DATABASE_URL/REDIS_URL below, same accepted risk as
   # postgres/redis above (T-02-05: not internet-exposed, no real data).
   # This phase's hardening landed: DATABASE_URL/WORKER_CONCURRENCY/REPLAY
-  # now resolve through `${VAR:-default}` (D-11) and
-  # `restart: unless-stopped` (D-32). Healthcheck-gated migration ordering
-  # lands in the next plan task (D-28).
+  # now resolve through `${VAR:-default}` (D-11), `restart: unless-stopped`
+  # (D-32), and startup now waits on the one-shot `migrate` service
+  # completing successfully plus postgres/redis reporting healthy (D-28) --
+  # see `depends_on` below.
   #
   # REPLAY=true makes both python -m src.queue.worker and
   # python -m src.queue.consumer ride FixtureReplayTransport over the
@@ -87,8 +100,12 @@ services:
       - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
       - ./tools:/app/tools:ro
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # 05-01-PLAN.md Task 2 (D-08): the discoverer daemon
@@ -98,10 +115,11 @@ services:
   # nothing ever worked. Same dev-only DATABASE_URL/REDIS_URL/REPLAY
   # environment and fixture bind mount as worker above (T-02-05 accepted
   # risk); tools/ is not needed here (seed_demo_work_items.py is a
-  # worker-only, docker-kill-demo helper, see the comment above). Phase 6
-  # (OPS) landed: DATABASE_URL/REPLAY now resolve through `${VAR:-default}`
-  # (D-11) and `restart: unless-stopped` (D-32). Healthcheck-gated
-  # migration ordering lands in the next plan task (D-28).
+  # worker-only, docker-kill-demo helper, see the comment above). This
+  # phase's hardening landed: DATABASE_URL/REPLAY now resolve through
+  # `${VAR:-default}` (D-11), `restart: unless-stopped` (D-32), and startup
+  # now waits on the one-shot `migrate` service plus postgres/redis health
+  # (D-28).
   consumer:
     build: .
     command: python -m src.queue.consumer
@@ -112,15 +130,19 @@ services:
     volumes:
       - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # QUEUE-03's standalone lease-expiry sweeper. Same dev-only DATABASE_URL/
   # REDIS_URL accepted risk as the services above. This phase's hardening
-  # landed: DATABASE_URL now resolves through `${VAR:-default}` (D-11) and
-  # `restart: unless-stopped` (D-32). Healthcheck-gated migration ordering
-  # lands in the next plan task (D-28).
+  # landed: DATABASE_URL now resolves through `${VAR:-default}` (D-11),
+  # `restart: unless-stopped` (D-32), and startup now waits on the one-shot
+  # `migrate` service plus postgres/redis health (D-28).
   reaper:
     build: .
     command: python -m src.queue.reaper
@@ -128,9 +150,39 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
       REDIS_URL: redis://redis:6379/0
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
+
+  # The one-shot migration runner (D-28, OPS-04). Before this service
+  # existed, both api's FastAPI lifespan and worker.py's main() called
+  # run_migrations() independently with nothing gating Postgres readiness --
+  # a genuine two-writer race masked only by Postgres always being warm in
+  # dev. This service now owns migrations exclusively: gated on postgres
+  # reporting healthy (`pg_isready`), it runs `python -m src.data.migrate`
+  # (the existing, already-exiting entrypoint -- src/data/migrate.py) and
+  # exits 0. api/worker/consumer/reaper all wait on
+  # `condition: service_completed_successfully` before starting. No
+  # `restart:` policy here on purpose (D-32) -- a one-shot that exits 0 must
+  # stay exited; a restart policy would loop it forever and
+  # `service_completed_successfully` would never settle. The existing
+  # run_migrations() calls in src/api/main.py and src/queue/worker.py are
+  # left in place -- with this service completing first they become
+  # idempotent no-ops (the ledger already records every filename), and
+  # leaving them keeps a bare `python -m src.queue.worker` outside compose
+  # working.
+  migrate:
+    build: .
+    command: python -m src.data.migrate
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   # Phase 4's FastAPI surface (API-01...API-10). Dev-only ADMIN_PASSWORD/
   # VIEWER_PASSWORD/JWT_SECRET below -- same accepted risk as postgres/redis
@@ -138,11 +190,14 @@ services:
   # hardening landed: every credential plus DATABASE_URL/WEBHOOK_URL/REPLAY
   # now resolve through `${VAR:-default}` (D-11) and `.env.example` ships
   # labeled demo defaults so a clean `docker compose up` yields a working
-  # login in ~60s (D-02); `restart: unless-stopped` (D-32). The `ports:`
-  # publication is removed entirely (D-09) -- the API is now
+  # login in ~60s (D-02); `restart: unless-stopped` (D-32); startup now
+  # waits on the one-shot `migrate` service plus postgres/redis health
+  # (D-28); and its own `healthcheck:` below (`/healthz`, which checks db +
+  # redis, D-33) is what gates `frontend` below, so a reviewer landing
+  # mid-boot never sees an nginx 502 as their first impression. The
+  # `ports:` publication is removed entirely (D-09) -- the API is now
   # container-internal only, reachable exclusively through nginx's `/api`
-  # proxy on the front-door port. Healthcheck-gated startup ordering
-  # (D-28/D-33) lands in the next plan task.
+  # proxy on the front-door port.
   api:
     build: .
     command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
@@ -161,9 +216,25 @@ services:
       # browser call, so this now defaults back to empty (D-11) and is
       # opt-in via the env var only when needed.
       CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/healthz', timeout=3).status == 200 else 1)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # 05-05-PLAN.md (D-28): the multi-stage Node-build -> nginx container that
@@ -174,15 +245,17 @@ services:
   # index.html and the dashboard cannot log in (UAT G-05-1). This phase's
   # hardening landed: the published host port now resolves through
   # `${FRONTEND_PORT:-8080}` (D-11, container-internal 4173 unchanged --
-  # nginx.conf's `listen 4173` is untouched) and `restart: unless-stopped`
-  # (D-32). Health-gating on api's own healthcheck (D-33) lands in the
-  # next plan task.
+  # nginx.conf's `listen 4173` is untouched), `restart: unless-stopped`
+  # (D-32), and startup now waits on api reporting healthy rather than
+  # merely started (D-33), so a reviewer landing mid-boot never sees an
+  # nginx 502.
   frontend:
     build: ./frontend
     ports:
       - "${FRONTEND_PORT:-8080}:4173"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
