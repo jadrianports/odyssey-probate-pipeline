@@ -1,0 +1,144 @@
+# odyssey-probate-pipeline
+
+[![CI](https://github.com/jadrianports/odyssey-probate-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/jadrianports/odyssey-probate-pipeline/actions/workflows/ci.yml)
+
+A containerized, queue-driven ETL service that discovers probate cases from a county Odyssey portal, enriches them from a property-appraisal API, stores them in Postgres, and exports a CRM-ready CSV.
+
+## Benchmark
+
+| Engine | Median Wall Clock | ms/case | Image Size | Peak RSS |
+|---|---|---|---|---|
+| httpx | 2.75s | 250 ms | 71.56 MB | 35.77 MB |
+| playwright | 2.96s | 269 ms | 550.82 MB | not measured — Playwright cannot run under fixture replay (the source factory rejects `engine="playwright"` combined with a replay transport, D-09) and this environment has no US/VPN egress to sample it live |
+
+Wall-clock and ms/case figures are quoted, unchanged, from the committed live-portal run [`benchmarks/20260717T163207Z-live.md`](benchmarks/20260717T163207Z-live.md) (11 pinned CaseIDs, 8 workers, run once on 2026-07-17). Image size and peak RSS are quoted from [`benchmarks/FOOTPRINT.md`](benchmarks/FOOTPRINT.md), with each figure's exact producing command recorded there.
+
+**What this table does and does not show.** The wall-clock delta between the two engines is small — 1.1x, not the headline. The real claim this project makes is about *footprint*, not speed: removing the browser dependency shrinks the shipped image by 7.7x and its peak memory by a proportional margin. The live wall-clock comparison was run once, on a specific date, on a specific machine — it is not re-run on demand (see the Methodology section below for why).
+
+## Quickstart
+
+```bash
+git clone https://github.com/jadrianports/odyssey-probate-pipeline.git
+cd odyssey-probate-pipeline
+docker compose up -d --build --wait
+```
+
+Open **http://localhost:8080**. No `.env` file, no VPN, and no portal access are required — the stack runs in fixture-replay mode by default (`REPLAY=true`), so the dashboard is already populated with two completed runs by the time you look at it.
+
+Log in with either demo account (both declared in [`.env.example`](.env.example)):
+
+- **`admin` / `admin`** — can submit a new scrape and requeue a failed item.
+- **`viewer` / `viewer`** — read-only. **Try logging in as this account too** — every admin-only control (submit, requeue) is disabled for it, and that role separation is real backend work (JWT + RBAC) that is otherwise easy to miss just by looking at the admin view.
+
+To reset to a completely empty stack (including the Postgres volume, so the boot seeder runs again from scratch):
+
+```bash
+docker compose down -v
+```
+
+Measured on this project's own dev machine (Windows 11, 12 logical processors, ~15.3 GiB RAM; full spec and caveats in [`benchmarks/FOOTPRINT.md`](benchmarks/FOOTPRINT.md)): the full stack reported healthy in **~31s** on a rebuild-from-clean-images run, and **~22s** on a subsequent `up`. These are evidence, not a promise — a genuinely first-ever pull on a stranger's machine will pay real registry and install time this measurement's warm build cache did not capture.
+
+## Provenance
+
+This rebuilds a working single-file production scraper originally written for a real client whose CRM CSV output format must still be honored byte for byte. That constraint is not self-imposed: the golden-file parity test and the normalized-schema fix below both exist because a real downstream consumer already depends on this exact CSV shape.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Browser["Reviewer's browser"] -->|":8080"| Nginx["nginx (front door)"]
+    Nginx -->|"static bundle"| Browser
+    Nginx -->|"/api/*"| API["FastAPI"]
+    API -->|"SSE progress"| Browser
+    API -->|"CSV export (GET /cases.csv)"| Browser
+    API -->|"XADD jobs:discover"| RedisQ[("Redis Streams: jobs:discover")]
+    RedisQ -->|"XREADGROUP"| Consumer["consumer (discoverer)"]
+    Consumer -->|"seeds work_items"| Postgres[("Postgres")]
+    RedisQ -->|"token bucket + dedup set"| Workers["worker pool (ThreadPoolExecutor)"]
+    Workers -->|"FOR UPDATE SKIP LOCKED claim"| Postgres
+    Workers -->|"upsert cases + parties"| Postgres
+    Postgres --> MV[["crm_export materialized view"]]
+    MV -->|"REFRESH CONCURRENTLY at job completion"| API
+    Workers -->|"XADD webhooks:deliver"| RedisH[("Redis Streams: webhooks:deliver")]
+    RedisH -->|"XREADGROUP"| WebhookConsumer["API webhook consumer"]
+    WebhookConsumer -->|"POST"| N8N["n8n (WEBHOOK_URL, optional)"]
+```
+
+A few of the deliberate engineering choices a reviewer will look for: raw SQL over a hand-rolled `psycopg_pool` connection pool, no ORM anywhere; a Redis **Stream** with a Pending Entries List (not a plain list) so a crashed worker never silently loses an in-flight item; a Lua-scripted token bucket (not a two-command `INCR`/`EXPIRE` counter) for the rate limiter, so a crash mid-update can never leave it permanently stuck; and one `httpx` session per worker thread, because the portal holds a per-session writer lock that measured exactly 1.0x speedup when threads shared one session.
+
+## How the demo works, and what it is replaying
+
+The offline demo replays committed, scrubbed fixtures over a fixed date range (`06/01/2026`–`06/30/2026`, the range [`/healthz`](src/api/health.py) also reports back). That yields two runs and roughly **10 cases total** — the offline ceiling, not a representative sample. A live run against the real portal returns far more from a single page: this project's own pre-build reconnaissance against the live portal measured **200 case rows, 138 of them probate, from one search page, in 3.87 seconds**, before any browser-free code was written. No additional fixtures were synthesized to make the offline demo's case count look bigger — doing so would add PII surface and repository weight for a purely cosmetic benefit.
+
+Run history labels replayed runs distinctly from live fetches — every run seeded by this demo records its engine as `httpx-replay`, never a bare `httpx`, so the sub-second durations you see in the dashboard are honestly fixture reads, not portal fetches, and cannot be mistaken for a live-engine timing.
+
+## Running the browser profile
+
+The default `docker compose up` never builds or starts a Playwright container — the lean image never pays for a browser it doesn't use. To build and run the browser-based control group that produced this README's `playwright` benchmark row:
+
+```bash
+docker compose --profile playwright up playwright-bench
+```
+
+This builds `Dockerfile.playwright` (the same base image plus the `dev` extra and a Chromium install) and runs the offline-safe replay leg by default. Activating the profile is the only way this image is ever built; it is excluded from a bare `up` by `profiles: [playwright]` in `docker-compose.yml`.
+
+## n8n interop
+
+A committed, importable n8n workflow lives at [`n8n/odyssey-completion-webhook.json`](n8n/odyssey-completion-webhook.json). To wire it up:
+
+1. In n8n, **Import from File** and select `n8n/odyssey-completion-webhook.json`.
+2. Copy the imported **Webhook** node's Production URL.
+3. Set `WEBHOOK_URL` to that URL (in `.env` or the environment) and restart the `api` service — `docker compose up -d api` — so the webhook consumer picks up the new destination.
+4. Submit a job (as `admin`, from the dashboard or `POST /api/jobs`) and let it finish.
+5. In n8n, open the workflow's execution log and confirm the posted body populated `job_id`, `status`, `engine`, `duration`, `counts`, and `reported_vs_collected`.
+
+Two things worth knowing before you look at the imported canvas: the workflow **imports deactivated** on purpose (n8n's own import behavior, left as-is rather than force-activated), and the delivered payload arrives **flat and fully stringified** — `counts` and `reported_vs_collected` are strings, not nested objects, because the producer (`src/realtime/publisher.py::xadd_webhook_event`) stringifies every field before it reaches the Redis Stream that `src/webhook/consumer.py` reads from. `WEBHOOK_URL` unset is a documented, logged no-op — nothing breaks without it.
+
+**No n8n service runs in this compose stack, on purpose.** The payload contract and its single configuration point (`WEBHOOK_URL`) are already fixed and proven by the workflow file's own schema test; running a whole extra service to demonstrate one HTTP POST would be exactly the drag-and-drop-shaped engineering this project is trying not to do.
+
+## Development and tests
+
+Full gate (what CI runs):
+
+```bash
+pytest tests/ -q -m "not live and not timing_sensitive"
+```
+
+Infra-free quick subset (no Postgres or Redis required):
+
+```bash
+pytest tests/ -q -m "not live and not timing_sensitive and not requires_postgres and not requires_redis"
+```
+
+The suite provisions its own Postgres database (`odyssey_test`, not the demo stack's `odyssey` database) and its own Redis logical database (`redis://localhost:6380/15`, not `/0`), so running `pytest` never disturbs a running demo stack's seeded jobs or cases. One benchmark test (`tests/test_session_bench.py`'s speedup-floor assertion) is registered `timing_sensitive` and deselected in CI, because a shared CI runner is a loaded machine and that test has repeatedly measured below its own floor under load — it is not weakened; it still reliably clears its 2.0x floor at 2.6–2.8x on a quiet machine, and the untuned, unmodified failing result is the one committed to this repository's own benchmark record (see Methodology below).
+
+## Data & privacy
+
+The anonymizer (`src/anonymize/anonymizer.py`) scrubs, for every committed fixture: **party names, street addresses, attorney names, attorney phone numbers, dates of death, and dates of birth.** It deliberately retains: **case numbers, case identifiers (CaseIDs), filing dates, case types, and case statuses** — these carry no personal detail and the parser's own tests need real ones.
+
+Stated plainly, because the code's own docstring instructs this document to say so rather than imply a stronger guarantee: retaining case numbers and CaseIDs means the committed fixtures are **linkable back to real, public probate court cases** by anyone with portal access who looks up the retained identifier. This is a "don't republish PII" measure, not an "unlinkable" one — the fixtures are shape-preserving and de-identified, not anonymous.
+
+Real scraped data — the kind that would include the fields above unscrubbed — lives only in a local Postgres instance and is never committed to this repository.
+
+The PII scanner (`src/anonymize/ci_scan.py`) runs as the first, blocking step in CI: a leaking commit's otherwise-green tests can never mask a PII leak, because nothing downstream runs until this step passes. This scanner is treated as fallible, not authoritative — it has already produced one genuine false negative (a search-results-page caption it didn't yet walk), which was found and closed — so its gate stays hard rather than being trusted blindly.
+
+## Methodology note
+
+One committed benchmark measures below its own declared floor, and this section names it directly rather than omitting it. The official, CLI-default session-topology run (`benchmarks/20260720T091751Z-session-topology.md`, 8 workers, 11 items, the tool's own default 0.05s serialization delay) measured a **1.56x speedup against a declared 2.0x pass floor — a fail**, and it is committed exactly as produced.
+
+The cause, as measured rather than guessed: this specific work-set size (11 items across 8 workers) dilutes a small, real serialization signal (0.05s per request) against comparable real Postgres and HTML-parsing overhead that both the shared and independent arms pay equally. A delay sweep run as a diagnostic (not committed as an alternative headline number) shows the underlying mechanism scales monotonically as the delay grows: 0.15s → 2.84x, 0.30s → 3.53x. Re-running the official benchmark with a longer delay to obtain a passing number was **prohibited by this project's own rules and was not done** — the artifact above stands as originally produced.
+
+The point of stating this here is that a reviewer who independently finds the 1.56x number in `benchmarks/` finds it already disclosed and explained, not discovered.
+
+## Deliberately Not Included
+
+| Omission | Reason |
+|---|---|
+| An LLM / AI enrichment tier | Not present in the original script; bolting one on here would read as résumé-stuffing, not solving a real problem |
+| Celery | Raw Redis Streams already show the queue mechanics — consumer groups, a Pending Entries List, `XAUTOCLAIM` recovery — that are the actual point of this demo |
+| Kubernetes / Kafka | Absurd at this project's real scale of roughly 138 probate cases per county per run |
+| An ORM | The target role explicitly screens for "no ORM crutches"; raw SQL over a hand-rolled pool is the point, not a gap |
+| A Grafana dashboard | `/metrics` already exposes Prometheus counters; shipping a second service to draw one chart nobody asked for is the opposite of pragmatic |
+| Coverage beyond one county | One source (Odyssey) proven well beats two sources done shallowly |
+
+Where this genuinely falls short, in plain words: the session-topology benchmark above measured below its own declared floor and was not fixed by re-tuning. The **live** session-topology benchmark arm (the one that would measure the real portal's per-session lock directly, rather than a modeled reproduction of it) was never executed in any environment this project has run in, because none of them has US/VPN egress to the portal. Completion webhooks are delivered **unsigned** — no HMAC — a deferred v2 item, not a v1 decision made for the reader's benefit. And one benchmark-table cell above, Playwright's peak RSS, is recorded not-measured in `benchmarks/FOOTPRINT.md` for the two reasons stated there: the source factory rejects `engine="playwright"` combined with a replay transport by design, and this environment has no portal egress to measure it live either.
