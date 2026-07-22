@@ -1,0 +1,47 @@
+{
+  "leg": "replay",
+  "run_date": "20260722T104201Z",
+  "case_ids": [
+    "2876734",
+    "2876791",
+    "2876825",
+    "2876993",
+    "2877478",
+    "2877171",
+    "2877182",
+    "2877445",
+    "2877458",
+    "2877533",
+    "2836386"
+  ],
+  "workers": 8,
+  "throttle_rate_per_sec": 4.0,
+  "throttle_burst": 4,
+  "engine_versions": {
+    "python": "3.12.10",
+    "httpx": "0.28.1"
+  },
+  "engines": [
+    {
+      "engine": "httpx",
+      "workers": 8,
+      "case_count": 11,
+      "warmup_duration_s": 3.742720999987796,
+      "run_durations_s": [
+        2.7385028999997303,
+        2.7534159999340773,
+        2.752233300008811,
+        2.753280400065705
+      ],
+      "median_s": 2.752756850037258,
+      "min_s": 2.7385028999997303,
+      "max_s": 2.7534159999340773,
+      "ms_per_case": 250.25062273065984,
+      "peak_rss_mb": {
+        "measured": false,
+        "reason": "peak RSS not measured: 'resource' module unavailable on this platform (win32) and psutil is not installed"
+      },
+      "image_size_mb": 71.56245994567871
+    }
+  ]
+}
