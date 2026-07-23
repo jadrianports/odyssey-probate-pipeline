@@ -99,14 +99,23 @@ export function useJobEvents(jobId: number) {
         // fall back to the general bearer in ?token= -- that would
         // silently reopen the exact exposure this phase closes. Surface
         // it through the existing WR-02 ceiling instead.
+        //
+        // CR-01 (07-REVIEW.md): no EventSource exists in this branch, so
+        // source.onerror can never fire to drive the next attempt --
+        // without an explicit connect() recursion here (mirroring the
+        // onerror handler below), a single transient /sse-token failure
+        // would stall the stream forever with reconnecting=true and
+        // giveUp never reached. Route through the SAME ceiling+recursion
+        // the onerror path uses, not a parallel/unbounded loop.
         if (cancelled) return;
         consecutiveErrorsRef.current += 1;
         if (consecutiveErrorsRef.current >= MAX_CONSECUTIVE_ERRORS) {
           setReconnecting(false);
           setGiveUp(true);
-        } else {
-          setReconnecting(true);
+          return;
         }
+        setReconnecting(true);
+        void connect();
         return;
       }
 

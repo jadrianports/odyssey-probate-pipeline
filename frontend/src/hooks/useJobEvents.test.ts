@@ -343,14 +343,18 @@ describe("useJobEvents", () => {
     expect(MockEventSource.instances[2].closed).toBe(false);
   });
 
-  it("on mint failure: opens no EventSource carrying the general bearer and surfaces via reconnecting/giveUp, never falling back to the general bearer (mint-failure prohibition)", async () => {
+  it("on mint failure: opens no EventSource carrying the general bearer and never falls back to the general bearer (mint-failure prohibition)", async () => {
     mockMintSseTicket.mockRejectedValueOnce(new Error("mint 401"));
     const generalToken = makeToken(Math.floor(Date.now() / 1000) + 3600);
     sessionStorage.setItem("token", generalToken);
 
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
 
-    await waitFor(() => expect(result.current.reconnecting).toBe(true));
+    // CR-01 (07-REVIEW.md): the rejected mint retries through the same
+    // ceiling+recursion the onerror path uses, so a single transient
+    // failure recovers on its own -- an EventSource eventually opens
+    // rather than the stream stalling forever at reconnecting=true.
+    await waitForInstanceCount(1);
 
     // No instance was ever constructed with the general bearer in its URL
     // -- either zero instances exist, or none carry the general token.
@@ -359,5 +363,44 @@ describe("useJobEvents", () => {
       expect(instance.url).not.toContain(encodeURIComponent(generalToken));
     }
     expect(result.current.giveUp).toBe(false);
+  });
+
+  // CR-01 (07-REVIEW.md): the mintSseTicket()-catch branch inside connect()
+  // previously returned without ever scheduling another attempt -- no
+  // EventSource existed yet, so source.onerror could never fire to drive
+  // recovery either, permanently stalling the feed after one transient
+  // /sse-token failure. These two tests prove the fixed behavior: a
+  // transient mint failure recovers, and persistent mint failures still
+  // reach the SAME giveUp ceiling onerror failures do.
+  it("CR-01: a transient mint failure retries and recovers once mintSseTicket succeeds again", async () => {
+    mockMintSseTicket.mockRejectedValueOnce(new Error("mint 401 transient"));
+    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+
+    // The retry (mirroring onerror's void connect()) re-mints -- this
+    // time the default mocked resolution wins -- and opens a fresh
+    // EventSource, proving an actual retry happened, not merely that the
+    // failure state was recorded.
+    await waitForInstanceCount(1);
+
+    expect(result.current.giveUp).toBe(false);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
+  });
+
+  it("CR-01: persistent mint failures reach giveUp after MAX_CONSECUTIVE_ERRORS, exercising the mint-failure path of the shared ceiling (not just onerror)", async () => {
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS; i++) {
+      mockMintSseTicket.mockRejectedValueOnce(new Error(`mint 401 persistent #${i}`));
+    }
+    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+
+    await waitFor(() => expect(result.current.giveUp).toBe(true));
+
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(MAX_CONSECUTIVE_ERRORS);
+    // A mint that never once succeeds must never open an EventSource.
+    expect(MockEventSource.instances).toHaveLength(0);
+    expect(result.current.reconnecting).toBe(false);
   });
 });
