@@ -137,6 +137,7 @@ def test_env_example_contains_no_freshly_generated_secret():
         "dev-only-demo-secret-change-me",
         "true",
         "8",
+        "60",
         "5433",
         "6380",
         "8080",
