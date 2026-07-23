@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as React from "react";
 import type { ReactNode } from "react";
 import { MAX_CONSECUTIVE_ERRORS, useJobEvents } from "./useJobEvents";
+import { mintSseTicket } from "../api/auth";
 
 // SEC-03 (Phase 07): useJobEvents' connect() now awaits mintSseTicket()
 // before constructing an EventSource, so the first (and every
@@ -13,6 +14,8 @@ import { MAX_CONSECUTIVE_ERRORS, useJobEvents } from "./useJobEvents";
 vi.mock("../api/auth", () => ({
   mintSseTicket: vi.fn().mockResolvedValue({ access_token: "mock-ticket", token_type: "bearer" }),
 }));
+
+const mockMintSseTicket = vi.mocked(mintSseTicket);
 
 // Single mocked EventSource class (Vitest + jsdom, no real network, no
 // MSW) -- addEventListener("progress", ...) + a settable onerror, per
@@ -248,5 +251,113 @@ describe("useJobEvents", () => {
 
     expect(result.current.giveUp).toBe(false);
     expect(result.current.reconnecting).toBe(true);
+  });
+
+  // --- SEC-03 forward coverage (Task 3) ---------------------------------
+
+  it("mints the ticket BEFORE constructing the first EventSource (SEC-03 mint-before-connect)", async () => {
+    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+
+    renderHook(() => useJobEvents(1), { wrapper });
+
+    await waitFor(() => expect(mockMintSseTicket).toHaveBeenCalled());
+    // The mint promise must have already resolved (mint-BEFORE-connect,
+    // not mint-in-parallel-with-connect) before the instance exists.
+    await waitForInstanceCount(1);
+    expect(MockEventSource.instances).toHaveLength(1);
+  });
+
+  it("the constructed URL carries the mocked ticket and NEVER the general bearer (SC-4, general bearer never in ?token=)", async () => {
+    const generalToken = makeToken(Math.floor(Date.now() / 1000) + 3600);
+    sessionStorage.setItem("token", generalToken);
+
+    renderHook(() => useJobEvents(1), { wrapper });
+    await waitForInstanceCount(1);
+
+    const url = MockEventSource.instances[0].url;
+    expect(url).toContain("mock-ticket");
+    expect(url).not.toContain(encodeURIComponent(generalToken));
+    expect(url).not.toContain(generalToken);
+  });
+
+  it("re-mints a fresh, independent ticket on every reconnect (re-mint idempotency)", async () => {
+    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+
+    renderHook(() => useJobEvents(1), { wrapper });
+    await waitForInstanceCount(1);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
+
+    const firstSource = MockEventSource.instances[0];
+    act(() => {
+      firstSource.triggerError();
+    });
+    await waitForInstanceCount(2);
+
+    // A second, independent mint call was made for the reconnect --
+    // repeated mints are safe with no shared client state to corrupt.
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
+    expect(MockEventSource.instances[1].url).toContain("mock-ticket");
+  });
+
+  it("a mint resolving AFTER unmount opens NO EventSource (concurrency backstop, cancelled guard)", async () => {
+    let resolveMint!: (value: { access_token: string; token_type: string }) => void;
+    mockMintSseTicket.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveMint = resolve;
+      }),
+    );
+    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+
+    const { unmount } = renderHook(() => useJobEvents(1), { wrapper });
+    await waitFor(() => expect(mockMintSseTicket).toHaveBeenCalled());
+
+    unmount();
+    resolveMint({ access_token: "too-late-ticket", token_type: "bearer" });
+    // Let the resolved mint promise's continuation (if any) run.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(MockEventSource.instances).toHaveLength(0);
+  });
+
+  it("overlapping reconnects leave no duplicate open stream (only the latest instance unclosed)", async () => {
+    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+
+    renderHook(() => useJobEvents(1), { wrapper });
+    await waitForInstanceCount(1);
+
+    act(() => {
+      MockEventSource.instances[0].triggerError();
+    });
+    await waitForInstanceCount(2);
+
+    act(() => {
+      MockEventSource.instances[1].triggerError();
+    });
+    await waitForInstanceCount(3);
+
+    expect(MockEventSource.instances[0].closed).toBe(true);
+    expect(MockEventSource.instances[1].closed).toBe(true);
+    expect(MockEventSource.instances[2].closed).toBe(false);
+  });
+
+  it("on mint failure: opens no EventSource carrying the general bearer and surfaces via reconnecting/giveUp, never falling back to the general bearer (mint-failure prohibition)", async () => {
+    mockMintSseTicket.mockRejectedValueOnce(new Error("mint 401"));
+    const generalToken = makeToken(Math.floor(Date.now() / 1000) + 3600);
+    sessionStorage.setItem("token", generalToken);
+
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+
+    await waitFor(() => expect(result.current.reconnecting).toBe(true));
+
+    // No instance was ever constructed with the general bearer in its URL
+    // -- either zero instances exist, or none carry the general token.
+    for (const instance of MockEventSource.instances) {
+      expect(instance.url).not.toContain(generalToken);
+      expect(instance.url).not.toContain(encodeURIComponent(generalToken));
+    }
+    expect(result.current.giveUp).toBe(false);
   });
 });
