@@ -179,7 +179,9 @@ def test_sse_snapshot_on_connect_for_already_terminal_job(api_client, db, pg_poo
     job_id = _seed_job(db)
     _seed_work_item(db, job_id, "B1", status="done")
     _seed_work_item(db, job_id, "B2", status="failed")
-    token = _viewer_token()
+    # Phase 07 (SEC-02): the stream route now accepts only an sse-scoped
+    # ticket, not a general bearer -- _viewer_token() would 401 here.
+    token = _sse_ticket()
 
     response = api_client.get(f"/jobs/{job_id}/events", params={"token": token})
 
