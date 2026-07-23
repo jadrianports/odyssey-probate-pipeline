@@ -159,7 +159,10 @@ describe("useJobEvents", () => {
     expect(firstSource.closed).toBe(true);
     await waitForInstanceCount(2);
 
-    expect(result.current.reconnecting).toBe(true);
+    // WR-01 (07-REVIEW.md): reconnecting is cleared as soon as the new
+    // EventSource is constructed -- it no longer waits for the next
+    // "progress" event to report the stream healthy again.
+    expect(result.current.reconnecting).toBe(false);
     expect(assignSpy).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("token")).not.toBeNull();
   });
@@ -250,7 +253,9 @@ describe("useJobEvents", () => {
     await waitForInstanceCount(countBeforeLastError + 1);
 
     expect(result.current.giveUp).toBe(false);
-    expect(result.current.reconnecting).toBe(true);
+    // WR-01: the fresh reconnect's EventSource construction clears
+    // reconnecting immediately, same as the other onerror-recovery case.
+    expect(result.current.reconnecting).toBe(false);
   });
 
   // --- SEC-03 forward coverage (Task 3) ---------------------------------

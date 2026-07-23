@@ -130,6 +130,13 @@ export function useJobEvents(jobId: number) {
       source = new EventSource(
         `/api/jobs/${jobId}/events?token=${encodeURIComponent(ticket)}`,
       );
+      // WR-01 (07-REVIEW.md): clear reconnecting as soon as the new
+      // EventSource is open, rather than waiting for the next "progress"
+      // event -- an idle-but-healthy stream (no fresh progress yet)
+      // would otherwise keep showing "reconnecting..." after it has
+      // already recovered. The progress listener below still clears it
+      // too, so this is a no-op on subsequent live events.
+      setReconnecting(false);
 
       source.addEventListener("progress", (event) => {
         consecutiveErrorsRef.current = 0; // WR-02: a live message resets the ceiling.
