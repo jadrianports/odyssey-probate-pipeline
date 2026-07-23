@@ -23,7 +23,7 @@ cd odyssey-probate-pipeline
 docker compose up -d --build --wait
 ```
 
-Open **http://localhost:8080**. No `.env` file, no VPN, and no portal access are required — the stack runs in fixture-replay mode by default (`REPLAY=true`), so the dashboard is already populated with two completed runs by the time you look at it.
+Open **http://localhost:8080**. No `.env` file, no VPN, and no portal access are required — the stack runs in fixture-replay mode by default (`REPLAY=true`), so the **Runs** tab is already populated with two completed runs by the time you look at it. (The Dashboard landing page shows *live* progress only — it reads "No runs yet" until you start a scrape of your own; the two seeded runs live under **Runs**.)
 
 Log in with either demo account (both declared in [`.env.example`](.env.example)):
 
@@ -87,10 +87,11 @@ This builds `Dockerfile.playwright` (the same base image plus the `dev` extra an
 A committed, importable n8n workflow lives at [`n8n/odyssey-completion-webhook.json`](n8n/odyssey-completion-webhook.json). To wire it up:
 
 1. In n8n, **Import from File** and select `n8n/odyssey-completion-webhook.json`.
-2. Copy the imported **Webhook** node's Production URL.
-3. Set `WEBHOOK_URL` to that URL (in `.env` or the environment) and restart the `api` service — `docker compose up -d api` — so the webhook consumer picks up the new destination.
-4. Submit a job (as `admin`, from the dashboard or `POST /api/jobs`) and let it finish.
-5. In n8n, open the workflow's execution log and confirm the posted body populated `job_id`, `status`, `engine`, `duration`, `counts`, and `reported_vs_collected`.
+2. **Publish the workflow** (in older n8n versions this is the **Active** toggle). It imports deactivated on purpose (see below), and a deactivated workflow's Production URL returns a 404 — so this step is required before the Webhook node will accept a delivery.
+3. Copy the **Webhook** node's Production URL (e.g. `http://localhost:5678/webhook/odyssey-job-completion`).
+4. Set `WEBHOOK_URL` to that URL (in `.env` or the environment) and restart the `api` service — `docker compose up -d api` — so the webhook consumer picks up the new destination. **If n8n runs on your host while this stack runs in Docker, the `api` container cannot reach `localhost:5678` — inside the container `localhost` is the container itself. Use `host.docker.internal` instead:** `WEBHOOK_URL=http://host.docker.internal:5678/webhook/odyssey-job-completion` (this name resolves automatically on Docker Desktop for Mac/Windows; on native Linux add `host.docker.internal:host-gateway` to the `api` service's `extra_hosts`).
+5. Submit a job (as `admin`, from the dashboard or `POST /api/jobs`) and let it finish.
+6. In n8n, open the workflow's execution log and confirm the posted body populated `job_id`, `status`, `engine`, `duration`, `counts`, and `reported_vs_collected`.
 
 Two things worth knowing before you look at the imported canvas: the workflow **imports deactivated** on purpose (n8n's own import behavior, left as-is rather than force-activated), and the delivered payload arrives **flat and fully stringified** — `counts` and `reported_vs_collected` are strings, not nested objects, because the producer (`src/realtime/publisher.py::xadd_webhook_event`) stringifies every field before it reaches the Redis Stream that `src/webhook/consumer.py` reads from. `WEBHOOK_URL` unset is a documented, logged no-op — nothing breaks without it.
 
