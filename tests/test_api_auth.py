@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 import jwt
 import pytest
 
-from src.api.deps import JWT_ALGORITHM, JWT_SECRET, decode_access_token, require_role
+from src.api.deps import JWT_ALGORITHM, JWT_SECRET, SSE_SCOPE, decode_access_token, require_role
 
 pytestmark = pytest.mark.requires_postgres
 
@@ -24,6 +24,16 @@ def _make_token(sub: str, role: str, *, expires_delta: timedelta) -> str:
     payload = {
         "sub": sub,
         "role": role,
+        "exp": datetime.now(timezone.utc) + expires_delta,
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def _make_sse_ticket(sub: str, role: str, *, expires_delta: timedelta) -> str:
+    payload = {
+        "sub": sub,
+        "role": role,
+        "scope": SSE_SCOPE,
         "exp": datetime.now(timezone.utc) + expires_delta,
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
@@ -44,6 +54,19 @@ def test_decode_access_token_accepts_valid_token():
     claims = decode_access_token(token)
 
     assert claims == {"sub": "admin", "role": "admin"}
+
+
+def test_ticket_rejected_as_bearer():
+    """SEC-02's symmetric direction (T-07-02, RESEARCH Pitfall 3): a minted
+    `sse`-scoped ticket must not work as a general bearer -- `required_scope`
+    defaults to `None`, which rejects any token carrying `scope=="sse"`.
+    """
+    ticket = _make_sse_ticket("admin", "admin", expires_delta=timedelta(seconds=60))
+
+    with pytest.raises(Exception) as exc_info:
+        decode_access_token(ticket)
+
+    assert exc_info.value.status_code == 401
 
 
 def test_decode_access_token_rejects_wrong_signing_key():
