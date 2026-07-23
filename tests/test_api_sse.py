@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 import jwt
 import pytest
 
-from src.api.deps import JWT_ALGORITHM, JWT_SECRET
+from src.api.deps import JWT_ALGORITHM, JWT_SECRET, SSE_SCOPE
 from src.api.sse import _job_progress_events
 from src.queue.finalize import count_by_status
 from src.realtime.publisher import publish_progress
@@ -65,6 +65,16 @@ def _viewer_token() -> str:
         "sub": "viewer",
         "role": "viewer",
         "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def _sse_ticket(*, expires_delta: timedelta = timedelta(seconds=60)) -> str:
+    payload = {
+        "sub": "viewer",
+        "role": "viewer",
+        "scope": SSE_SCOPE,
+        "exp": datetime.now(timezone.utc) + expires_delta,
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
@@ -268,3 +278,40 @@ def test_sse_rejects_missing_or_bad_token(api_client, db):
 
     bad = api_client.get(f"/jobs/{job_id}/events", params={"token": "not-a-real-token"})
     assert bad.status_code == 401
+
+
+def test_sse_rejects_general_bearer(api_client, db):
+    """SEC-02: a general/scope-less bearer can no longer open the stream --
+    only a valid `sse`-scoped ticket may (T-07-03)."""
+    job_id = _seed_job(db)
+
+    response = api_client.get(f"/jobs/{job_id}/events", params={"token": _viewer_token()})
+
+    assert response.status_code == 401
+
+
+def test_sse_accepts_sse_ticket(api_client, db, pg_pool):
+    """SEC-02: a valid, unexpired `sse`-scoped ticket is accepted (200 +
+    snapshot), mirroring test_sse_snapshot_on_connect_for_already_terminal_job's
+    read pattern."""
+    job_id = _seed_job(db)
+    _seed_work_item(db, job_id, "C1", status="done")
+
+    response = api_client.get(f"/jobs/{job_id}/events", params={"token": _sse_ticket()})
+
+    assert response.status_code == 200
+    lines_iter = iter(response.text.splitlines())
+    only_event = _read_event(lines_iter)
+    assert only_event == {**count_by_status(pg_pool, job_id), "terminal": True}
+
+
+def test_sse_expired_ticket(api_client, db):
+    """SEC-02/T-07-05: an expired `sse` ticket 401s -- the existing
+    ExpiredSignatureError -> credentials_exception mapping covers the new
+    scoped path too, never a 500."""
+    job_id = _seed_job(db)
+
+    expired = _sse_ticket(expires_delta=timedelta(seconds=-5))
+    response = api_client.get(f"/jobs/{job_id}/events", params={"token": expired})
+
+    assert response.status_code == 401
