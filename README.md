@@ -4,6 +4,8 @@
 
 A containerized, queue-driven ETL service that discovers probate cases from a county Odyssey portal, enriches them from a property-appraisal API, stores them in Postgres, and exports a CRM-ready CSV.
 
+![Odyssey operator dashboard: a fixture-replay scrape running, showing the live SSE progress bar and the honest replay-mode disclosure](assets/dashboard.png)
+
 ## Benchmark
 
 | Engine | Median Wall Clock | ms/case | Image Size | Peak RSS |
