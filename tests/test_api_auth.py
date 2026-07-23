@@ -132,6 +132,39 @@ def test_unknown_user_and_wrong_password_return_identical_401(api_client, seeded
     assert unknown_response.json()["detail"] == "Incorrect username or password"
 
 
+def test_sse_token_unauthenticated(api_client):
+    """SEC-01: an unauthenticated caller is refused (no header at all)."""
+    response = api_client.post("/sse-token")
+
+    assert response.status_code == 401
+
+
+def test_sse_token_issued(api_client, seeded_users):
+    """SEC-01: a header-authenticated caller mints a ~60s scope=="sse"
+    ticket, mirroring test_token_issued_for_valid_credentials's mint-then-
+    assert-decode shape."""
+    creds = seeded_users["admin"]
+    token = api_client.post(
+        "/token",
+        data={"username": creds["username"], "password": creds["password"]},
+    ).json()["access_token"]
+
+    response = api_client.post("/sse-token", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["token_type"] == "bearer"
+
+    decoded = jwt.decode(body["access_token"], JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    assert decoded["sub"] == "admin"
+    assert decoded["role"] == "admin"
+    assert decoded["scope"] == SSE_SCOPE
+    expires_in = datetime.fromtimestamp(decoded["exp"], tz=timezone.utc) - datetime.now(
+        timezone.utc
+    )
+    assert timedelta(seconds=0) < expires_in <= timedelta(seconds=65)
+
+
 @pytest.mark.requires_redis
 def test_viewer_refused_admin_succeeds_on_post_jobs(api_client, seeded_users, redis_client):
     """SC#3 end-to-end: a viewer-role token is refused (403) triggering a

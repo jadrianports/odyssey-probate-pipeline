@@ -205,6 +205,10 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
       REDIS_URL: redis://redis:6379/0
       JWT_SECRET: ${JWT_SECRET:-dev-only-demo-secret-change-me}
+      # 07-01-PLAN.md (SEC-01): ~60s scope=="sse" ticket TTL for POST
+      # /sse-token, minted only by this service (worker/consumer never mint
+      # tickets, so they don't need this var).
+      SSE_TICKET_EXPIRE_SECONDS: ${SSE_TICKET_EXPIRE_SECONDS:-60}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
       VIEWER_PASSWORD: ${VIEWER_PASSWORD:-viewer}
       WEBHOOK_URL: ${WEBHOOK_URL:-}
