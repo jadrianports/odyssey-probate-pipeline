@@ -1,9 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as React from "react";
 import type { ReactNode } from "react";
 import { MAX_CONSECUTIVE_ERRORS, useJobEvents } from "./useJobEvents";
+
+// SEC-03 (Phase 07): useJobEvents' connect() now awaits mintSseTicket()
+// before constructing an EventSource, so the first (and every
+// re-minted) instance appears only after this mock promise resolves --
+// mocked here rather than folded into MockEventSource, per
+// 07-PATTERNS.md.
+vi.mock("../api/auth", () => ({
+  mintSseTicket: vi.fn().mockResolvedValue({ access_token: "mock-ticket", token_type: "bearer" }),
+}));
 
 // Single mocked EventSource class (Vitest + jsdom, no real network, no
 // MSW) -- addEventListener("progress", ...) + a settable onerror, per
@@ -50,6 +59,13 @@ function wrapper({ children }: { children: ReactNode }) {
   return React.createElement(QueryClientProvider, { client: queryClient }, children);
 }
 
+// Awaits the mint-before-connect handshake (SEC-03): connect() is async,
+// so the Nth EventSource instance only exists once its mint promise has
+// resolved and the microtask queue has drained.
+async function waitForInstanceCount(count: number): Promise<void> {
+  await waitFor(() => expect(MockEventSource.instances).toHaveLength(count));
+}
+
 describe("useJobEvents", () => {
   beforeEach(() => {
     MockEventSource.instances = [];
@@ -60,11 +76,13 @@ describe("useJobEvents", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     sessionStorage.clear();
+    vi.clearAllMocks();
   });
 
-  it("renders a progress snapshot verbatim, and a second event replaces (never accumulates on) the first -- QUEUE-09", () => {
+  it("renders a progress snapshot verbatim, and a second event replaces (never accumulates on) the first -- QUEUE-09", async () => {
     sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await waitForInstanceCount(1);
     const source = MockEventSource.instances[0];
 
     act(() => {
@@ -90,9 +108,10 @@ describe("useJobEvents", () => {
     });
   });
 
-  it("closes the EventSource when a terminal snapshot arrives", () => {
+  it("closes the EventSource when a terminal snapshot arrives", async () => {
     sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
     renderHook(() => useJobEvents(1), { wrapper });
+    await waitForInstanceCount(1);
     const source = MockEventSource.instances[0];
 
     act(() => {
@@ -102,42 +121,50 @@ describe("useJobEvents", () => {
     expect(source.closed).toBe(true);
   });
 
-  it("on onerror with an expired token: closes, clears the token, and redirects (D-25 dead-token trap)", () => {
+  it("on connect() with an expired general token: redirects without opening any EventSource (D-25 dead-session gate)", async () => {
     sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) - 60));
     const assignSpy = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign: assignSpy });
 
     renderHook(() => useJobEvents(1), { wrapper });
-    const source = MockEventSource.instances[0];
-    act(() => {
-      source.triggerError();
-    });
 
-    expect(source.closed).toBe(true);
+    // SEC-03: the dead-session gate now runs at the TOP of connect(),
+    // BEFORE any mint/EventSource construction -- there is no onerror to
+    // trigger, and no instance is ever created.
+    await waitFor(() => expect(assignSpy).toHaveBeenCalledWith("/login?reason=expired"));
+
     expect(sessionStorage.getItem("token")).toBeNull();
-    expect(assignSpy).toHaveBeenCalledWith("/login?reason=expired");
+    expect(MockEventSource.instances).toHaveLength(0);
   });
 
-  it("on onerror with a live token: sets reconnecting and does not redirect (network blip, D-12 auto-reconnect)", () => {
+  it("on onerror with a live token: closes the stale source, re-mints, and opens a fresh EventSource (SEC-03 re-mint, replaces D-12 native auto-reconnect)", async () => {
     sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
     const assignSpy = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign: assignSpy });
 
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
-    const source = MockEventSource.instances[0];
+    await waitForInstanceCount(1);
+    const firstSource = MockEventSource.instances[0];
+
     act(() => {
-      source.triggerError();
+      firstSource.triggerError();
     });
+
+    // The old source is closed immediately (stops native auto-reconnect
+    // against the now-stale ticket URL) and a SECOND instance opens once
+    // the re-mint resolves.
+    expect(firstSource.closed).toBe(true);
+    await waitForInstanceCount(2);
 
     expect(result.current.reconnecting).toBe(true);
     expect(assignSpy).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("token")).not.toBeNull();
-    expect(source.closed).toBe(false);
   });
 
-  it("closes the source on unmount", () => {
+  it("closes the source on unmount", async () => {
     sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
     const { unmount } = renderHook(() => useJobEvents(1), { wrapper });
+    await waitForInstanceCount(1);
     const source = MockEventSource.instances[0];
 
     unmount();
@@ -145,53 +172,80 @@ describe("useJobEvents", () => {
     expect(source.closed).toBe(true);
   });
 
-  // WR-02 (05-REVIEW.md): a 401 NOT caused by expiry (rotated JWT_SECRET,
-  // revoked/tampered token) is indistinguishable from a network blip by exp
-  // alone -- without a ceiling, the browser's native EventSource
-  // auto-reconnect retries the same always-401 endpoint forever. A
-  // consecutive-error ceiling caps this instead of retrying indefinitely.
-  it("stops retrying after MAX_CONSECUTIVE_ERRORS consecutive onerror events with a live (non-expired) token", () => {
+  // WR-02 (05-REVIEW.md): a 401 NOT caused by session expiry (rotated
+  // JWT_SECRET, revoked/tampered token, or a persistent mint failure) is
+  // indistinguishable from a network blip -- without a ceiling, the
+  // app-driven re-mint+reconnect loop (SEC-03) would retry forever. A
+  // consecutive-error ceiling caps this instead.
+  it("stops retrying after MAX_CONSECUTIVE_ERRORS consecutive onerror events with a live (non-expired) token", async () => {
     sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
     const assignSpy = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign: assignSpy });
 
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
-    const source = MockEventSource.instances[0];
+    await waitForInstanceCount(1);
 
+    // Each onerror closes the current (latest) instance and, below the
+    // ceiling, re-mints a new one -- follow the successive instances.
     for (let i = 0; i < MAX_CONSECUTIVE_ERRORS; i++) {
+      const current = MockEventSource.instances[MockEventSource.instances.length - 1];
+      const expectedCountAfter =
+        i < MAX_CONSECUTIVE_ERRORS - 1
+          ? MockEventSource.instances.length + 1
+          : MockEventSource.instances.length; // the final error does not open a new instance
       act(() => {
-        source.triggerError();
+        current.triggerError();
       });
+      if (expectedCountAfter > MockEventSource.instances.length) {
+        await waitForInstanceCount(expectedCountAfter);
+      } else {
+        // Ceiling reached -- give any (absent) re-mint microtask a chance
+        // to NOT fire, then assert no new instance appeared.
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
     }
 
-    expect(source.closed).toBe(true);
+    const lastSource = MockEventSource.instances[MockEventSource.instances.length - 1];
+    expect(lastSource.closed).toBe(true);
     expect(result.current.giveUp).toBe(true);
-    // Never mistaken for the dead-token (expired) case -- no redirect, token
-    // untouched.
+    // Never mistaken for the dead-session (expired) case -- no redirect,
+    // token untouched.
     expect(assignSpy).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("token")).not.toBeNull();
   });
 
-  it("resets the consecutive-error counter when a progress event arrives between errors", () => {
+  it("resets the consecutive-error counter when a progress event arrives between errors", async () => {
     sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
-    const source = MockEventSource.instances[0];
+    await waitForInstanceCount(1);
 
+    // MAX_CONSECUTIVE_ERRORS - 1 errors, each below the ceiling: each one
+    // closes the current instance and re-mints a fresh one.
     for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      const current = MockEventSource.instances[MockEventSource.instances.length - 1];
       act(() => {
-        source.triggerError();
+        current.triggerError();
       });
+      await waitForInstanceCount(i + 2);
     }
+
+    // A live progress event on the CURRENT (latest) instance resets the
+    // ceiling before the last error.
+    const beforeReset = MockEventSource.instances[MockEventSource.instances.length - 1];
     act(() => {
-      source.emit("progress", { pending: 1, claimed: 0, done: 0, failed: 0, terminal: false });
-    });
-    // One more error alone must not trip the ceiling -- the progress event
-    // reset the consecutive count.
-    act(() => {
-      source.triggerError();
+      beforeReset.emit("progress", { pending: 1, claimed: 0, done: 0, failed: 0, terminal: false });
     });
 
-    expect(source.closed).toBe(false);
+    // One more error alone must not trip the ceiling -- the progress
+    // event reset the consecutive count, so a fresh reconnect opens.
+    const countBeforeLastError = MockEventSource.instances.length;
+    act(() => {
+      beforeReset.triggerError();
+    });
+    await waitForInstanceCount(countBeforeLastError + 1);
+
     expect(result.current.giveUp).toBe(false);
     expect(result.current.reconnecting).toBe(true);
   });
