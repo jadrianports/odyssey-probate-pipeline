@@ -6,7 +6,7 @@
         "httpMethod": "POST",
         "path": "odyssey-job-completion",
         "responseMode": "onReceived",
-        "options": {}
+        "options": { "rawBody": true }
       },
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
@@ -14,6 +14,18 @@
       "id": "b1a2c3d4-0001-4a2b-9c3d-000000000001",
       "name": "Webhook",
       "webhookId": "odyssey-job-completion"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\n\nconst rawBodyBuffer = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst rawBody = rawBodyBuffer.toString('utf8');\n\nconst header = $input.item.json.headers['x-odyssey-signature'];\nif (!header) throw new Error('missing X-Odyssey-Signature header');\n\nconst fields = Object.fromEntries(header.split(',').map((p) => p.split('=')));\nconst timestamp = parseInt(fields.t, 10);\nif (!fields.t || Number.isNaN(timestamp)) throw new Error('missing or malformed t= field');\n\nconst now = Math.floor(Date.now() / 1000);\nif (Math.abs(now - timestamp) > 300) throw new Error('stale timestamp (replay window exceeded)');\n\nconst secret = $env.WEBHOOK_SECRET || 'dev-only-webhook-secret-change-me';\nconst signedString = `${timestamp}.${rawBody}`;\nconst expected = crypto.createHmac('sha256', secret).update(signedString).digest('hex');\n\nconst candidates = header\n  .split(',')\n  .filter((p) => p.startsWith('v1='))\n  .map((p) => p.slice(3));\nif (candidates.length === 0) throw new Error('no v1= signature candidates present');\n\nconst matched = candidates.some(\n  (candidate) =>\n    candidate.length === expected.length &&\n    crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(candidate)),\n);\nif (!matched) throw new Error('signature verification failed');\n\nreturn [{ json: { ...$input.item.json, body: JSON.parse(rawBody) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-180, 0],
+      "id": "b1a2c3d4-0003-4a2b-9c3d-000000000003",
+      "name": "Verify Signature",
+      "notes": "Mirrors src/webhook/signing.py::verify (Plan 08-01) in JS: same t=<ts>,v1=<hex> header shape, same 300s replay window, same any-v1-match via crypto.timingSafeEqual. Requires the n8n service's NODE_FUNCTION_ALLOW_BUILTIN=crypto (Plan 08-05). Reads the raw body from the Webhook node's rawBody binary property (index 0, property 'data') -- enabling rawBody removes body from $json entirely, so this node re-attaches a parsed body key onto its output AFTER the HMAC check passes, so the downstream Surface Run Summary Set node's {{$json.body.*}} expressions keep resolving unchanged (D-20). Throws (fails closed) on a missing header, a missing/malformed t= field, a stale timestamp, a header with no v1= candidates, or a signature mismatch -- no candidate ever silently passes through unverified (D-17)."
     },
     {
       "parameters": {
@@ -40,12 +52,92 @@
       "id": "b1a2c3d4-0002-4a2b-9c3d-000000000002",
       "name": "Surface Run Summary",
       "notes": "The Odyssey pipeline stringifies every completion-event field before it reaches this webhook (xadd_webhook_event writes {k: str(v) for k, v in payload.items()} to a Redis Stream, and the consumer posts the Stream entry verbatim). counts and reported_vs_collected therefore arrive as flat strings, not nested objects -- do not add an expression that dereferences a sub-key of either field; it will evaluate to undefined against this producer."
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 6,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-300, 300],
+      "id": "b1a2c3d4-0004-4a2b-9c3d-000000000004",
+      "name": "Schedule Trigger",
+      "notes": "Daily at 06:00 (SCHD-01). Kept alongside the Webhook branch on one canvas (D-14). The workflow's own active:false (D-19) means this never fires until an operator deliberately activates it -- importing this file never auto-originates a POST /jobs against the VPN-gated county portal."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.API_BASE || 'http://api:8000' }}/token",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "username", "value": "={{ $env.ADMIN_USERNAME || 'admin' }}" },
+            { "name": "password", "value": "={{ $env.ADMIN_PASSWORD || 'admin' }}" }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-60, 300],
+      "id": "b1a2c3d4-0005-4a2b-9c3d-000000000005",
+      "name": "Mint Token",
+      "notes": "POST /token as application/x-www-form-urlencoded (D-15) -- this API's OAuth2PasswordRequestForm 422s on a JSON body, mirroring tools/demo_seed.py::authenticate's own client.post('/token', data={...}) call. $env.ADMIN_USERNAME/$env.ADMIN_PASSWORD fall back to the compose dev defaults admin/admin."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.API_BASE || 'http://api:8000' }}/jobs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $json.access_token }}" }]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "keypair",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "source", "value": "odyssey" },
+            {
+              "name": "date_from",
+              "value": "={{ $now.minus({ days: 7 }).toFormat('MM/dd/yyyy') }}"
+            },
+            { "name": "date_to", "value": "={{ $now.toFormat('MM/dd/yyyy') }}" },
+            { "name": "overlap_days", "value": 0 }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [180, 300],
+      "id": "b1a2c3d4-0006-4a2b-9c3d-000000000006",
+      "name": "Submit Job",
+      "notes": "POST /jobs with Bearer auth from Mint Token's access_token and this API's actual JobCreate contract -- source/date_from/date_to/overlap_days (tools/demo_seed.py::submit_job), NOT the Odyssey-portal-internal search field names the portal's own UI uses (D-16). Rolling 7-day window: date_from = today-7, date_to = today; overlap_days=0. A rolling window may legitimately complete with 0 cases against the offline replay stack -- the signed completion webhook still fires and verifies, which is the loop being demonstrated."
     }
   ],
   "pinData": {},
   "connections": {
     "Webhook": {
+      "main": [[{ "node": "Verify Signature", "type": "main", "index": 0 }]]
+    },
+    "Verify Signature": {
       "main": [[{ "node": "Surface Run Summary", "type": "main", "index": 0 }]]
+    },
+    "Schedule Trigger": {
+      "main": [[{ "node": "Mint Token", "type": "main", "index": 0 }]]
+    },
+    "Mint Token": {
+      "main": [[{ "node": "Submit Job", "type": "main", "index": 0 }]]
     }
   },
   "active": false,
