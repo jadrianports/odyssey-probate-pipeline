@@ -86,18 +86,31 @@ This builds `Dockerfile.playwright` (the same base image plus the `dev` extra an
 
 ## n8n interop
 
-A committed, importable n8n workflow lives at [`n8n/odyssey-completion-webhook.json`](n8n/odyssey-completion-webhook.json). To wire it up:
+n8n ships as an **optional, profile-gated compose service** — it never starts as part of a bare `docker compose up` (WBHK-05's safe-default posture is unaffected). Start it explicitly:
 
-1. In n8n, **Import from File** and select `n8n/odyssey-completion-webhook.json`.
-2. **Publish the workflow** (in older n8n versions this is the **Active** toggle). It imports deactivated on purpose (see below), and a deactivated workflow's Production URL returns a 404 — so this step is required before the Webhook node will accept a delivery.
-3. Copy the **Webhook** node's Production URL (e.g. `http://localhost:5678/webhook/odyssey-job-completion`).
-4. Set `WEBHOOK_URL` to that URL (in `.env` or the environment) and restart the `api` service — `docker compose up -d api` — so the webhook consumer picks up the new destination. **If n8n runs on your host while this stack runs in Docker, the `api` container cannot reach `localhost:5678` — inside the container `localhost` is the container itself. Use `host.docker.internal` instead:** `WEBHOOK_URL=http://host.docker.internal:5678/webhook/odyssey-job-completion` (this name resolves automatically on Docker Desktop for Mac/Windows; on native Linux add `host.docker.internal:host-gateway` to the `api` service's `extra_hosts`).
-5. Submit a job (as `admin`, from the dashboard or `POST /api/jobs`) and let it finish.
-6. In n8n, open the workflow's execution log and confirm the posted body populated `job_id`, `status`, `engine`, `duration`, `counts`, and `reported_vs_collected`.
+```bash
+docker compose --profile n8n up
+```
 
-Two things worth knowing before you look at the imported canvas: the workflow **imports deactivated** on purpose (n8n's own import behavior, left as-is rather than force-activated), and the delivered payload arrives **flat and fully stringified** — `counts` and `reported_vs_collected` are strings, not nested objects, because the producer (`src/realtime/publisher.py::xadd_webhook_event`) stringifies every field before it reaches the Redis Stream that `src/webhook/consumer.py` reads from. `WEBHOOK_URL` unset is a documented, logged no-op — nothing breaks without it.
+This pulls the official image pinned to `n8nio/n8n:1.123.67` (never `latest`, so the loop stays reproducible) and gives it its own isolated environment block — `WEBHOOK_SECRET`, `WEBHOOK_SECRET_PREVIOUS`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `NODE_FUNCTION_ALLOW_BUILTIN=crypto` (least-privilege, so the Verify Signature Code node's `require('crypto')` resolves). **`WEBHOOK_URL` is set on the `api` service only, never on `n8n`** — it is a reserved n8n environment variable (n8n's own public webhook base URL) with an unrelated meaning, so the two services' environment blocks are kept fully separate rather than shared or YAML-anchored together.
 
-**No n8n service runs in this compose stack, on purpose.** The payload contract and its single configuration point (`WEBHOOK_URL`) are already fixed and proven by the workflow file's own schema test; running a whole extra service to demonstrate one HTTP POST would be exactly the drag-and-drop-shaped engineering this project is trying not to do.
+A committed, importable workflow lives at [`n8n/odyssey-completion-webhook.json`](n8n/odyssey-completion-webhook.json). It now runs the full **scheduled-and-signed loop** on one canvas, two triggers:
+
+- **Webhook branch** — verifies the `X-Odyssey-Signature` header in raw-body mode (a Code node computing the HMAC over the exact signed bytes, never a reparsed/re-serialized body) and surfaces the run summary.
+- **Schedule branch** — a daily Schedule Trigger mints a bearer token via `POST /token` (the seeded `admin` account) and calls `POST /jobs` with a rolling 7-day-overlap date window, exercising the same completion webhook the Webhook branch verifies.
+
+To wire it up:
+
+1. `docker compose --profile n8n up`, then open **http://localhost:5678**.
+2. **Import from File** and select `n8n/odyssey-completion-webhook.json`.
+3. The workflow imports **deactivated on purpose** (D-19) — an auto-firing `POST /jobs` on import would violate this project's politeness constraint the moment `REPLAY=false`. Review the canvas, then activate it deliberately (the **Active** toggle) once you're ready to let the schedule branch run.
+4. Copy the **Webhook** node's Production URL (e.g. `http://localhost:5678/webhook/odyssey-job-completion`) and set it as the `api` service's `WEBHOOK_URL` — inside the compose network this is `http://n8n:5678/webhook/odyssey-job-completion` — then restart with `docker compose up -d api` so the webhook consumer picks up the new destination.
+5. Submit a job (as `admin`, from the dashboard, or let the Schedule branch fire on its own once activated) and let it finish.
+6. In n8n's execution log, confirm the Webhook branch's run populated `job_id`, `status`, `engine`, `duration`, `counts`, and `reported_vs_collected`, and that a Schedule-branch execution successfully minted a token and posted to `/jobs`.
+
+Two things worth knowing before you look at the imported canvas: the delivered payload arrives **flat and fully stringified** — `counts` and `reported_vs_collected` are strings, not nested objects, because the producer (`src/realtime/publisher.py::xadd_webhook_event`) stringifies every field before it reaches the Redis Stream that `src/webhook/consumer.py` reads from; and a failed verification (bad signature, or a stale timestamp outside the 300s replay window) makes the Code node **throw** — the execution shows red in n8n's own list and the downstream Set node never touches unverified data. `WEBHOOK_URL` unset on `api` is still a documented, logged no-op — nothing breaks without it.
+
+CI stays default-profile-only — no n8n container runs in the CI gate. The loop is validated by [`tests/test_n8n_workflow_json.py`](tests/test_n8n_workflow_json.py)'s structural/expression contract test plus a documented manual end-to-end walkthrough (the same evidence pattern used for this README's browser-vs-httpx benchmark's live leg).
 
 ## Verifying webhook signatures
 
