@@ -99,6 +99,49 @@ Two things worth knowing before you look at the imported canvas: the workflow **
 
 **No n8n service runs in this compose stack, on purpose.** The payload contract and its single configuration point (`WEBHOOK_URL`) are already fixed and proven by the workflow file's own schema test; running a whole extra service to demonstrate one HTTP POST would be exactly the drag-and-drop-shaped engineering this project is trying not to do.
 
+## Verifying webhook signatures
+
+Every completion webhook carries an `X-Odyssey-Signature` header shaped like `t=<unix-seconds>,v1=<hex-hmac-sha256>`. During a secret rotation window (see below) a second `v1=` entry appears, signed with the previous secret, so a consumer holding either secret verifies.
+
+The recipe below is stdlib-only Python (`hmac`/`hashlib`/`time`, zero dependencies) and is byte-for-byte the same logic `src/webhook/signing.py::verify()` implements — this repo's own unit tests (`tests/test_webhook_signing.py`) assert against the exact same worked test vector shown here, so docs and code provably agree:
+
+```python
+import hmac
+import hashlib
+import time
+
+REPLAY_WINDOW_SECONDS = 300
+
+def verify_webhook(header: str, raw_body: bytes, secret: str) -> bool:
+    fields = dict(p.split("=", 1) for p in header.split(",") if "=" in p)
+    timestamp = int(fields["t"])
+    if abs(int(time.time()) - timestamp) > REPLAY_WINDOW_SECONDS:
+        return False
+    signed_string = f"{timestamp}.".encode() + raw_body
+    expected = hmac.new(secret.encode(), signed_string, hashlib.sha256).hexdigest()
+    candidates = [p.split("=", 1)[1] for p in header.split(",") if p.startswith("v1=")]
+    return any(hmac.compare_digest(expected, candidate) for candidate in candidates)
+```
+
+Worked test vector (also this repo's own `tests/test_webhook_signing.py` fixture — `_sign` in `src/webhook/signing.py` computes the same digest):
+
+```
+secret    = "whsec_test_dead_beef"
+timestamp = 1700000000
+body      = b'{"job_id":"1","status":"completed"}'
+header    = "t=1700000000,v1=153212d7e318a8fb48650ac8242de7c358575bf03dec86e1837b3e3b8f044c43"
+```
+
+The digest above is what `hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()` produces for this exact secret/timestamp/body — copy-paste it into a REPL to confirm. Calling `verify_webhook(header, body, secret)` verbatim against this fixed, deliberately-old `timestamp` will correctly return `False` today: it is well outside the 300-second replay window, which is the point — a genuine, real-time delivery signs with `int(time.time())` at send time and lands well inside the window.
+
+Note the 300-second window above is the **verifier's** (consumer-side) constant — adjust it to taste; the sender does not enforce it.
+
+### Rotating the webhook secret
+
+1. Move the current value into `WEBHOOK_SECRET_PREVIOUS` and set the new value in `WEBHOOK_SECRET`. The sender now dual-signs every delivery — the header carries two `v1=` entries, current secret first.
+2. Consumers switch to the new secret at their own pace: either secret verifies while the window is open.
+3. Once every consumer has switched, unset `WEBHOOK_SECRET_PREVIOUS` to close the window — deliveries go back to a single `v1=` entry.
+
 ## Development and tests
 
 Full gate (what CI runs):
@@ -144,4 +187,4 @@ The point of stating this here is that a reviewer who independently finds the 1.
 | A Grafana dashboard | `/metrics` already exposes Prometheus counters; shipping a second service to draw one chart nobody asked for is the opposite of pragmatic |
 | Coverage beyond one county | One source (Odyssey) proven well beats two sources done shallowly |
 
-Where this genuinely falls short, in plain words: the session-topology benchmark above measured below its own declared floor and was not fixed by re-tuning. The **live** session-topology benchmark arm (the one that would measure the real portal's per-session lock directly, rather than a modeled reproduction of it) was never executed in any environment this project has run in, because none of them has US/VPN egress to the portal. Completion webhooks are delivered **unsigned** — no HMAC — a deferred v2 item, not a v1 decision made for the reader's benefit. And one benchmark-table cell above, Playwright's peak RSS, is recorded not-measured in `benchmarks/FOOTPRINT.md` for the two reasons stated there: the source factory rejects `engine="playwright"` combined with a replay transport by design, and this environment has no portal egress to measure it live either.
+Where this genuinely falls short, in plain words: the session-topology benchmark above measured below its own declared floor and was not fixed by re-tuning. The **live** session-topology benchmark arm (the one that would measure the real portal's per-session lock directly, rather than a modeled reproduction of it) was never executed in any environment this project has run in, because none of them has US/VPN egress to the portal. Completion webhooks are delivered **signed** — every request carries an `X-Odyssey-Signature` HMAC-SHA256 header, dual-secret rotation included; see the copy-paste verification recipe and rotation runbook earlier in this README. And one benchmark-table cell above, Playwright's peak RSS, is recorded not-measured in `benchmarks/FOOTPRINT.md` for the two reasons stated there: the source factory rejects `engine="playwright"` combined with a replay transport by design, and this environment has no portal egress to measure it live either.
