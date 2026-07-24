@@ -128,3 +128,49 @@ def test_no_expression_dereferences_a_subkey_of_a_stringified_field():
     raw = json.dumps(workflow)
     offenders = _NESTED_DEREF.findall(raw)
     assert offenders == [], f"found sub-key dereference(s) beneath a stringified field: {offenders}"
+
+
+def test_workflow_has_a_schedule_trigger():
+    """SCHD-01: exactly one Schedule Trigger node drives the scheduled
+    POST /jobs branch, mirroring the single-Webhook-trigger assertion
+    above."""
+    workflow = _load_workflow()
+    schedule_nodes = [n for n in workflow["nodes"] if n["type"] == "n8n-nodes-base.scheduleTrigger"]
+    assert len(schedule_nodes) == 1, "expected exactly one n8n-nodes-base.scheduleTrigger node"
+
+
+def test_webhook_node_captures_raw_body():
+    """WBHK-04/D-20: the Webhook node must capture the exact signed bytes as
+    a binary property (`options.rawBody: true`), not a re-serialized JSON
+    body -- a parse-then-restringify round trip is not guaranteed
+    byte-identical to what this project's consumer signed."""
+    workflow = _load_workflow()
+    webhook_nodes = [n for n in workflow["nodes"] if n["type"] == "n8n-nodes-base.webhook"]
+    assert len(webhook_nodes) == 1, "expected exactly one n8n-nodes-base.webhook node"
+    assert webhook_nodes[0]["parameters"]["options"]["rawBody"] is True
+
+
+def test_verify_code_node_sits_between_webhook_and_set():
+    """WBHK-04/D-17: a `n8n-nodes-base.code` node named "Verify Signature"
+    must sit strictly between the Webhook trigger and the existing "Surface
+    Run Summary" Set node -- Webhook -> Verify Signature -> Surface Run
+    Summary -- so no unverified payload ever reaches the Set node's
+    `$json.body.*` expressions."""
+    workflow = _load_workflow()
+    nodes_by_name = {n["name"]: n for n in workflow["nodes"]}
+    assert "Verify Signature" in nodes_by_name, "expected a node named 'Verify Signature'"
+    assert nodes_by_name["Verify Signature"]["type"] == "n8n-nodes-base.code"
+
+    connections = workflow["connections"]
+
+    def _targets(source_name: str) -> list[str]:
+        return [
+            target["node"]
+            for group in connections.get(source_name, {}).get("main", [])
+            for target in group
+        ]
+
+    assert _targets("Webhook") == ["Verify Signature"], "Webhook must connect only to Verify Signature"
+    assert _targets("Verify Signature") == [
+        "Surface Run Summary"
+    ], "Verify Signature must connect only to Surface Run Summary"
