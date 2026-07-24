@@ -344,5 +344,48 @@ services:
     volumes:
       - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
 
+  # Phase 8 (08-05-PLAN.md, D-14..D-19 / WBHK-04 / SCHD-01): the optional
+  # n8n workflow-automation runtime for the scheduled-and-signed loop demo.
+  # `profiles: [n8n]` is the entire gating mechanism, identical to
+  # playwright-bench above -- it excludes this service from the loaded
+  # project at load time: a bare `docker compose up` never builds, pulls,
+  # starts, or even lists it in `docker compose ps`/`config --services`
+  # (WBHK-05's default-posture stays unaffected). Activate it explicitly:
+  #   docker compose --profile n8n up
+  # Pinned to a specific current-stable 1.x release (n8nio/n8n:1.123.67,
+  # confirmed via Docker Hub at plan-execution time) -- never `latest`,
+  # per RESEARCH.md's Standard Stack/Assumption A4; an unpinned tag would
+  # break this reproducible demo the moment the upstream tag moves.
+  #
+  # OWN independent environment block (Pitfall 4, T-08-09) -- deliberately
+  # never merged or YAML-anchored with api's block: WEBHOOK_SECRET /
+  # WEBHOOK_SECRET_PREVIOUS are the identical `${VAR:-default}` literals
+  # api's own block already resolves, so the Verify Signature Code node's
+  # `$env.WEBHOOK_SECRET` (D-09) agrees with the api-side signer; ADMIN_USERNAME
+  # / ADMIN_PASSWORD are the same dev-defaults the schedule branch's Mint
+  # Token node authenticates with (D-15); NODE_FUNCTION_ALLOW_BUILTIN=crypto
+  # is a least-privilege plain literal (never a wildcard, T-08-05) so the
+  # Code node's `require('crypto')` resolves (Pitfall 2). WEBHOOK_URL is
+  # DELIBERATELY never set here -- it is a reserved n8n variable (n8n's own
+  # public webhook base URL) with a different meaning than this project's
+  # api-only `WEBHOOK_URL` (the delivery destination); sharing an environment
+  # block between the two services would silently break both meanings
+  # (Pitfall 4). Port published as a fixed 5678:5678 (no variable
+  # interpolation -- one here would need a new documented .env.example entry
+  # the drift gate would then enforce for a profile-gated service).
+  n8n:
+    image: n8nio/n8n:1.123.67
+    profiles:
+      - n8n
+    ports:
+      - "5678:5678"
+    environment:
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-only-webhook-secret-change-me}
+      WEBHOOK_SECRET_PREVIOUS: ${WEBHOOK_SECRET_PREVIOUS:-}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+    restart: unless-stopped
+
 volumes:
   postgres_data:
