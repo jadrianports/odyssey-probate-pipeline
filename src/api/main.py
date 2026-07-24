@@ -31,6 +31,7 @@ from src.data.migrate import run_migrations
 from src.data.pool import build_pool
 from src.data.seed_users import seed_users
 from src.webhook.consumer import consume_webhooks
+from src.webhook.signing import _DEV_DEFAULT_SECRET
 
 logger = get_logger(__name__)
 
@@ -81,10 +82,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # immediately (D-21 no-op) -- the task still exists and is still
     # awaited/cancelled cleanly on shutdown, so there is never an orphaned
     # task either way.
+    webhook_url = os.environ.get("WEBHOOK_URL")
+    if webhook_url and os.environ.get("WEBHOOK_SECRET", _DEV_DEFAULT_SECRET) == _DEV_DEFAULT_SECRET:
+        logger.warning(
+            "signing outbound webhooks with the dev-default WEBHOOK_SECRET -- "
+            "set WEBHOOK_SECRET in production (D-08)"
+        )
+
     webhook_stop = asyncio.Event()
-    webhook_task = asyncio.create_task(
-        consume_webhooks(redis_url, os.environ.get("WEBHOOK_URL"), webhook_stop)
-    )
+    webhook_task = asyncio.create_task(consume_webhooks(redis_url, webhook_url, webhook_stop))
     app.state.webhook_task = webhook_task
 
     logger.info("API startup complete")
