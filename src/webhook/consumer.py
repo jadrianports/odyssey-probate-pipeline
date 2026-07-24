@@ -28,14 +28,22 @@ propagate after the `finally` cleanup runs (normal control flow, not an
 error to swallow).
 
 The payload is posted exactly as read off the Stream (D-23's field set,
-already stringified by `xadd_webhook_event`) -- unsigned in v1 (no HMAC,
-DEL-01) and never mutated here.
+already stringified by `xadd_webhook_event`) and never mutated here. Each
+delivery attempt is HMAC-signed fresh, immediately before that attempt's
+POST (D-01/D-02): `_deliver` serializes the payload once, takes a current
+timestamp, and builds an `X-Odyssey-Signature` header via
+`src.webhook.signing.build_signature_header` -- so a parked entry that
+XAUTOCLAIM redelivers minutes-to-hours later still signs with a
+currently-valid timestamp, and the signed bytes are always the exact bytes
+on the wire (D-03).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import time
 
 import httpx
 import redis as redis_module
@@ -43,6 +51,7 @@ import redis.asyncio as aioredis
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from src.common.logging import get_logger
+from src.webhook.signing import build_signature_header
 
 logger = get_logger(__name__)
 
@@ -89,8 +98,25 @@ async def _deliver(client: httpx.AsyncClient, url: str, payload: dict) -> None:
     """POST `payload` to `url`; raise on a non-2xx status or transport
     failure after the bounded retry budget is exhausted (D-22). Never
     swallows -- the caller decides whether to XACK (success) or park
-    (exhaustion)."""
-    resp = await client.post(url, json=payload, timeout=httpx.Timeout(_DELIVER_TIMEOUT_SECONDS))
+    (exhaustion).
+
+    Signs fresh on every call (D-02): a tenacity retry re-invokes this whole
+    function, and a later XAUTOCLAIM redelivery calls it again too, so each
+    attempt gets its own currently-valid timestamp rather than reusing one
+    computed at enqueue time. The payload is serialized exactly once
+    (`body`) and those same bytes are both signed and sent via `content=`
+    (D-03) -- never `json=`, which would let httpx re-serialize the payload
+    independently of what was signed.
+    """
+    body = json.dumps(payload).encode()
+    timestamp = int(time.time())
+    signature_header = build_signature_header(timestamp, body)
+    resp = await client.post(
+        url,
+        content=body,
+        headers={"Content-Type": "application/json", "X-Odyssey-Signature": signature_header},
+        timeout=httpx.Timeout(_DELIVER_TIMEOUT_SECONDS),
+    )
     resp.raise_for_status()
 
 
