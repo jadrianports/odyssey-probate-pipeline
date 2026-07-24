@@ -198,6 +198,13 @@ services:
   # `ports:` publication is removed entirely (D-09) -- the API is now
   # container-internal only, reachable exclusively through nginx's `/api`
   # proxy on the front-door port.
+  #
+  # Phase 8 (08-02-PLAN.md, WBHK-05): WEBHOOK_SECRET/WEBHOOK_SECRET_PREVIOUS
+  # follow the identical `${VAR:-default}` dev-default posture as JWT_SECRET
+  # (D-07) -- a clean `docker compose up` with no secret set still boots
+  # signed and verifiable. WEBHOOK_SECRET_PREVIOUS defaults empty, same
+  # empty-default shape as WEBHOOK_URL -- the rotation window is closed
+  # unless explicitly opened (D-11).
   api:
     build: .
     command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
@@ -212,6 +219,8 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
       VIEWER_PASSWORD: ${VIEWER_PASSWORD:-viewer}
       WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-only-webhook-secret-change-me}
+      WEBHOOK_SECRET_PREVIOUS: ${WEBHOOK_SECRET_PREVIOUS:-}
       REPLAY: ${REPLAY:-true}
       # 05-05-PLAN.md (D-28): Phase 4's existing _cors_origins() escape
       # hatch (src/api/main.py, empty by default) for a bare `npm run dev`

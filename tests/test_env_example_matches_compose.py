@@ -135,6 +135,7 @@ def test_env_example_contains_no_freshly_generated_secret():
         "admin",
         "viewer",
         "dev-only-demo-secret-change-me",
+        "dev-only-webhook-secret-change-me",
         "true",
         "8",
         "60",
