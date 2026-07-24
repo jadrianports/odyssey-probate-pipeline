@@ -28,6 +28,7 @@ from src.webhook.consumer import (
     consume_webhooks,
 )
 from src.webhook.recovery import sweep
+from src.webhook.signing import verify
 
 pytestmark = pytest.mark.requires_redis
 
@@ -95,6 +96,79 @@ async def test_webhook_delivered_and_acked_on_success(redis_client):
         assert len(captured) == 1
         assert captured[0].url == _WEBHOOK_URL
         assert json.loads(captured[0].content) == _PAYLOAD_FIELDS
+
+        pending = redis_client.xpending(STREAM, GROUP)
+        assert pending["pending"] == 0
+    finally:
+        await r.aclose()
+
+
+def _mock_transport_with_verification(secret: str, captured: list[httpx.Request]) -> httpx.MockTransport:
+    """Like `_mock_transport`, but the handler itself re-verifies the
+    captured request's `X-Odyssey-Signature` against a SINGLE `secret` --
+    proving the real delivery path produces a signature a receiver holding
+    only that one secret can verify (D-13)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        header = request.headers["X-Odyssey-Signature"]
+        assert verify(header, request.content, [secret]), (
+            "delivered signature did not verify against the expected secret"
+        )
+        return httpx.Response(200, request=request)
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_webhook_delivered_carries_valid_signature(redis_client):
+    """WBHK-01: the real delivery path (not just src.webhook.signing's unit
+    helper) attaches an X-Odyssey-Signature header of shape
+    t=<int>,v1=<hex> that independently re-verifies."""
+    r, message_id, fields = await _xadd_and_read_one(_PAYLOAD_FIELDS)
+    captured: list[httpx.Request] = []
+    try:
+        async with httpx.AsyncClient(transport=_mock_transport(200, captured)) as client:
+            await asyncio.wait_for(
+                _handle_message(r, client, _WEBHOOK_URL, message_id, fields), timeout=5.0
+            )
+
+        assert len(captured) == 1
+        header = captured[0].headers.get("X-Odyssey-Signature")
+        assert header is not None
+        assert header.startswith("t=")
+        assert ",v1=" in header
+
+        configured_secret = os.environ.get("WEBHOOK_SECRET", "dev-only-webhook-secret-change-me")
+        assert verify(header, captured[0].content, [configured_secret])
+    finally:
+        await r.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rotation_old_secret_still_verifies(redis_client, monkeypatch):
+    """D-13: proves dual-secret rotation at the real delivery seam -- a
+    consumer holding ONLY the previous secret still verifies a delivery
+    signed after WEBHOOK_SECRET has already been rotated to a new value."""
+    old_secret = "whsec_old_rotated_out"
+    new_secret = "whsec_new_rotated_in"
+    monkeypatch.setenv("WEBHOOK_SECRET", new_secret)
+    monkeypatch.setenv("WEBHOOK_SECRET_PREVIOUS", old_secret)
+
+    r, message_id, fields = await _xadd_and_read_one(_PAYLOAD_FIELDS)
+    captured: list[httpx.Request] = []
+    try:
+        async with httpx.AsyncClient(
+            transport=_mock_transport_with_verification(old_secret, captured)
+        ) as client:
+            await asyncio.wait_for(
+                _handle_message(r, client, _WEBHOOK_URL, message_id, fields), timeout=5.0
+            )
+
+        # The mock handler's own assert already proved old-secret-only
+        # verification passed; a captured request + a clean ack confirms
+        # the real delivery path drove that verification, not a mock.
+        assert len(captured) == 1
 
         pending = redis_client.xpending(STREAM, GROUP)
         assert pending["pending"] == 0
