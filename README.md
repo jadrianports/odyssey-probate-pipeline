@@ -181,6 +181,8 @@ Real scraped data — the kind that would include the fields above unscrubbed �
 
 The PII scanner (`src/anonymize/ci_scan.py`) runs as the first, blocking step in CI: a leaking commit's otherwise-green tests can never mask a PII leak, because nothing downstream runs until this step passes. This scanner is treated as fallible, not authoritative — it has already produced one genuine false negative (a search-results-page caption it didn't yet walk), which was found and closed — so its gate stays hard rather than being trusted blindly.
 
+The dashboard's live progress stream authenticates with a short-lived, header-carried ticket rather than a URL query parameter, so no credential ever appears in a request URL, an access log, or browser history — enforced by a permanent CI gate (`tests/test_no_query_param_credentials.py`), not just a point-in-time fix, and delivered via `@microsoft/fetch-event-source`, pinned at its exact 2021-04-25 release (`2.0.1`) as a deliberate choice.
+
 ## Methodology note
 
 One committed benchmark measures below its own declared floor, and this section names it directly rather than omitting it. The official, CLI-default session-topology run (`benchmarks/20260720T091751Z-session-topology.md`, 8 workers, 11 items, the tool's own default 0.05s serialization delay) measured a **1.56x speedup against a declared 2.0x pass floor — a fail**, and it is committed exactly as produced.
