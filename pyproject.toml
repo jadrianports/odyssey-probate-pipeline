@@ -12,6 +12,11 @@ dependencies = [
     "redis==8.0.1",
     "fastapi>=0.135,<0.140",
     "uvicorn[standard]>=0.30",
+    # Already a hard transitive requirement of starlette, declared explicitly
+    # because src/api/sse.py imports it directly: its `CancelScope(shield=True)`
+    # is what lets that module's stream teardown survive the cancellation
+    # FastAPI's SSE routing uses to tear a disconnected client's generator down.
+    "anyio>=4.0",
     "PyJWT>=2.9",
     "bcrypt>=4.2",
     "python-multipart",

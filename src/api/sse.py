@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
+import anyio
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends
 from fastapi.concurrency import run_in_threadpool
@@ -85,38 +86,81 @@ def _snapshot_event(counts: dict[str, int], job_status: str | None) -> tuple[Ser
 
 
 async def _job_progress_events(job_id: int, pool, redis_url: str) -> AsyncIterator[ServerSentEvent]:
-    counts, job_status = await run_in_threadpool(_read_state, pool, job_id)
-    event, terminal = _snapshot_event(counts, job_status)
-    yield event
-    if terminal:
-        return
-
-    redis_client = aioredis.from_url(redis_url)
+    # One try/finally spans the WHOLE body, including the connect snapshot and
+    # the terminal-on-first-snapshot exit below. An earlier shape returned from
+    # the terminal path before the `try:` was entered, so a stream that was
+    # already finished when the browser opened it logged a connect and could
+    # never log a disconnect -- nothing leaked, but the connect/disconnect pair
+    # D-30 is graded on silently stopped balancing, which is indistinguishable
+    # from a real leak when you are grepping logs.
+    #
+    # Both resources start as None and are created inside the try, so the
+    # cleanup below is correct at every point the generator can be torn down --
+    # including before either object exists.
+    redis_client: aioredis.Redis | None = None
+    pubsub = None
     try:
-        async with redis_client.pubsub() as pubsub:
-            await pubsub.subscribe(f"progress:{job_id}")
-            while True:
-                message = await pubsub.get_message(
-                    ignore_subscribe_messages=True, timeout=_PUBSUB_POLL_TIMEOUT
-                )
-                if message is None:
-                    # No nudge within the poll window -- EventSourceResponse's
-                    # own ~15s ping keeps the connection alive; just re-poll.
-                    continue
-                counts, job_status = await run_in_threadpool(_read_state, pool, job_id)
-                event, terminal = _snapshot_event(counts, job_status)
-                yield event
-                if terminal:
-                    return
+        counts, job_status = await run_in_threadpool(_read_state, pool, job_id)
+        event, terminal = _snapshot_event(counts, job_status)
+        yield event
+        if terminal:
+            return
+
+        # Per-request client (Pitfall #2 fallback -- no shared app.state async
+        # redis client exists yet). Held in the enclosing scope, not an
+        # `async with`, so exactly ONE cleanup site owns its release.
+        redis_client = aioredis.from_url(redis_url)
+        pubsub = redis_client.pubsub()
+        await pubsub.subscribe(f"progress:{job_id}")
+        while True:
+            message = await pubsub.get_message(
+                ignore_subscribe_messages=True, timeout=_PUBSUB_POLL_TIMEOUT
+            )
+            if message is None:
+                # No nudge within the poll window -- EventSourceResponse's
+                # own ~15s ping keeps the connection alive; just re-poll.
+                continue
+            counts, job_status = await run_in_threadpool(_read_state, pool, job_id)
+            event, terminal = _snapshot_event(counts, job_status)
+            yield event
+            if terminal:
+                return
     finally:
-        # Per-request client (Pitfall #2 fallback -- no shared app.state
-        # async redis client exists yet) -- always closed, including on
-        # client-disconnect cancellation, so no connection ever leaks.
-        await redis_client.aclose()
+        # SHIELDED, and that shield is load-bearing -- do not remove it.
+        #
+        # When the browser goes away, this generator is not closed politely: it
+        # is CANCELLED. FastAPI's SSE routing runs it as a task inside an anyio
+        # task group and tears that group down with `cancel_scope.cancel()`
+        # (fastapi/routing.py). anyio then re-delivers cancellation at EVERY
+        # checkpoint for as long as the scope stays cancelled -- so an
+        # unshielded `await` in here does not clean anything up, it just raises
+        # `CancelledError` again. That is exactly what shipped: this block was
+        # entered on every real disconnect, its first `await` raised, the Redis
+        # client was never actually closed, and the log line below was
+        # unreachable -- 7 `SSE connect` records with 0 `SSE disconnect` in the
+        # live stack, which is what blocked plan 09-07's walkthrough.
+        #
+        # `anyio.CancelScope(shield=True)` is the fix. `asyncio.shield()` is NOT
+        # a substitute: it keeps the inner coroutine alive as a detached task
+        # but the awaiting `finally` still raises, so the release would stop
+        # being observable all over again.
+        #
+        # Both closes are bounded and local: `PubSub.aclose()` disconnects with
+        # `nowait=True` on purpose (redis-py #3941) and `Redis.aclose()` ends in
+        # `ConnectionPool.disconnect(inuse_connections=True)` -- neither waits on
+        # a server round-trip, so shielding them cannot stall request teardown.
+        with anyio.CancelScope(shield=True):
+            if pubsub is not None:
+                await pubsub.aclose()
+            if redis_client is not None:
+                await redis_client.aclose()
         # D-30 (Phase 09): the only server-side observable proving this
         # generator's redis client was actually released -- paired with
         # the "SSE connect" record below, this is what plan 09-07's
         # blocking walkthrough greps for (every connect has a disconnect).
+        # It stays AFTER the closes on purpose: logging first would make the
+        # symptom disappear while leaving the leak, and would turn that
+        # walkthrough into a false pass.
         logger.info("SSE disconnect", extra={"job_id": job_id})
 
 

@@ -39,13 +39,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
 
-from src.api.deps import JWT_ALGORITHM, JWT_SECRET, SSE_SCOPE
+import src.api.sse as sse_module
+from src.api.deps import JWT_ALGORITHM, JWT_SECRET, SSE_SCOPE, get_pool, get_redis_url
+from src.api.main import app as fastapi_app
 from src.api.sse import _job_progress_events
 from src.queue.finalize import count_by_status
 from src.realtime.publisher import publish_progress
@@ -121,7 +124,7 @@ def _read_event(lines_iter) -> dict | None:
         if line.startswith(":"):
             continue  # keepalive comment (`: ping`)
         if line.startswith("data: "):
-            data_line = line[len("data: "):]
+            data_line = line[len("data: ") :]
     return None
 
 
@@ -152,7 +155,13 @@ async def test_sse_counts_never_diverge_from_postgres(db, pg_pool, redis_client)
         publish_progress(redis_client, job_id)
         second = await asyncio.wait_for(next_task, timeout=_ANEXT_TIMEOUT)
         assert second.data == {**count_by_status(pg_pool, job_id), "terminal": False}
-        assert second.data == {"pending": 1, "claimed": 1, "done": 1, "failed": 0, "terminal": False}
+        assert second.data == {
+            "pending": 1,
+            "claimed": 1,
+            "done": 1,
+            "failed": 0,
+            "terminal": False,
+        }
 
         # Already subscribed now -- publish-then-await is safe (no race).
         _set_status(db, "A1", "done")
@@ -186,7 +195,9 @@ def test_sse_snapshot_on_connect_for_already_terminal_job(api_client, db, pg_poo
     # URL query parameter.
     token = _sse_ticket()
 
-    response = api_client.get(f"/jobs/{job_id}/events", headers={"Authorization": f"Bearer {token}"})
+    response = api_client.get(
+        f"/jobs/{job_id}/events", headers={"Authorization": f"Bearer {token}"}
+    )
 
     assert response.status_code == 200
     lines_iter = iter(response.text.splitlines())
@@ -269,6 +280,176 @@ async def test_sse_zero_case_job_is_terminal_once_finalized(db, pg_pool):
             await asyncio.wait_for(gen.__anext__(), timeout=_ANEXT_TIMEOUT)
     finally:
         await gen.aclose()
+
+
+# -- Real ASGI client disconnect (D-30, SSEH-04, T-09-12) --------------------
+
+
+async def _drive_until_disconnect(path: str, headers: dict[str, str], ready: asyncio.Event):
+    """Drive the REAL app through one streaming request, then report the
+    client as gone the moment `ready` is set.
+
+    This is deliberately NOT `TestClient` and NOT `gen.aclose()`. The app is
+    invoked as a raw ASGI callable with a `receive()` that returns
+    `{"type": "http.disconnect"}` -- the exact message uvicorn synthesizes
+    when the client's TCP connection goes away, and the one signal that makes
+    Starlette cancel the response task and FastAPI's SSE routing layer cancel
+    the anyio task group running the endpoint generator
+    (`fastapi/routing.py`'s `tg.cancel_scope.cancel()`).
+
+    Every other test in this file closes the generator from the outside, which
+    unwinds it via `GeneratorExit` on an UNCANCELLED task -- a fundamentally
+    easier teardown that cannot observe this failure mode. That asymmetry is
+    exactly why 09-07's walkthrough found a leak the suite was green over.
+    """
+    chunks: list[bytes] = []
+
+    async def receive():
+        await ready.wait()
+        # One turn of slack so the endpoint is parked in its await rather than
+        # mid-statement when the cancellation lands.
+        await asyncio.sleep(0.05)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            chunks.append(message["body"])
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    await asyncio.wait_for(fastapi_app(scope, receive, send), timeout=_ANEXT_TIMEOUT * 2)
+    return chunks
+
+
+@pytest.mark.asyncio
+async def test_sse_real_client_disconnect_releases_redis_client_and_logs(
+    db, pg_pool, monkeypatch, caplog
+):
+    """D-30/T-09-12: a client that vanishes mid-stream must leave NO server-side
+    reader running -- the per-request Redis client is actually released, and the
+    `SSE disconnect` record that is the only server-side observable of that
+    release is actually emitted.
+
+    Regression test for the defect 09-07's walkthrough surfaced: seven
+    `SSE connect` records with zero `SSE disconnect` records. The generator's
+    `finally` block WAS reached on the real cancellation path, but its first
+    statement was an unshielded `await`. FastAPI's SSE routing runs the endpoint
+    inside an anyio task group and tears it down with `cancel_scope.cancel()`,
+    and anyio re-delivers cancellation at every checkpoint for as long as the
+    scope stays cancelled -- so that `await` raised `CancelledError` instead of
+    completing. The client was never closed and the log line after it was
+    unreachable.
+
+    The two assertions are deliberately independent. `aclose_completed` is the
+    one that matters operationally: it is appended only if the real
+    `Redis.aclose()` RAN TO COMPLETION, so it cannot be satisfied by merely
+    entering the `finally` or by reordering the log line ahead of the close.
+    """
+    job_id = _seed_job(db)
+    # A pending item keeps the first snapshot non-terminal, so the generator
+    # provably passes the terminal early-return and builds a real Redis client.
+    _seed_work_item(db, job_id, "D1", status="pending")
+
+    subscribed = asyncio.Event()
+    aclose_completed: list[bool] = []
+    real_from_url = sse_module.aioredis.from_url
+
+    def _tracking_from_url(*args, **kwargs):
+        client = real_from_url(*args, **kwargs)
+        real_pubsub, real_aclose = client.pubsub, client.aclose
+
+        def _pubsub(*pa, **pkw):
+            pubsub = real_pubsub(*pa, **pkw)
+            real_subscribe = pubsub.subscribe
+
+            async def _subscribe(*sa, **skw):
+                result = await real_subscribe(*sa, **skw)
+                subscribed.set()  # generator is now parked in get_message()
+                return result
+
+            pubsub.subscribe = _subscribe
+            return pubsub
+
+        async def _aclose(*ca, **ckw):
+            await real_aclose(*ca, **ckw)
+            aclose_completed.append(True)
+
+        client.pubsub, client.aclose = _pubsub, _aclose
+        return client
+
+    monkeypatch.setattr(sse_module.aioredis, "from_url", _tracking_from_url)
+    fastapi_app.dependency_overrides[get_pool] = lambda: pg_pool
+    fastapi_app.dependency_overrides[get_redis_url] = lambda: _REDIS_URL
+    try:
+        with caplog.at_level(logging.INFO, logger="src.api.sse"):
+            chunks = await _drive_until_disconnect(
+                f"/jobs/{job_id}/events",
+                {"Authorization": f"Bearer {_sse_ticket()}", "Accept": "text/event-stream"},
+                subscribed,
+            )
+    finally:
+        fastapi_app.dependency_overrides.clear()
+
+    # The stream really did open and really did stay open (non-terminal).
+    assert chunks, "no SSE body was ever streamed"
+    assert b'"terminal": false' in b"".join(chunks).replace(
+        b'"terminal":false', b'"terminal": false'
+    )
+    assert subscribed.is_set(), "the generator never reached the pub/sub loop"
+
+    assert aclose_completed == [True], (
+        "the per-request Redis client was NOT released on client disconnect -- "
+        "its aclose() never ran to completion"
+    )
+    disconnects = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "SSE disconnect" and getattr(record, "job_id", None) == job_id
+    ]
+    assert len(disconnects) == 1, (
+        f"expected exactly one 'SSE disconnect' record for job {job_id}, got {len(disconnects)}"
+    )
+
+
+def test_sse_terminal_on_connect_still_logs_disconnect(api_client, db, caplog):
+    """The other half of D-30's "every connect has a disconnect": a stream that
+    is terminal on its FIRST snapshot never opens a Redis client at all, but it
+    still opened a connection and still logged an `SSE connect`. The old
+    terminal-path `return` sat before the try/finally that owns the disconnect
+    record, so those streams logged a connect and never a disconnect -- four of
+    the seven unmatched records in the 09-07 walkthrough were this shape.
+
+    An unmatched pair is indistinguishable from a real leak when you are
+    grepping logs, which makes it a monitoring defect even though nothing leaks.
+    """
+    job_id = _seed_job(db)
+    _seed_work_item(db, job_id, "E1", status="done")
+
+    with caplog.at_level(logging.INFO, logger="src.api.sse"):
+        response = api_client.get(
+            f"/jobs/{job_id}/events", headers={"Authorization": f"Bearer {_sse_ticket()}"}
+        )
+    assert response.status_code == 200
+
+    for message in ("SSE connect", "SSE disconnect"):
+        matching = [
+            record
+            for record in caplog.records
+            if record.getMessage() == message and getattr(record, "job_id", None) == job_id
+        ]
+        assert len(matching) == 1, f"expected exactly one {message!r} for job {job_id}"
 
 
 # -- Auth gate: header-carried sse ticket only (D-18/D-22/D-26) --------------
