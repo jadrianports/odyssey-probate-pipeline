@@ -272,6 +272,40 @@ describe("useJobEvents", () => {
     expect(sessionStorage.getItem("token")).not.toBeNull();
   });
 
+  it("D-13: reconnect attempts fire at exactly 1s/2s/4s/8s -- never one millisecond early", async () => {
+    // Only FOUR of BACKOFF_DELAYS_MS's five entries are reachable in a
+    // single uninterrupted failure streak: consecutiveErrorsRef and
+    // backoffStepRef increment in lockstep, and the MAX_CONSECUTIVE_ERRORS
+    // ceiling check fires (giving up immediately, with no wait) on the
+    // SAME failure that would otherwise consume the fifth entry -- see
+    // this plan's SUMMARY for the full trace. This test pins the four
+    // delays that are actually reachable: 1000, 2000, 4000, 8000ms.
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+
+    renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    expect(fakeFetch.calls).toHaveLength(1);
+
+    const reachableDelays = BACKOFF_DELAYS_MS.slice(0, MAX_CONSECUTIVE_ERRORS - 1);
+    for (const delay of reachableDelays) {
+      const before = fakeFetch.calls.length;
+      const current = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+
+      await act(async () => {
+        current.failNetwork();
+        await vi.advanceTimersByTimeAsync(delay - 1);
+      });
+      expect(fakeFetch.calls).toHaveLength(before); // one ms early: nothing yet
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(fakeFetch.calls).toHaveLength(before + 1); // exactly on the boundary
+    }
+  });
+
   it("7: a progress frame between failures resets the consecutive-error counter", async () => {
     vi.useFakeTimers();
     const fakeFetch = setupFetch();
@@ -643,7 +677,56 @@ describe("useJobEvents", () => {
     expect(result.current.giveUp).toBe(true);
   });
 
+  it("D-17: a keepalive ping alone, before the 5s window elapses, does not reset the ceiling", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+
+    // Accumulate MAX_CONSECUTIVE_ERRORS - 1 failures -- one more failure
+    // would cross the ceiling UNLESS something reset it first.
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      await failLatestAndAdvance(fakeFetch, i);
+    }
+    expect(fakeFetch.calls).toHaveLength(MAX_CONSECUTIVE_ERRORS);
+
+    // Open the final connection and send TWO keepalive pings inside the
+    // 5s stable-reset window, well before it elapses.
+    const conn = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+    await act(async () => {
+      conn.ping(); // opens the connection (arms the 5s stable-reset timer)
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    await act(async () => {
+      conn.ping(); // a second keepalive, still well inside the 5s window
+      await vi.advanceTimersByTimeAsync(1000); // now at 2s open, < 5s
+    });
+
+    // If either ping had reset the ceiling on its own, this next failure
+    // (still before the 5s timer fires) would NOT trip giveUp. It must
+    // still be treated as the streak's final failure, proving the pings
+    // themselves changed nothing.
+    await act(async () => {
+      conn.failNetwork();
+      await vi.advanceTimersByTimeAsync(20000);
+    });
+
+    expect(result.current.giveUp).toBe(true);
+  });
+
   it("D-19: openWhenHidden true means the library never registers its own visibilitychange listener", async () => {
+    // Load-bearing note: fetchEventSource's own create() destructures
+    // `openWhenHidden` OUT of the options object before ever calling the
+    // underlying fetch() -- verified against the shipped 2.0.1 source
+    // (lib/esm/fetch.js's __rest destructure). It is therefore NEVER
+    // present on the init object our fake fetch records; asserting on
+    // `init.openWhenHidden` would be asserting a field that can never
+    // exist. This behavioural proof -- the library only registers its own
+    // visibilitychange listener when openWhenHidden is falsy (source:
+    // `if (!openWhenHidden) { document.addEventListener(...) }`) -- is the
+    // only externally observable signal of this option's value, and is
+    // exactly as load-bearing as an init-object read would have been.
     const addSpy = vi.spyOn(document, "addEventListener");
     const fakeFetch = setupFetch();
     setLiveToken();
@@ -695,10 +778,25 @@ describe("useJobEvents", () => {
     expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
   });
 
+  it("D-20c: cleanup aborts the controller (init.signal.aborted)", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    const { unmount } = renderHook(() => useJobEvents(1), { wrapper });
+    await waitForCalls(fakeFetch, 1);
+
+    // Asserts ONLY this one duty -- the other two (backoff timer cleared,
+    // stable timer cleared) are D-20a/D-20b's own independent tests.
+    unmount();
+
+    expect(fakeFetch.calls[0].init.signal?.aborted).toBe(true);
+  });
+
   it("D-21: a mint that never settles within 10s becomes retryable and reconnects", async () => {
+    let capturedSignal: AbortSignal | undefined;
     mockMintSseTicket.mockImplementationOnce(
       (signal?: AbortSignal) =>
         new Promise((_resolve, reject) => {
+          capturedSignal = signal;
           signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
         }),
     );
@@ -710,7 +808,18 @@ describe("useJobEvents", () => {
     await advance(0);
     expect(fakeFetch.calls).toHaveLength(0); // mint still hanging, no connection yet
 
-    await advance(10000); // MINT_TIMEOUT_MS elapses, mint rejects
+    // Just under the bound: nothing classified yet.
+    await advance(9999);
+    expect(fakeFetch.calls).toHaveLength(0);
+    expect(capturedSignal?.aborted).toBe(false);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
+
+    // Crossing the 10s bound: the mint's own signal is aborted, the
+    // rejection is classified transient, and the normal backoff/ceiling
+    // path takes over -- the exact same path any other retryable class
+    // uses.
+    await advance(1); // MINT_TIMEOUT_MS elapses, mint rejects
+    expect(capturedSignal?.aborted).toBe(true);
     await advance(BACKOFF_DELAYS_MS[0]); // backoff, then reconnect
 
     expect(fakeFetch.calls).toHaveLength(1);
