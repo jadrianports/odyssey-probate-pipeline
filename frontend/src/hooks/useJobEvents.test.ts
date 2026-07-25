@@ -261,6 +261,15 @@ describe("useJobEvents", () => {
 
     expect(fakeFetch.calls).toHaveLength(MAX_CONSECUTIVE_ERRORS + 1);
     expect(result.current.giveUp).toBe(false);
+
+    // The fresh reconnect's connection is lazily-opened by the double --
+    // drive it open (WR-01: reconnecting clears as soon as the stream
+    // opens, not only on the next progress event).
+    const afterReset = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+    await act(async () => {
+      afterReset.ping();
+      await Promise.resolve();
+    });
     expect(result.current.reconnecting).toBe(false);
   });
 
