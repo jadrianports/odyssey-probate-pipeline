@@ -15,10 +15,13 @@ signature, never a client-supplied field (T-04-04).
 
 Phase 07 (SEC-01/SEC-02) extends `decode_access_token` with a symmetric
 `required_scope` gate so the same single decode path serves both the
-header-bearer route (`get_current_user`, `required_scope=None`) and the
-short-TTL `scope=="sse"` ticket minted by `POST /sse-token`
-(`get_current_user_from_query`, `required_scope=SSE_SCOPE`) -- no second,
-weaker decode path is introduced (T-04-01).
+general header-bearer route (`get_current_user`, `required_scope=None`)
+and the short-TTL `scope=="sse"` ticket minted by `POST /sse-token`
+(`get_current_user_sse`, `required_scope=SSE_SCOPE`) -- no second,
+weaker decode path is introduced (T-04-01). Phase 09 (SSEH-01/SSEH-02)
+retires the query-parameter SSE auth dependency this module used to
+carry -- the ticket now rides the same `Authorization: Bearer` header
+`get_current_user` already reads.
 """
 
 from __future__ import annotations
@@ -62,14 +65,22 @@ JWT_EXPIRE_MINUTES = int(os.environ.get("JWT_EXPIRE_MINUTES", "60"))
 
 # SEC-01/SEC-02 (Phase 07): the SSE stream's own scoped, short-TTL ticket.
 # `SSE_SCOPE` is the `scope` claim value that marks a token as "stream-only";
-# `SSE_TICKET_EXPIRE_SECONDS` keeps the replay window for a `?token=`-leaked
-# value (access logs/proxies) down to ~60s instead of the general token's
-# 60-minute TTL. Same `os.environ.get(..., default)` convention as above.
+# `SSE_TICKET_EXPIRE_SECONDS` keeps any leaked ticket's replay window down
+# to ~60s instead of the general token's 60-minute TTL -- defense-in-depth
+# on top of Phase 09/D-22 retiring the ticket's query-parameter transport
+# entirely (the ticket now rides only in an Authorization header). Same
+# `os.environ.get(..., default)` convention as above.
 SSE_SCOPE = "sse"
 SSE_TICKET_EXPIRE_SECONDS = int(os.environ.get("SSE_TICKET_EXPIRE_SECONDS", "60"))
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/token")
 
+# D-18 coupling (mirrored on get_current_user_sse below): every SSE auth
+# failure must raise exactly this shared 401, never a 403. The dashboard's
+# client-side classification table (`useJobEvents.ts`) treats 401 as
+# retryable (re-mint + reconnect) and any other 4xx as immediately fatal --
+# a status-code "tidy-up" here would silently convert a recoverable
+# failure into a permanent give-up.
 credentials_exception = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,
     detail="Could not validate credentials",
@@ -132,26 +143,24 @@ def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
     return decode_access_token(token, required_scope=None)
 
 
-def get_current_user_from_query(token: str | None = None) -> dict:
-    """The SSE query-param auth path (D-05, API-05).
+def get_current_user_sse(token: str = Depends(oauth2_scheme)) -> dict:
+    """The authenticated identity for the SSE stream route (D-22).
 
-    Browser `EventSource` cannot set an `Authorization` header, so the SSE
-    route (`GET /jobs/{id}/events?token=...`) takes the token as a plain
-    query parameter instead of a bearer header. Reuses
-    `decode_access_token`'s pinned-algorithm allowlist verbatim (T-04-01) --
-    there is no second, weaker decode path for this route. `token` is
-    optional at the FastAPI-signature level (rather than a required query
-    param) so a wholly missing `?token=...` raises the SAME 401
-    `credentials_exception` as a bad one, instead of FastAPI's generic 422
-    validation error -- both are "not authenticated," not two different
-    failure shapes.
+    Reuses the SAME `OAuth2PasswordBearer` scheme `get_current_user` reads
+    from (`Authorization: Bearer`), differing only in `required_scope=
+    SSE_SCOPE` (T-07-03): a general/scope-less bearer is refused here,
+    only a minted `sse` ticket opens the stream. Replaces the retired
+    query-parameter auth dependency entirely (D-22) -- there is exactly
+    one client, shipped in the same repo and compose stack, so no
+    dual-accept transition window is needed.
 
-    `required_scope=SSE_SCOPE` (Phase 07, SEC-02): a general/scope-less
-    bearer is refused here (T-07-03) -- only a minted `sse` ticket opens
-    the stream.
+    D-18 coupling (mirrored on `credentials_exception` above): every
+    failure here must surface as that same shared 401, never a 403 -- the
+    dashboard's client-side classification table treats 401 as retryable
+    (re-mint + reconnect) and any other 4xx as immediately fatal. A
+    status-code "tidy-up" here would silently convert a recoverable
+    failure into a permanent give-up.
     """
-    if not token:
-        raise credentials_exception
     return decode_access_token(token, required_scope=SSE_SCOPE)
 
 
