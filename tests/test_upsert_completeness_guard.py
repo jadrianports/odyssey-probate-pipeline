@@ -17,7 +17,7 @@ still holds.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -65,7 +65,17 @@ def test_blank_payload_fed_directly_to_sql_leaves_populated_row_untouched(db):
         "filing_date": "",
         "case_type": "",
         "case_status": "",
-        "ts": datetime.now(timezone.utc),
+        # Strictly after the stored `updated_at` BY CONSTRUCTION, rather than by
+        # racing the clock. `_run_case_upsert` classifies "unchanged" by the
+        # returned `updated_at` not matching the `ts` this call passed in, and
+        # `datetime.now()` here is `GetSystemTimeAsFileTime()` with a 15.625ms
+        # resolution -- so a plain `now()` lands in the SAME tick as the seeding
+        # `upsert_case` above often enough to matter (measured: 20 collisions in
+        # 60 runs, each one misreading the belt's correct no-op as an "updated").
+        # The sibling assertion in test_upsert_idempotency.py guards the same
+        # race with a `time.sleep`; deriving the value is deterministic instead
+        # of merely probable, and costs no wall-clock time.
+        "ts": before[3] + timedelta(milliseconds=1),
     }
     result = _run_case_upsert(db, blank_params)
 
