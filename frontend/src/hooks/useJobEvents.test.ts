@@ -791,6 +791,36 @@ describe("useJobEvents", () => {
     expect(fakeFetch.calls[0].init.signal?.aborted).toBe(true);
   });
 
+  it("D-07: teardown is proven despite the upstream abort bug (Azure/fetch-event-source#84)", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    const { result, unmount } = renderHook(() => useJobEvents(1), { wrapper });
+    await waitForCalls(fakeFetch, 1);
+    const conn = fakeFetch.calls[0].controller;
+
+    unmount();
+
+    // Half 1: the hook did its part -- the controller's signal is
+    // aborted.
+    expect(fakeFetch.calls[0].init.signal?.aborted).toBe(true);
+
+    // Half 2: the fake reader deliberately IGNORES signal.aborted (models
+    // the real upstream bug) and keeps delivering whatever is pushed --
+    // the hook must be immune regardless, by independently re-checking
+    // `cancelled` rather than trusting abort() alone.
+    act(() => {
+      conn.emit({ pending: 1, claimed: 1, done: 1, failed: 0, terminal: false });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.snapshot).toBeNull();
+    expect(fakeFetch.calls).toHaveLength(1);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
+  });
+
   it("D-21: a mint that never settles within 10s becomes retryable and reconnects", async () => {
     let capturedSignal: AbortSignal | undefined;
     mockMintSseTicket.mockImplementationOnce(
@@ -826,7 +856,7 @@ describe("useJobEvents", () => {
     expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
   });
 
-  it("D-28/D-29: React 19 StrictMode's mount-cleanup-mount produces exactly one mint and one connection attempt", async () => {
+  it("D-29: React 19 StrictMode's mount-cleanup-mount produces exactly one mint and one connection attempt", async () => {
     const fakeFetch = setupFetch();
     setLiveToken();
 
@@ -842,5 +872,52 @@ describe("useJobEvents", () => {
 
     expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
     expect(fakeFetch.calls).toHaveLength(1);
+  });
+
+  it("D-28: a discarded/replaced effect invocation cannot hand the surviving mount a partially-spent error budget", async () => {
+    // D-29's microtask-yield guard means a StrictMode-discarded invocation
+    // can never itself reach the mint (cancelled is observed before any
+    // side effect) -- so it can never "error once" via that exact race.
+    // D-28's ref-reset is independent, defensive machinery: consecutiveErrorsRef
+    // and backoffStepRef are reset at the TOP of every effect invocation,
+    // not only guarded by D-29's yield. The equivalent, directly
+    // observable scenario is a REAL discarded/replaced invocation: an
+    // effect that has already accumulated real failures over real time,
+    // then gets torn down (here, by a jobId change) and replaced by a
+    // fresh invocation -- which must start with its FULL budget, proving
+    // the reset happens at the top of the effect rather than being
+    // inherited via the refs.
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+
+    const { result, rerender } = renderHook(({ jobId }: { jobId: number }) => useJobEvents(jobId), {
+      wrapper,
+      initialProps: { jobId: 1 },
+    });
+    await advance(0);
+
+    // Accumulate MAX_CONSECUTIVE_ERRORS - 1 failures on job 1 -- one more
+    // failure on this same effect invocation would cross the ceiling.
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      await failLatestAndAdvance(fakeFetch, i);
+    }
+    expect(fakeFetch.calls).toHaveLength(MAX_CONSECUTIVE_ERRORS);
+    expect(result.current.giveUp).toBe(false);
+
+    // Re-render with a NEW jobId: tears down the near-exhausted effect
+    // invocation and starts a fresh one. If the top-of-effect ref reset
+    // did NOT happen, the fresh mount would inherit the near-spent budget
+    // and give up after just ONE more failure.
+    rerender({ jobId: 2 });
+    await advance(0);
+    const freshConnectionCount = fakeFetch.calls.length;
+
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      await failLatestAndAdvance(fakeFetch, i);
+    }
+
+    expect(result.current.giveUp).toBe(false);
+    expect(fakeFetch.calls.length).toBeGreaterThan(freshConnectionCount);
   });
 });
