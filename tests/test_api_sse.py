@@ -3,9 +3,10 @@
 Proves the two hardest constraints in 04-CONTEXT.md's D-07/D-11: every
 streamed count comes from `count_by_status()` (Postgres) -- a Redis nudge
 carries no data, only a wakeup -- and terminal-ness is derived from those
-counts, never asserted by the nudge itself. Also proves the D-05 token-gate
-(missing/invalid ``?token=`` never streams) and the D-09 close-on-terminal
-lifecycle.
+counts, never asserted by the nudge itself. Also proves the header-carried
+auth gate (Phase 09/D-22: a missing/malformed/wrong-scope credential --
+including a valid ticket presented as a URL query parameter -- never
+streams) and the D-09 close-on-terminal lifecycle.
 
 Mirrors `tests/test_api_jobs.py`'s `requires_postgres`/`requires_redis`
 shape (04-PATTERNS.md Test Patterns) -- `_seed_job`/`_seed_work_item` via
@@ -181,9 +182,11 @@ def test_sse_snapshot_on_connect_for_already_terminal_job(api_client, db, pg_poo
     _seed_work_item(db, job_id, "B2", status="failed")
     # Phase 07 (SEC-02): the stream route now accepts only an sse-scoped
     # ticket, not a general bearer -- _viewer_token() would 401 here.
+    # Phase 09 (D-22): the ticket rides an Authorization header, never a
+    # URL query parameter.
     token = _sse_ticket()
 
-    response = api_client.get(f"/jobs/{job_id}/events", params={"token": token})
+    response = api_client.get(f"/jobs/{job_id}/events", headers={"Authorization": f"Bearer {token}"})
 
     assert response.status_code == 200
     lines_iter = iter(response.text.splitlines())
@@ -268,38 +271,20 @@ async def test_sse_zero_case_job_is_terminal_once_finalized(db, pg_pool):
         await gen.aclose()
 
 
-# -- Token gate (D-05) --------------------------------------------------------
-
-
-def test_sse_rejects_missing_or_bad_token(api_client, db):
-    job_id = _seed_job(db)
-
-    missing = api_client.get(f"/jobs/{job_id}/events")
-    assert missing.status_code == 401
-    assert "detail" in missing.json()
-
-    bad = api_client.get(f"/jobs/{job_id}/events", params={"token": "not-a-real-token"})
-    assert bad.status_code == 401
-
-
-def test_sse_rejects_general_bearer(api_client, db):
-    """SEC-02: a general/scope-less bearer can no longer open the stream --
-    only a valid `sse`-scoped ticket may (T-07-03)."""
-    job_id = _seed_job(db)
-
-    response = api_client.get(f"/jobs/{job_id}/events", params={"token": _viewer_token()})
-
-    assert response.status_code == 401
+# -- Auth gate: header-carried sse ticket only (D-18/D-22/D-26) --------------
 
 
 def test_sse_accepts_sse_ticket(api_client, db, pg_pool):
     """SEC-02: a valid, unexpired `sse`-scoped ticket is accepted (200 +
     snapshot), mirroring test_sse_snapshot_on_connect_for_already_terminal_job's
-    read pattern."""
+    read pattern. Phase 09 (D-22/D-26): the ticket rides an Authorization
+    header, never a URL query parameter."""
     job_id = _seed_job(db)
     _seed_work_item(db, job_id, "C1", status="done")
 
-    response = api_client.get(f"/jobs/{job_id}/events", params={"token": _sse_ticket()})
+    response = api_client.get(
+        f"/jobs/{job_id}/events", headers={"Authorization": f"Bearer {_sse_ticket()}"}
+    )
 
     assert response.status_code == 200
     lines_iter = iter(response.text.splitlines())
@@ -307,13 +292,46 @@ def test_sse_accepts_sse_ticket(api_client, db, pg_pool):
     assert only_event == {**count_by_status(pg_pool, job_id), "terminal": True}
 
 
-def test_sse_expired_ticket(api_client, db):
-    """SEC-02/T-07-05: an expired `sse` ticket 401s -- the existing
-    ExpiredSignatureError -> credentials_exception mapping covers the new
-    scoped path too, never a 500."""
+# D-18: 401 is load-bearing here, not cosmetic -- the dashboard's client-side
+# classification table (frontend/src/hooks/useJobEvents.ts) treats 401 as
+# retryable (re-mint + reconnect) and every other 4xx as immediately fatal.
+# A future "tidy-up" to 403 on any of these branches would silently convert
+# a recoverable failure into a permanent give-up, so this sweep asserts 401
+# explicitly on every branch -- never a loose `>= 400` check.
+_AUTH_401_CASES = [
+    pytest.param(lambda: {}, id="no-credential-at-all"),
+    pytest.param(
+        lambda: {"headers": {"Authorization": "Bearer not-a-real-token"}},
+        id="malformed-credential-in-header",
+    ),
+    pytest.param(
+        lambda: {"headers": {"Authorization": f"Bearer {_viewer_token()}"}},
+        id="general-scope-less-bearer-in-header-SEC-02-T-07-03",
+    ),
+    pytest.param(
+        lambda: {
+            "headers": {
+                "Authorization": f"Bearer {_sse_ticket(expires_delta=timedelta(seconds=-5))}"
+            }
+        },
+        id="expired-sse-ticket-in-header-SEC-02-T-07-05",
+    ),
+    pytest.param(
+        # Server-side half of Success Criterion 2 (D-26): the static gate in
+        # plan 09-06 proves the app never SENDS a credential this way; this
+        # case proves the server REFUSES it if anything ever does, even a
+        # ticket that is otherwise valid and unexpired.
+        lambda: {"params": {"token": _sse_ticket()}},
+        id="valid-sse-ticket-as-url-query-parameter-refused-D-26",
+    ),
+]
+
+
+@pytest.mark.parametrize("make_request_kwargs", _AUTH_401_CASES)
+def test_sse_auth_failures_always_return_401(api_client, db, make_request_kwargs):
     job_id = _seed_job(db)
 
-    expired = _sse_ticket(expires_delta=timedelta(seconds=-5))
-    response = api_client.get(f"/jobs/{job_id}/events", params={"token": expired})
+    response = api_client.get(f"/jobs/{job_id}/events", **make_request_kwargs())
 
     assert response.status_code == 401
+    assert "detail" in response.json()
