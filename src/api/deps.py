@@ -104,7 +104,8 @@ def decode_access_token(token: str, *, required_scope: str | None = None) -> dic
       `scope` claim at all" -- an `sse`-scoped ticket is rejected here just
       as hard as a general bearer is rejected below. This closes the
       ticket -> general-route replay direction (T-07-02).
-    - `required_scope="sse"` (used only by the SSE query-param path) means
+    - `required_scope="sse"` (used only by `get_current_user_sse`, which
+      reads the ticket from the `Authorization: Bearer` header, D-22) means
       "this must carry `scope == 'sse'`" -- a general bearer (or any other
       scope) is refused. This closes the general-bearer -> stream direction
       (T-07-03).
