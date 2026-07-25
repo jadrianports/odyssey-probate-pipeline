@@ -116,6 +116,24 @@ describe("useJobEvents", () => {
       expect(new SseTransientError()).toBeInstanceOf(Error);
       expect(new SseFatalError()).toBeInstanceOf(Error);
     });
+
+    it("each class is its own distinct type, matching SSEH-03's own branch vocabulary", () => {
+      const auth = new SseAuthError();
+      const transient = new SseTransientError();
+      const fatal = new SseFatalError();
+
+      expect(auth).toBeInstanceOf(SseAuthError);
+      expect(auth).not.toBeInstanceOf(SseTransientError);
+      expect(auth).not.toBeInstanceOf(SseFatalError);
+
+      expect(transient).toBeInstanceOf(SseTransientError);
+      expect(transient).not.toBeInstanceOf(SseAuthError);
+      expect(transient).not.toBeInstanceOf(SseFatalError);
+
+      expect(fatal).toBeInstanceOf(SseFatalError);
+      expect(fatal).not.toBeInstanceOf(SseAuthError);
+      expect(fatal).not.toBeInstanceOf(SseTransientError);
+    });
   });
 
   it("1a/1b: renders a progress snapshot verbatim, and a second event replaces (never accumulates on) the first -- QUEUE-09", async () => {
@@ -192,6 +210,26 @@ describe("useJobEvents", () => {
     expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
     expect(assignSpy).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("token")).not.toBeNull();
+  });
+
+  it("D-15: an unrecognised raw TypeError rejection from fetch() defaults to transient handling", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+
+    renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    expect(fakeFetch.calls).toHaveLength(1);
+
+    const conn = fakeFetch.calls[0].controller;
+    await act(async () => {
+      conn.failNetwork(new TypeError("Failed to fetch"));
+      await vi.advanceTimersByTimeAsync(BACKOFF_DELAYS_MS[0]);
+    });
+
+    // Transient (retried), not fatal (would give up with no second call).
+    expect(fakeFetch.calls).toHaveLength(2);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
   });
 
   it("5: unmount aborts the connection (init.signal.aborted)", async () => {
@@ -506,11 +544,33 @@ describe("useJobEvents", () => {
     expect(fakeFetch.calls).toHaveLength(2);
   });
 
-  describe("D-09: onopen validates status first, then content-type", () => {
+  describe("D-09: onopen validates status first, then content-type (four-way response-shape sweep)", () => {
+    it("200 + text/event-stream proceeds -- the stream opens and frames dispatch", async () => {
+      const fakeFetch = setupFetch();
+      setLiveToken();
+      const { result } = renderHook(() => useJobEvents(1), { wrapper });
+      await waitForCalls(fakeFetch, 1);
+      const conn = fakeFetch.calls[0].controller;
+
+      act(() => {
+        conn.emit({ pending: 1, claimed: 0, done: 0, failed: 0, terminal: false });
+      });
+      await waitFor(() =>
+        expect(result.current.snapshot).toEqual({ pending: 1, claimed: 0, done: 0, failed: 0, terminal: false }),
+      );
+      // Proceeding means exactly one connection, no reconnect, no giveUp.
+      expect(fakeFetch.calls).toHaveLength(1);
+      expect(result.current.giveUp).toBe(false);
+    });
+
     it.each([
       { name: "401 + application/json (auth, retryable)", status: 401, contentType: "application/json" },
       { name: "500 + text/html (transient, retryable)", status: 500, contentType: "text/html" },
-      { name: "200 + text/html proxy-error trap (transient, retryable)", status: 200, contentType: "text/html" },
+      {
+        name: "200 + text/html proxy-error trap (transient, retryable) -- never opens an empty stream silently",
+        status: 200,
+        contentType: "text/html",
+      },
     ])("$name triggers a reconnect", async ({ status, contentType }) => {
       vi.useFakeTimers();
       const fakeFetch = setupFetch({
@@ -519,31 +579,37 @@ describe("useJobEvents", () => {
       });
       setLiveToken();
 
-      renderHook(() => useJobEvents(1), { wrapper });
+      const { result } = renderHook(() => useJobEvents(1), { wrapper });
       await advance(0);
       expect(fakeFetch.calls).toHaveLength(1);
+      // The trap case in particular must never surface a snapshot -- no
+      // silent empty-stream "success".
+      expect(result.current.snapshot).toBeNull();
 
       await advance(BACKOFF_DELAYS_MS[0]);
 
       expect(fakeFetch.calls).toHaveLength(2);
       expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
+      expect(result.current.snapshot).toBeNull();
     });
   });
 
-  it("D-14: any other 4xx (403) is immediately fatal -- no retry, no re-mint", async () => {
-    vi.useFakeTimers();
-    const fakeFetch = setupFetch({
-      responder: () => ({ status: 403, contentType: "application/json" }),
+  describe("D-14: any other 4xx is immediately fatal -- no retry, no re-mint", () => {
+    it.each([403, 404, 422])("status %i sets giveUp immediately, exactly one fetch call and one mint call", async (status) => {
+      vi.useFakeTimers();
+      const fakeFetch = setupFetch({
+        responder: () => ({ status, contentType: "application/json" }),
+      });
+      setLiveToken();
+
+      const { result } = renderHook(() => useJobEvents(1), { wrapper });
+      await advance(0);
+      await advance(20000);
+
+      expect(result.current.giveUp).toBe(true);
+      expect(fakeFetch.calls).toHaveLength(1);
+      expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
     });
-    setLiveToken();
-
-    const { result } = renderHook(() => useJobEvents(1), { wrapper });
-    await advance(0);
-    await advance(20000);
-
-    expect(result.current.giveUp).toBe(true);
-    expect(fakeFetch.calls).toHaveLength(1);
-    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
   });
 
   it("D-17: a connection open 5s past onopen with zero progress events resets the ceiling", async () => {
