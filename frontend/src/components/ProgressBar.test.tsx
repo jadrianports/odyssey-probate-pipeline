@@ -176,4 +176,69 @@ describe("ProgressBar", () => {
     expect(progressBarSource).not.toMatch(/listJobItems/);
     expect(progressBarSource).not.toMatch(/grid-cols/);
   });
+
+  it("D-16: renders the terminal indicator (not the reconnecting one) when giveUp is true", async () => {
+    vi.mocked(getJob).mockResolvedValue({
+      job_id: 1,
+      status: "running",
+      submitted_at: "2026-07-21T00:00:00Z",
+      reported_count: 100,
+      degraded: null,
+      counts: { pending: 20, claimed: 30, done: 40, failed: 10 },
+    });
+    vi.mocked(useJobEvents).mockReturnValue({
+      snapshot: { pending: 20, claimed: 30, done: 40, failed: 10, terminal: false },
+      reconnecting: false,
+      giveUp: true,
+    });
+
+    renderBar();
+
+    await screen.findByText("100");
+    expect(screen.getByRole("status")).toHaveTextContent("live updates stopped");
+    expect(screen.queryByText("reconnecting...")).not.toBeInTheDocument();
+  });
+
+  it("D-16: giveUp overrides reconnecting -- only the terminal indicator renders when both are true", async () => {
+    vi.mocked(getJob).mockResolvedValue({
+      job_id: 1,
+      status: "running",
+      submitted_at: "2026-07-21T00:00:00Z",
+      reported_count: 100,
+      degraded: null,
+      counts: { pending: 20, claimed: 30, done: 40, failed: 10 },
+    });
+    vi.mocked(useJobEvents).mockReturnValue({
+      snapshot: { pending: 20, claimed: 30, done: 40, failed: 10, terminal: false },
+      reconnecting: true,
+      giveUp: true,
+    });
+
+    renderBar();
+
+    await screen.findByText("100");
+    expect(screen.getByRole("status")).toHaveTextContent("live updates stopped");
+    expect(screen.queryByText("reconnecting...")).not.toBeInTheDocument();
+  });
+
+  it("D-16: renders neither indicator when reconnecting and giveUp are both false", async () => {
+    vi.mocked(getJob).mockResolvedValue({
+      job_id: 1,
+      status: "running",
+      submitted_at: "2026-07-21T00:00:00Z",
+      reported_count: 100,
+      degraded: null,
+      counts: { pending: 20, claimed: 30, done: 40, failed: 10 },
+    });
+    vi.mocked(useJobEvents).mockReturnValue({
+      snapshot: { pending: 20, claimed: 30, done: 40, failed: 10, terminal: false },
+      reconnecting: false,
+      giveUp: false,
+    });
+
+    renderBar();
+
+    await screen.findByText("100");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
 });

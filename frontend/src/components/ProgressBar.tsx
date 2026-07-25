@@ -38,7 +38,7 @@ export interface ProgressBarProps {
 
 export function ProgressBar({ jobId, onTerminal }: ProgressBarProps) {
   const jobQuery = useQuery({ queryKey: ["jobs", jobId], queryFn: () => getJob(jobId) });
-  const { snapshot, reconnecting } = useJobEvents(jobId);
+  const { snapshot, reconnecting, giveUp } = useJobEvents(jobId);
 
   useEffect(() => {
     if (snapshot?.terminal) {
@@ -93,7 +93,11 @@ export function ProgressBar({ jobId, onTerminal }: ProgressBarProps) {
       <div className="flex items-baseline gap-3">
         <span className="text-[28px] leading-[1.2] font-semibold text-zinc-900">{total}</span>
         <span className="text-xs font-semibold text-zinc-500">items</span>
-        {reconnecting ? (
+        {giveUp ? (
+          <span role="status" className="text-xs font-semibold text-zinc-500">
+            live updates stopped
+          </span>
+        ) : reconnecting ? (
           <span role="status" className="text-xs font-semibold text-zinc-500">
             reconnecting...
           </span>
