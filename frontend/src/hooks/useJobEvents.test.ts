@@ -1,55 +1,41 @@
+// Rewritten in place (D-03, 09-CONTEXT.md) onto the byte-level fetch double
+// from frontend/src/test/sseStream.ts (plan 09-02). The suite drives the
+// REAL @microsoft/fetch-event-source parser through a fake `fetch` -- no
+// vi.mock of the transport library anywhere in this file (D-01/D-05).
+//
+// ID-to-test-title mapping (recorded in full in 09-03-SUMMARY.md): every
+// `it()` title below is prefixed with its Test-Carry-Over-Checklist ID
+// (1a/1b/2/3/.../15, N1-N4) or its owning locked decision (D-09/D-13/D-14/
+// D-17/D-19/D-20/D-21/D-28-D-29) so a dropped behaviour is a visible diff,
+// not a silent one (D-03).
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as React from "react";
 import type { ReactNode } from "react";
-import { MAX_CONSECUTIVE_ERRORS, useJobEvents } from "./useJobEvents";
+import {
+  MAX_CONSECUTIVE_ERRORS,
+  SseAuthError,
+  SseFatalError,
+  SseTransientError,
+  useJobEvents,
+} from "./useJobEvents";
 import { mintSseTicket } from "../api/auth";
+import { installFakeFetch, type FakeFetchHandle, type InstallFakeFetchOptions } from "../test/sseStream";
 
-// SEC-03 (Phase 07): useJobEvents' connect() now awaits mintSseTicket()
-// before constructing an EventSource, so the first (and every
-// re-minted) instance appears only after this mock promise resolves --
-// mocked here rather than folded into MockEventSource, per
-// 07-PATTERNS.md.
+// SEC-03 (Phase 07): useJobEvents' connect() awaits mintSseTicket() before
+// opening a stream -- mocked here rather than folded into the fetch double,
+// per 07-PATTERNS.md. D-21's optional `signal` parameter is compatible with
+// a plain vi.fn().mockResolvedValue(...) stub.
 vi.mock("../api/auth", () => ({
   mintSseTicket: vi.fn().mockResolvedValue({ access_token: "mock-ticket", token_type: "bearer" }),
 }));
 
 const mockMintSseTicket = vi.mocked(mintSseTicket);
 
-// Single mocked EventSource class (Vitest + jsdom, no real network, no
-// MSW) -- addEventListener("progress", ...) + a settable onerror, per
-// 05-RESEARCH.md Pattern 1.
-class MockEventSource {
-  static instances: MockEventSource[] = [];
-  url: string;
-  onerror: ((event: Event) => void) | null = null;
-  private listeners: Record<string, Array<(event: MessageEvent) => void>> = {};
-  closed = false;
-
-  constructor(url: string) {
-    this.url = url;
-    MockEventSource.instances.push(this);
-  }
-
-  addEventListener(type: string, listener: (event: MessageEvent) => void): void {
-    (this.listeners[type] ??= []).push(listener);
-  }
-
-  close(): void {
-    this.closed = true;
-  }
-
-  emit(type: string, data: unknown): void {
-    for (const listener of this.listeners[type] ?? []) {
-      listener({ data: JSON.stringify(data) } as MessageEvent);
-    }
-  }
-
-  triggerError(): void {
-    this.onerror?.(new Event("error"));
-  }
-}
+const EVENTS_PATH = "/api/jobs/1/events";
+const BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 8000];
 
 function makeToken(expEpochSeconds: number): string {
   const header = btoa(JSON.stringify({ alg: "HS256" }));
@@ -57,22 +43,61 @@ function makeToken(expEpochSeconds: number): string {
   return `${header}.${payload}.signature`;
 }
 
+function setLiveToken(): void {
+  sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+}
+
 function wrapper({ children }: { children: ReactNode }) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return React.createElement(QueryClientProvider, { client: queryClient }, children);
 }
 
-// Awaits the mint-before-connect handshake (SEC-03): connect() is async,
-// so the Nth EventSource instance only exists once its mint promise has
-// resolved and the microtask queue has drained.
-async function waitForInstanceCount(count: number): Promise<void> {
-  await waitFor(() => expect(MockEventSource.instances).toHaveLength(count));
+function strictWrapper({ children }: { children: ReactNode }) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return React.createElement(
+    React.StrictMode,
+    null,
+    React.createElement(QueryClientProvider, { client: queryClient }, children),
+  );
+}
+
+// Swaps only the stubbed global (fetch, not EventSource) per D-06 -- the
+// beforeEach/afterEach vi.stubGlobal/vi.unstubAllGlobals harness shape is
+// otherwise unchanged from the retired suite.
+function setupFetch(options?: InstallFakeFetchOptions): FakeFetchHandle {
+  const handle = installFakeFetch(options);
+  vi.stubGlobal("fetch", handle.fetch);
+  return handle;
+}
+
+async function waitForCalls(fakeFetch: FakeFetchHandle, count: number): Promise<void> {
+  await waitFor(() => expect(fakeFetch.calls).toHaveLength(count));
+}
+
+// One consistent fake-timer-advance helper (plan's own instruction) for
+// every test that crosses a backoff/mint-timeout/stable-reset boundary --
+// vi.advanceTimersByTimeAsync drains the microtasks a real setTimeout-based
+// await chain produces, unlike the synchronous advanceTimersByTime.
+async function advance(ms: number): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+// Fails the CURRENT (latest) connection at the network layer and advances
+// fake time by the backoff delay for the given (0-indexed) consecutive
+// error count, letting the reconnect attempt land.
+async function failLatestAndAdvance(fakeFetch: FakeFetchHandle, errorIndex: number): Promise<void> {
+  const current = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+  const delay = BACKOFF_DELAYS_MS[Math.min(errorIndex, BACKOFF_DELAYS_MS.length - 1)];
+  await act(async () => {
+    current.failNetwork();
+    await vi.advanceTimersByTimeAsync(delay);
+  });
 }
 
 describe("useJobEvents", () => {
   beforeEach(() => {
-    MockEventSource.instances = [];
-    vi.stubGlobal("EventSource", MockEventSource);
     sessionStorage.clear();
   });
 
@@ -80,332 +105,558 @@ describe("useJobEvents", () => {
     vi.unstubAllGlobals();
     sessionStorage.clear();
     vi.clearAllMocks();
+    if (vi.isFakeTimers()) {
+      vi.useRealTimers();
+    }
   });
 
-  it("renders a progress snapshot verbatim, and a second event replaces (never accumulates on) the first -- QUEUE-09", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  describe("exported error classes (D-15)", () => {
+    it("SseAuthError, SseTransientError and SseFatalError are Error subclasses", () => {
+      expect(new SseAuthError()).toBeInstanceOf(Error);
+      expect(new SseTransientError()).toBeInstanceOf(Error);
+      expect(new SseFatalError()).toBeInstanceOf(Error);
+    });
+  });
+
+  it("1a/1b: renders a progress snapshot verbatim, and a second event replaces (never accumulates on) the first -- QUEUE-09", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
-    const source = MockEventSource.instances[0];
+    await waitForCalls(fakeFetch, 1);
+    const conn = fakeFetch.calls[0].controller;
 
     act(() => {
-      source.emit("progress", { pending: 5, claimed: 1, done: 0, failed: 0, terminal: false });
+      conn.emit({ pending: 5, claimed: 1, done: 0, failed: 0, terminal: false });
     });
-    expect(result.current.snapshot).toEqual({
-      pending: 5,
-      claimed: 1,
-      done: 0,
-      failed: 0,
-      terminal: false,
-    });
+    await waitFor(() =>
+      expect(result.current.snapshot).toEqual({ pending: 5, claimed: 1, done: 0, failed: 0, terminal: false }),
+    );
 
     act(() => {
-      source.emit("progress", { pending: 0, claimed: 0, done: 5, failed: 1, terminal: true });
+      conn.emit({ pending: 0, claimed: 0, done: 5, failed: 1, terminal: true });
     });
-    expect(result.current.snapshot).toEqual({
-      pending: 0,
-      claimed: 0,
-      done: 5,
-      failed: 1,
-      terminal: true,
-    });
+    await waitFor(() =>
+      expect(result.current.snapshot).toEqual({ pending: 0, claimed: 0, done: 5, failed: 1, terminal: true }),
+    );
   });
 
-  it("closes the EventSource when a terminal snapshot arrives", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  it("2: a terminal snapshot aborts the connection and schedules no retry (strengthened)", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
     renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
-    const source = MockEventSource.instances[0];
+    await waitForCalls(fakeFetch, 1);
+    const conn = fakeFetch.calls[0].controller;
 
     act(() => {
-      source.emit("progress", { pending: 0, claimed: 0, done: 5, failed: 0, terminal: true });
+      conn.emit({ pending: 0, claimed: 0, done: 5, failed: 0, terminal: true });
     });
+    await waitFor(() => expect(fakeFetch.calls[0].init.signal?.aborted).toBe(true));
 
-    expect(source.closed).toBe(true);
+    // Give any (absent) reconnect microtask a chance to NOT fire.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fakeFetch.calls).toHaveLength(1);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
   });
 
-  it("on connect() with an expired general token: redirects without opening any EventSource (D-25 dead-session gate)", async () => {
+  it("3: an expired general token redirects without opening any connection (D-25 dead-session gate)", async () => {
+    const fakeFetch = setupFetch();
     sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) - 60));
     const assignSpy = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign: assignSpy });
 
     renderHook(() => useJobEvents(1), { wrapper });
 
-    // SEC-03: the dead-session gate now runs at the TOP of connect(),
-    // BEFORE any mint/EventSource construction -- there is no onerror to
-    // trigger, and no instance is ever created.
     await waitFor(() => expect(assignSpy).toHaveBeenCalledWith("/login?reason=expired"));
 
     expect(sessionStorage.getItem("token")).toBeNull();
-    expect(MockEventSource.instances).toHaveLength(0);
+    expect(fakeFetch.calls).toHaveLength(0);
   });
 
-  it("on onerror with a live token: closes the stale source, re-mints, and opens a fresh EventSource (SEC-03 re-mint, replaces D-12 native auto-reconnect)", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  it("4: a transient failure on a live session re-mints and opens a fresh connection", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
     const assignSpy = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign: assignSpy });
 
-    const { result } = renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
-    const firstSource = MockEventSource.instances[0];
+    renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    expect(fakeFetch.calls).toHaveLength(1);
 
-    act(() => {
-      firstSource.triggerError();
-    });
+    await failLatestAndAdvance(fakeFetch, 0);
 
-    // The old source is closed immediately (stops native auto-reconnect
-    // against the now-stale ticket URL) and a SECOND instance opens once
-    // the re-mint resolves.
-    expect(firstSource.closed).toBe(true);
-    await waitForInstanceCount(2);
-
-    // WR-01 (07-REVIEW.md): reconnecting is cleared as soon as the new
-    // EventSource is constructed -- it no longer waits for the next
-    // "progress" event to report the stream healthy again.
-    expect(result.current.reconnecting).toBe(false);
+    expect(fakeFetch.calls).toHaveLength(2);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
     expect(assignSpy).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("token")).not.toBeNull();
   });
 
-  it("closes the source on unmount", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  it("5: unmount aborts the connection (init.signal.aborted)", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
     const { unmount } = renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
-    const source = MockEventSource.instances[0];
+    await waitForCalls(fakeFetch, 1);
 
     unmount();
 
-    expect(source.closed).toBe(true);
+    expect(fakeFetch.calls[0].init.signal?.aborted).toBe(true);
   });
 
-  // WR-02 (05-REVIEW.md): a 401 NOT caused by session expiry (rotated
-  // JWT_SECRET, revoked/tampered token, or a persistent mint failure) is
-  // indistinguishable from a network blip -- without a ceiling, the
-  // app-driven re-mint+reconnect loop (SEC-03) would retry forever. A
-  // consecutive-error ceiling caps this instead.
-  it("stops retrying after MAX_CONSECUTIVE_ERRORS consecutive onerror events with a live (non-expired) token", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  it("6: stops retrying after MAX_CONSECUTIVE_ERRORS consecutive failures, paced by real backoff", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
     const assignSpy = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign: assignSpy });
 
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
+    await advance(0);
+    expect(fakeFetch.calls).toHaveLength(1);
 
-    // Each onerror closes the current (latest) instance and, below the
-    // ceiling, re-mints a new one -- follow the successive instances.
-    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS; i++) {
-      const current = MockEventSource.instances[MockEventSource.instances.length - 1];
-      const expectedCountAfter =
-        i < MAX_CONSECUTIVE_ERRORS - 1
-          ? MockEventSource.instances.length + 1
-          : MockEventSource.instances.length; // the final error does not open a new instance
-      act(() => {
-        current.triggerError();
-      });
-      if (expectedCountAfter > MockEventSource.instances.length) {
-        await waitForInstanceCount(expectedCountAfter);
-      } else {
-        // Ceiling reached -- give any (absent) re-mint microtask a chance
-        // to NOT fire, then assert no new instance appeared.
-        await act(async () => {
-          await Promise.resolve();
-        });
-      }
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      await failLatestAndAdvance(fakeFetch, i);
+      expect(fakeFetch.calls).toHaveLength(i + 2);
     }
 
-    const lastSource = MockEventSource.instances[MockEventSource.instances.length - 1];
-    expect(lastSource.closed).toBe(true);
+    // The final (5th) error crosses the ceiling: no further attempt.
+    const last = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+    await act(async () => {
+      last.failNetwork();
+      await vi.advanceTimersByTimeAsync(20000);
+    });
+
+    expect(fakeFetch.calls).toHaveLength(MAX_CONSECUTIVE_ERRORS);
     expect(result.current.giveUp).toBe(true);
-    // Never mistaken for the dead-session (expired) case -- no redirect,
-    // token untouched.
     expect(assignSpy).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("token")).not.toBeNull();
   });
 
-  it("resets the consecutive-error counter when a progress event arrives between errors", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  it("7: a progress frame between failures resets the consecutive-error counter", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
+    await advance(0);
 
-    // MAX_CONSECUTIVE_ERRORS - 1 errors, each below the ceiling: each one
-    // closes the current instance and re-mints a fresh one.
     for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
-      const current = MockEventSource.instances[MockEventSource.instances.length - 1];
-      act(() => {
-        current.triggerError();
-      });
-      await waitForInstanceCount(i + 2);
+      await failLatestAndAdvance(fakeFetch, i);
     }
+    expect(fakeFetch.calls).toHaveLength(MAX_CONSECUTIVE_ERRORS);
 
-    // A live progress event on the CURRENT (latest) instance resets the
-    // ceiling before the last error.
-    const beforeReset = MockEventSource.instances[MockEventSource.instances.length - 1];
-    act(() => {
-      beforeReset.emit("progress", { pending: 1, claimed: 0, done: 0, failed: 0, terminal: false });
+    const beforeReset = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+    await act(async () => {
+      beforeReset.emit({ pending: 1, claimed: 0, done: 0, failed: 0, terminal: false });
+      await Promise.resolve();
     });
 
-    // One more error alone must not trip the ceiling -- the progress
-    // event reset the consecutive count, so a fresh reconnect opens.
-    const countBeforeLastError = MockEventSource.instances.length;
-    act(() => {
-      beforeReset.triggerError();
+    // One more error alone must not trip the ceiling now -- the reset
+    // restarted the backoff step too, so the next attempt is 1s away.
+    await act(async () => {
+      beforeReset.failNetwork();
+      await vi.advanceTimersByTimeAsync(BACKOFF_DELAYS_MS[0]);
     });
-    await waitForInstanceCount(countBeforeLastError + 1);
 
+    expect(fakeFetch.calls).toHaveLength(MAX_CONSECUTIVE_ERRORS + 1);
     expect(result.current.giveUp).toBe(false);
-    // WR-01: the fresh reconnect's EventSource construction clears
-    // reconnecting immediately, same as the other onerror-recovery case.
     expect(result.current.reconnecting).toBe(false);
   });
 
-  // --- SEC-03 forward coverage (Task 3) ---------------------------------
-
-  it("mints the ticket BEFORE constructing the first EventSource (SEC-03 mint-before-connect)", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  it("8: mints the ticket BEFORE opening the first connection (SEC-03 mint-before-connect)", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
 
     renderHook(() => useJobEvents(1), { wrapper });
 
     await waitFor(() => expect(mockMintSseTicket).toHaveBeenCalled());
-    // The mint promise must have already resolved (mint-BEFORE-connect,
-    // not mint-in-parallel-with-connect) before the instance exists.
-    await waitForInstanceCount(1);
-    expect(MockEventSource.instances).toHaveLength(1);
+    await waitForCalls(fakeFetch, 1);
+    expect(fakeFetch.calls).toHaveLength(1);
   });
 
-  it("the constructed URL carries the mocked ticket and NEVER the general bearer (SC-4, general bearer never in ?token=)", async () => {
+  it("9/D-11: every connection -- first and every reconnect -- carries no query string, no ticket/bearer substring in the URL, and a plain-object Authorization header equal to Bearer <ticket>, never the general bearer", async () => {
+    vi.useFakeTimers();
     const generalToken = makeToken(Math.floor(Date.now() / 1000) + 3600);
     sessionStorage.setItem("token", generalToken);
+    const fakeFetch = setupFetch();
 
     renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
+    await advance(0);
+    expect(fakeFetch.calls).toHaveLength(1);
 
-    const url = MockEventSource.instances[0].url;
-    expect(url).toContain("mock-ticket");
-    expect(url).not.toContain(encodeURIComponent(generalToken));
-    expect(url).not.toContain(generalToken);
+    await failLatestAndAdvance(fakeFetch, 0);
+    expect(fakeFetch.calls).toHaveLength(2);
+
+    for (const call of fakeFetch.calls) {
+      expect(call.input).toBe(EVENTS_PATH);
+      expect(call.input).not.toContain("?");
+      expect(call.input).not.toContain("mock-ticket");
+      expect(call.input).not.toContain(generalToken);
+      expect(call.input).not.toContain(encodeURIComponent(generalToken));
+      expect(call.init.headers).not.toBeInstanceOf(Headers);
+      const headers = call.init.headers as Record<string, string>;
+      expect(headers.Authorization).toBe("Bearer mock-ticket");
+      expect(headers.Authorization).not.toBe(`Bearer ${generalToken}`);
+    }
   });
 
-  it("re-mints a fresh, independent ticket on every reconnect (re-mint idempotency)", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  it("10: re-mints a fresh, independent ticket on every reconnect", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
 
     renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
+    await advance(0);
     expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
 
-    const firstSource = MockEventSource.instances[0];
-    act(() => {
-      firstSource.triggerError();
-    });
-    await waitForInstanceCount(2);
+    await failLatestAndAdvance(fakeFetch, 0);
 
-    // A second, independent mint call was made for the reconnect --
-    // repeated mints are safe with no shared client state to corrupt.
     expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
-    expect(MockEventSource.instances[1].url).toContain("mock-ticket");
+    expect(fakeFetch.calls).toHaveLength(2);
   });
 
-  it("a mint resolving AFTER unmount opens NO EventSource (concurrency backstop, cancelled guard)", async () => {
+  it("11: a mint resolving AFTER unmount opens no connection (cancelled guard)", async () => {
     let resolveMint!: (value: { access_token: string; token_type: string }) => void;
     mockMintSseTicket.mockReturnValueOnce(
       new Promise((resolve) => {
         resolveMint = resolve;
       }),
     );
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+    const fakeFetch = setupFetch();
+    setLiveToken();
 
     const { unmount } = renderHook(() => useJobEvents(1), { wrapper });
     await waitFor(() => expect(mockMintSseTicket).toHaveBeenCalled());
 
     unmount();
     resolveMint({ access_token: "too-late-ticket", token_type: "bearer" });
-    // Let the resolved mint promise's continuation (if any) run.
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
 
-    expect(MockEventSource.instances).toHaveLength(0);
+    expect(fakeFetch.calls).toHaveLength(0);
   });
 
-  it("overlapping reconnects leave no duplicate open stream (only the latest instance unclosed)", async () => {
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+  it("12: overlapping reconnects leave no duplicate live stream -- only the newest connection's signal is un-aborted", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
 
     renderHook(() => useJobEvents(1), { wrapper });
-    await waitForInstanceCount(1);
+    await advance(0);
+    await failLatestAndAdvance(fakeFetch, 0);
+    await failLatestAndAdvance(fakeFetch, 1);
 
-    act(() => {
-      MockEventSource.instances[0].triggerError();
-    });
-    await waitForInstanceCount(2);
-
-    act(() => {
-      MockEventSource.instances[1].triggerError();
-    });
-    await waitForInstanceCount(3);
-
-    expect(MockEventSource.instances[0].closed).toBe(true);
-    expect(MockEventSource.instances[1].closed).toBe(true);
-    expect(MockEventSource.instances[2].closed).toBe(false);
+    expect(fakeFetch.calls).toHaveLength(3);
+    expect(fakeFetch.calls[0].init.signal?.aborted).toBe(true);
+    expect(fakeFetch.calls[1].init.signal?.aborted).toBe(true);
+    expect(fakeFetch.calls[2].init.signal?.aborted).toBe(false);
   });
 
-  it("on mint failure: opens no EventSource carrying the general bearer and never falls back to the general bearer (mint-failure prohibition)", async () => {
+  it("13: on mint failure, no connection carries the general bearer", async () => {
     mockMintSseTicket.mockRejectedValueOnce(new Error("mint 401"));
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
     const generalToken = makeToken(Math.floor(Date.now() / 1000) + 3600);
     sessionStorage.setItem("token", generalToken);
 
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    await advance(BACKOFF_DELAYS_MS[0]);
 
-    // CR-01 (07-REVIEW.md): the rejected mint retries through the same
-    // ceiling+recursion the onerror path uses, so a single transient
-    // failure recovers on its own -- an EventSource eventually opens
-    // rather than the stream stalling forever at reconnecting=true.
-    await waitForInstanceCount(1);
-
-    // No instance was ever constructed with the general bearer in its URL
-    // -- either zero instances exist, or none carry the general token.
-    for (const instance of MockEventSource.instances) {
-      expect(instance.url).not.toContain(generalToken);
-      expect(instance.url).not.toContain(encodeURIComponent(generalToken));
+    for (const call of fakeFetch.calls) {
+      const headers = call.init.headers as Record<string, string>;
+      expect(headers.Authorization).not.toBe(`Bearer ${generalToken}`);
     }
     expect(result.current.giveUp).toBe(false);
   });
 
-  // CR-01 (07-REVIEW.md): the mintSseTicket()-catch branch inside connect()
-  // previously returned without ever scheduling another attempt -- no
-  // EventSource existed yet, so source.onerror could never fire to drive
-  // recovery either, permanently stalling the feed after one transient
-  // /sse-token failure. These two tests prove the fixed behavior: a
-  // transient mint failure recovers, and persistent mint failures still
-  // reach the SAME giveUp ceiling onerror failures do.
-  it("CR-01: a transient mint failure retries and recovers once mintSseTicket succeeds again", async () => {
+  it("14: CR-01 a transient mint failure retries and recovers", async () => {
     mockMintSseTicket.mockRejectedValueOnce(new Error("mint 401 transient"));
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
 
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    await advance(BACKOFF_DELAYS_MS[0]);
 
-    // The retry (mirroring onerror's void connect()) re-mints -- this
-    // time the default mocked resolution wins -- and opens a fresh
-    // EventSource, proving an actual retry happened, not merely that the
-    // failure state was recorded.
-    await waitForInstanceCount(1);
-
+    expect(fakeFetch.calls).toHaveLength(1);
     expect(result.current.giveUp).toBe(false);
     expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
   });
 
-  it("CR-01: persistent mint failures reach giveUp after MAX_CONSECUTIVE_ERRORS, exercising the mint-failure path of the shared ceiling (not just onerror)", async () => {
+  it("15: CR-01 persistent mint failures reach giveUp after MAX_CONSECUTIVE_ERRORS, sharing the ceiling with onerror", async () => {
     for (let i = 0; i < MAX_CONSECUTIVE_ERRORS; i++) {
       mockMintSseTicket.mockRejectedValueOnce(new Error(`mint 401 persistent #${i}`));
     }
-    sessionStorage.setItem("token", makeToken(Math.floor(Date.now() / 1000) + 3600));
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
 
     const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      await advance(BACKOFF_DELAYS_MS[Math.min(i, BACKOFF_DELAYS_MS.length - 1)]);
+    }
+    await advance(20000);
 
-    await waitFor(() => expect(result.current.giveUp).toBe(true));
-
+    expect(result.current.giveUp).toBe(true);
     expect(mockMintSseTicket).toHaveBeenCalledTimes(MAX_CONSECUTIVE_ERRORS);
-    // A mint that never once succeeds must never open an EventSource.
-    expect(MockEventSource.instances).toHaveLength(0);
+    expect(fakeFetch.calls).toHaveLength(0);
     expect(result.current.reconnecting).toBe(false);
+  });
+
+  it("N1: a progress frame split mid-JSON across chunk boundaries still parses and dispatches", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await waitForCalls(fakeFetch, 1);
+    const conn = fakeFetch.calls[0].controller;
+
+    act(() => {
+      conn.emitSplit({ pending: 2, claimed: 1, done: 3, failed: 0, terminal: false });
+    });
+
+    await waitFor(() =>
+      expect(result.current.snapshot).toEqual({ pending: 2, claimed: 1, done: 3, failed: 0, terminal: false }),
+    );
+  });
+
+  it("N2: a : ping keepalive produces no snapshot change and does not reset the error ceiling", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+
+    await failLatestAndAdvance(fakeFetch, 0); // ceiling=1, 2 connections so far
+
+    const conn = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+    await act(async () => {
+      conn.ping();
+      await Promise.resolve();
+    });
+    expect(result.current.snapshot).toBeNull();
+
+    // If ping had reset the ceiling, only 4 more errors would be needed to
+    // reach giveUp; since it must NOT reset it, exactly 4 more (5 total)
+    // reaches giveUp.
+    for (let i = 1; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      await failLatestAndAdvance(fakeFetch, i);
+    }
+    const last = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+    await act(async () => {
+      last.failNetwork();
+      await vi.advanceTimersByTimeAsync(20000);
+    });
+
+    expect(result.current.giveUp).toBe(true);
+    expect(fakeFetch.calls).toHaveLength(MAX_CONSECUTIVE_ERRORS);
+  });
+
+  it("N3: a clean stream end following a terminal frame resolves without scheduling a retry", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    renderHook(() => useJobEvents(1), { wrapper });
+    await waitForCalls(fakeFetch, 1);
+    const conn = fakeFetch.calls[0].controller;
+
+    act(() => {
+      conn.emit({ pending: 0, claimed: 0, done: 5, failed: 0, terminal: true });
+      conn.endClean();
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fakeFetch.calls).toHaveLength(1);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("N4: a premature stream end with no terminal frame routes into the retry path", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    const conn = fakeFetch.calls[0].controller;
+
+    await act(async () => {
+      conn.emit({ pending: 5, claimed: 0, done: 0, failed: 0, terminal: false });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      conn.endPremature();
+      await vi.advanceTimersByTimeAsync(BACKOFF_DELAYS_MS[0]);
+    });
+
+    expect(fakeFetch.calls).toHaveLength(2);
+  });
+
+  describe("D-09: onopen validates status first, then content-type", () => {
+    it.each([
+      { name: "401 + application/json (auth, retryable)", status: 401, contentType: "application/json" },
+      { name: "500 + text/html (transient, retryable)", status: 500, contentType: "text/html" },
+      { name: "200 + text/html proxy-error trap (transient, retryable)", status: 200, contentType: "text/html" },
+    ])("$name triggers a reconnect", async ({ status, contentType }) => {
+      vi.useFakeTimers();
+      const fakeFetch = setupFetch({
+        responder: (call) =>
+          call.index === 0 ? { status, contentType } : { status: 200, contentType: "text/event-stream" },
+      });
+      setLiveToken();
+
+      renderHook(() => useJobEvents(1), { wrapper });
+      await advance(0);
+      expect(fakeFetch.calls).toHaveLength(1);
+
+      await advance(BACKOFF_DELAYS_MS[0]);
+
+      expect(fakeFetch.calls).toHaveLength(2);
+      expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("D-14: any other 4xx (403) is immediately fatal -- no retry, no re-mint", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch({
+      responder: () => ({ status: 403, contentType: "application/json" }),
+    });
+    setLiveToken();
+
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    await advance(20000);
+
+    expect(result.current.giveUp).toBe(true);
+    expect(fakeFetch.calls).toHaveLength(1);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("D-17: a connection open 5s past onopen with zero progress events resets the ceiling", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    const { result } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+
+    await failLatestAndAdvance(fakeFetch, 0); // ceiling=1
+
+    // The new (2nd) connection opens (lazily, on the first controller
+    // action) and survives 5s with no progress event.
+    const conn = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+    await act(async () => {
+      conn.ping(); // opens the connection without touching the ceiling
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+
+    // Ceiling reset by the stable-open timer -- MAX_CONSECUTIVE_ERRORS - 1
+    // MORE failures (not fewer) are needed to reach giveUp.
+    for (let i = 0; i < MAX_CONSECUTIVE_ERRORS - 1; i++) {
+      await failLatestAndAdvance(fakeFetch, i);
+    }
+    const last = fakeFetch.calls[fakeFetch.calls.length - 1].controller;
+    await act(async () => {
+      last.failNetwork();
+      await vi.advanceTimersByTimeAsync(20000);
+    });
+
+    expect(result.current.giveUp).toBe(true);
+  });
+
+  it("D-19: openWhenHidden true means the library never registers its own visibilitychange listener", async () => {
+    const addSpy = vi.spyOn(document, "addEventListener");
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    renderHook(() => useJobEvents(1), { wrapper });
+    await waitForCalls(fakeFetch, 1);
+
+    expect(addSpy).not.toHaveBeenCalledWith("visibilitychange", expect.anything());
+  });
+
+  it("D-20a: cleanup clears the pending backoff timer -- unmount mid-wait produces no further attempt", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    const { unmount } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+
+    const conn = fakeFetch.calls[0].controller;
+    await act(async () => {
+      conn.failNetwork();
+      await Promise.resolve();
+    });
+
+    unmount();
+    await advance(20000);
+
+    expect(fakeFetch.calls).toHaveLength(1);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("D-20b: cleanup clears the pending stable-reset timer -- unmount before 5s produces no observable reset effect", async () => {
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+    const { unmount } = renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+
+    const conn = fakeFetch.calls[0].controller;
+    await act(async () => {
+      conn.ping(); // opens; arms the stable-reset timer
+      await Promise.resolve();
+    });
+
+    unmount();
+    await advance(20000);
+
+    // No crash, no further fetch/mint call after the timer's original
+    // deadline -- the effect is fully torn down.
+    expect(fakeFetch.calls).toHaveLength(1);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("D-21: a mint that never settles within 10s becomes retryable and reconnects", async () => {
+    mockMintSseTicket.mockImplementationOnce(
+      (signal?: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        }),
+    );
+    vi.useFakeTimers();
+    const fakeFetch = setupFetch();
+    setLiveToken();
+
+    renderHook(() => useJobEvents(1), { wrapper });
+    await advance(0);
+    expect(fakeFetch.calls).toHaveLength(0); // mint still hanging, no connection yet
+
+    await advance(10000); // MINT_TIMEOUT_MS elapses, mint rejects
+    await advance(BACKOFF_DELAYS_MS[0]); // backoff, then reconnect
+
+    expect(fakeFetch.calls).toHaveLength(1);
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(2);
+  });
+
+  it("D-28/D-29: React 19 StrictMode's mount-cleanup-mount produces exactly one mint and one connection attempt", async () => {
+    const fakeFetch = setupFetch();
+    setLiveToken();
+
+    renderHook(() => useJobEvents(1), { wrapper: strictWrapper });
+
+    await waitForCalls(fakeFetch, 1);
+    // Give any (absent) second mint/fetch from the discarded invocation a
+    // chance to NOT happen.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockMintSseTicket).toHaveBeenCalledTimes(1);
+    expect(fakeFetch.calls).toHaveLength(1);
   });
 });
