@@ -45,7 +45,7 @@ export default function JobDetail() {
   // query.data's counts/status live while this page is open; the snapshot
   // itself is not rendered here, only the reconnecting indicator, same UX
   // as ProgressBar.
-  const { reconnecting } = useJobEvents(id);
+  const { reconnecting, giveUp } = useJobEvents(id);
 
   if (query.isLoading) {
     return (
@@ -74,7 +74,11 @@ export default function JobDetail() {
       <div className="flex items-center gap-3">
         <h1 className="text-xl font-semibold text-zinc-900">Job #{job.job_id}</h1>
         <StatusBadge status={job.status} />
-        {reconnecting ? (
+        {giveUp ? (
+          <span role="status" className="text-xs font-semibold text-zinc-500">
+            live updates stopped
+          </span>
+        ) : reconnecting ? (
           <span role="status" className="text-xs font-semibold text-zinc-500">
             reconnecting...
           </span>

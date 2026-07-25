@@ -89,6 +89,38 @@ describe("JobDetail", () => {
     expect(screen.getByRole("status")).toHaveTextContent("reconnecting...");
   });
 
+  it("D-16: renders neither indicator when reconnecting and giveUp are both false", async () => {
+    vi.mocked(getJob).mockResolvedValue(RUNNING_JOB);
+    vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: false, giveUp: false });
+
+    renderJobDetail("42");
+
+    await screen.findByText("Job #42");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("D-16: renders the terminal indicator (not the reconnecting one) when giveUp is true", async () => {
+    vi.mocked(getJob).mockResolvedValue(RUNNING_JOB);
+    vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: false, giveUp: true });
+
+    renderJobDetail("42");
+
+    await screen.findByText("Job #42");
+    expect(screen.getByRole("status")).toHaveTextContent("live updates stopped");
+    expect(screen.queryByText("reconnecting...")).not.toBeInTheDocument();
+  });
+
+  it("D-16: giveUp overrides reconnecting -- only the terminal indicator renders when both are true", async () => {
+    vi.mocked(getJob).mockResolvedValue(RUNNING_JOB);
+    vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: true, giveUp: true });
+
+    renderJobDetail("42");
+
+    await screen.findByText("Job #42");
+    expect(screen.getByRole("status")).toHaveTextContent("live updates stopped");
+    expect(screen.queryByText("reconnecting...")).not.toBeInTheDocument();
+  });
+
   it("renders the job's counts and status badge from the query snapshot", async () => {
     vi.mocked(getJob).mockResolvedValue(RUNNING_JOB);
 
