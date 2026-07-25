@@ -10,9 +10,12 @@ CRUD).
 
 `POST /sse-token` mints a short-TTL (~60s) `scope=="sse"` ticket for a
 header-authenticated caller, gated by the existing `Depends(get_current_user)`
--- no new auth mechanism, no new signing key. Closes `06-SECURITY.md`'s
-AR-06-WR05 residual-medium finding: a `?token=` value captured from any
-log/proxy becomes stale within seconds and useless everywhere else
+-- no new auth mechanism, no new signing key. Originally closed
+`06-SECURITY.md`'s AR-06-WR05 residual-medium finding by keeping a leaked
+ticket's replay window short; Phase 09 (D-22) closes the same finding at
+its source by retiring the query-parameter transport entirely -- the
+ticket now rides only in an `Authorization: Bearer` header, never a URL.
+The short TTL remains valuable defense-in-depth regardless of transport
 (T-07-01).
 """
 

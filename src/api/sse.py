@@ -12,11 +12,14 @@ it is only a wakeup signal to re-read Postgres. Terminal-ness is likewise
 derived from the Postgres counts (`pending == 0 and claimed == 0`), never
 asserted by a Redis message (D-11) -- a nudge only ever triggers a recompute.
 
-Auth rides a redacted query-param token (`?token=...`) since the browser's
-native `EventSource` cannot set an `Authorization` header (D-05); the token
-is decoded via the exact same pinned-algorithm `decode_access_token` path
-the bearer-header flow uses (T-04-01) -- no separate, weaker decode. The
-route logs only a redacted path, never the raw token (T-04-03).
+Auth rides a header-carried, `sse`-scoped ticket (`Authorization: Bearer
+...`), minted by `POST /sse-token` and consumed here via
+`Depends(get_current_user_sse)` (D-22, Phase 09/SSEH-01/SSEH-02) -- the
+retired query-parameter auth path no longer exists. The ticket is decoded
+via the exact same pinned-algorithm `decode_access_token` path the general
+bearer flow uses (T-04-01), differing only by `required_scope=SSE_SCOPE`
+-- no separate, weaker decode. The route logs only the plain events path;
+no credential ever appears in a URL or in this log line (T-04-03).
 
 Reconnect is stateless (D-12): every (re)connect re-emits a fresh snapshot,
 so a dropped connection self-heals with no `Last-Event-ID` bookkeeping.
@@ -31,7 +34,7 @@ from fastapi import APIRouter, Depends
 from fastapi.concurrency import run_in_threadpool
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
-from src.api.deps import get_current_user_from_query, get_pool, get_redis_url
+from src.api.deps import get_current_user_sse, get_pool, get_redis_url
 from src.common.logging import get_logger
 from src.queue.finalize import count_by_status
 
@@ -110,18 +113,23 @@ async def _job_progress_events(job_id: int, pool, redis_url: str) -> AsyncIterat
         # async redis client exists yet) -- always closed, including on
         # client-disconnect cancellation, so no connection ever leaks.
         await redis_client.aclose()
+        # D-30 (Phase 09): the only server-side observable proving this
+        # generator's redis client was actually released -- paired with
+        # the "SSE connect" record below, this is what plan 09-07's
+        # blocking walkthrough greps for (every connect has a disconnect).
+        logger.info("SSE disconnect", extra={"job_id": job_id})
 
 
 @router.get("/jobs/{job_id}/events", response_class=EventSourceResponse)
 async def job_events(
     job_id: int,
-    user: dict = Depends(get_current_user_from_query),
+    user: dict = Depends(get_current_user_sse),
     pool=Depends(get_pool),
     redis_url: str = Depends(get_redis_url),
 ) -> AsyncIterator[ServerSentEvent]:
     logger.info(
-        "SSE connect (path redacted, D-05)",
-        extra={"job_id": job_id, "path": f"/jobs/{job_id}/events?token=[REDACTED]", "user": user["sub"]},
+        "SSE connect",
+        extra={"job_id": job_id, "path": f"/jobs/{job_id}/events", "user": user["sub"]},
     )
     async for event in _job_progress_events(job_id, pool, redis_url):
         yield event
