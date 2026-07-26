@@ -96,6 +96,15 @@ services:
       REDIS_URL: redis://redis:6379/0
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-8}
       REPLAY: ${REPLAY:-true}
+      # 10-05-PLAN.md (D-06, T-10-20): built and unit-tested in Phase 1
+      # (src/sources/odyssey/config.py) but never threaded through compose
+      # until now, so D-06's documented proxy fallback could not have taken
+      # effect inside a container. Empty default means the happy path is
+      # unchanged -- build_odyssey_mounts(None) installs no mount at all,
+      # which is correct because the VPN is a route-level tunnel, not a
+      # proxy. MCAD stays structurally excluded from it via
+      # build_mcad_transport's trust_env=False regardless of this value.
+      ODYSSEY_PROXY_URL: ${ODYSSEY_PROXY_URL:-}
     volumes:
       - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
       - ./tools:/app/tools:ro
@@ -127,6 +136,8 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-odyssey}:${POSTGRES_PASSWORD:-odyssey}@postgres:5432/${POSTGRES_DB:-odyssey}
       REDIS_URL: redis://redis:6379/0
       REPLAY: ${REPLAY:-true}
+      # 10-05-PLAN.md (D-06, T-10-20): see worker's identical comment above.
+      ODYSSEY_PROXY_URL: ${ODYSSEY_PROXY_URL:-}
     volumes:
       - ./tests/fixtures/happy_path:/app/tests/fixtures/happy_path:ro
     depends_on:
