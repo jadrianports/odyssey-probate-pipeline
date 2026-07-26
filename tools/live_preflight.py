@@ -32,10 +32,15 @@ number.
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import statistics
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -44,10 +49,13 @@ if str(_REPO_ROOT) not in sys.path:
     # script invocation puts only `tools/` on sys.path, not the repo root.
     sys.path.insert(0, str(_REPO_ROOT))
 
+import httpx  # noqa: E402
 import redis  # noqa: E402
 
 from src.anonymize import pools  # noqa: E402
 from src.common.logging import get_logger  # noqa: E402
+from src.sources.mcad.enricher import McadEnricher, McadRequestError, McadResponseError  # noqa: E402
+from src.sources.mcad.token import McadTokenAccessor, McadTokenError  # noqa: E402
 from src.throttle.interface import (  # noqa: E402
     MCAD_BURST,
     MCAD_RATE_PER_SEC,
@@ -77,6 +85,12 @@ PREFLIGHT_MD = (
 _DEFAULT_MCAD_NAMES: tuple[str, ...] = tuple(
     name for name in pools.SURNAMES if " " not in name and "-" not in name
 )[:8]
+
+# Narrow, named exception types only -- never a bare `except Exception`
+# (project-wide convention, tests/test_no_silent_except.py's AST gate over
+# src/; tools/ sits outside that gate's walked tree but follows the same
+# discipline by convention, per 10-CONTEXT.md's Conventions to match).
+_MCAD_ERRORS = (McadTokenError, McadRequestError, McadResponseError)
 
 
 def _now_iso() -> str:
@@ -179,6 +193,173 @@ def write_preflight_md(new_sections: dict[str, str]) -> None:
 
 
 # --------------------------------------------------------------------------
+# D-19 -- MCAD 8-way concurrency check
+# --------------------------------------------------------------------------
+
+
+def _wire_mcad(redis_client):
+    """The ONE-shared-accessor MCAD wiring D-19's check must replicate,
+    matching `src/queue/worker.py:667-669` exactly: one `httpx.Client()`,
+    one `McadTokenAccessor`, one `McadEnricher` -- eight independent
+    accessors would measure a topology production never has.
+
+    Returns `(client, accessor, enricher, token_fetch_counter)`.
+    `token_fetch_counter` is a zero-arg callable returning the count of
+    actual token-endpoint requests observed so far, instrumented by
+    wrapping the accessor's own `_fetch_new_token` in a counting closure
+    rather than editing `src/sources/mcad/token.py`.
+    """
+    mcad_throttle = build_mcad_throttle(redis_client)
+    mcad_client = httpx.Client()
+    accessor = McadTokenAccessor(mcad_client, mcad_throttle)
+    enricher = McadEnricher(mcad_client, accessor, mcad_throttle)
+
+    fetch_count = 0
+    original_fetch_new_token = accessor._fetch_new_token
+
+    def _counting_fetch_new_token() -> str:
+        nonlocal fetch_count
+        fetch_count += 1
+        return original_fetch_new_token()
+
+    accessor._fetch_new_token = _counting_fetch_new_token  # type: ignore[method-assign]
+
+    def token_fetch_counter() -> int:
+        return fetch_count
+
+    return mcad_client, accessor, enricher, token_fetch_counter
+
+
+def check_mcad_concurrency(
+    enricher: McadEnricher,
+    names: list[str],
+    *,
+    threads: int = 8,
+    time_fn: Callable[[], float] = time.monotonic,
+    token_fetch_counter: Callable[[], int] | None = None,
+) -> dict:
+    """D-19's MCAD 8-way concurrency probe.
+
+    Fires `threads` concurrent `enricher.lookup(name)` calls (one thread
+    per name, drawn from the first `threads` entries of `names`) against
+    the ONE shared `enricher` the caller wired up via `_wire_mcad`. Never
+    constructs a client, accessor, enricher or throttle itself -- that is
+    what lets a test substitute a fake `enricher` with zero monkeypatching
+    of module internals.
+
+    Returns a result dict carrying `settled`/`reason` (never raises on an
+    expected per-lookup failure) plus aggregate outcome/status-code counts
+    and latencies. `records` never carries a lookup result payload -- only
+    `name_index` (never the name itself), `latency_s`, `outcome`, and for
+    an error `error_class` plus `status_code` when the exception carries
+    one -- so this result can be rendered to a markdown artifact without
+    ever leaking a real property/mailing address (T-10-01).
+    """
+    names_to_run = list(names)[:threads]
+    records: list[dict] = [{} for _ in names_to_run]
+
+    def _one_lookup(index: int, name: str) -> None:
+        start = time_fn()
+        try:
+            result = enricher.lookup(name)
+        except _MCAD_ERRORS as exc:
+            record: dict = {
+                "name_index": index,
+                "latency_s": round(time_fn() - start, 3),
+                "outcome": "error",
+                "error_class": type(exc).__name__,
+            }
+            status_code = getattr(exc, "status_code", None)
+            if status_code is not None:
+                record["status_code"] = status_code
+            records[index] = record
+            return
+        records[index] = {
+            "name_index": index,
+            "latency_s": round(time_fn() - start, 3),
+            "outcome": "hit" if result is not None else "miss",
+        }
+
+    workers = [
+        threading.Thread(target=_one_lookup, args=(index, name))
+        for index, name in enumerate(names_to_run)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+
+    outcomes: dict[str, int] = {}
+    status_codes: dict[int, int] = {}
+    latencies: list[float] = []
+    for record in records:
+        outcomes[record["outcome"]] = outcomes.get(record["outcome"], 0) + 1
+        latencies.append(record["latency_s"])
+        if "status_code" in record:
+            code = record["status_code"]
+            status_codes[code] = status_codes.get(code, 0) + 1
+
+    all_errored = outcomes.get("error", 0) == len(names_to_run)
+
+    result: dict = {
+        "run_at": _now_iso(),
+        "threads": len(names_to_run),
+        "token_fetches": token_fetch_counter() if token_fetch_counter is not None else 0,
+        "outcomes": outcomes,
+        "latency_min_s": min(latencies) if latencies else 0.0,
+        "latency_max_s": max(latencies) if latencies else 0.0,
+        "latency_median_s": round(statistics.median(latencies), 3) if latencies else 0.0,
+        "status_codes": status_codes,
+        "throttled": 429 in status_codes,
+        "settled": not all_errored,
+        "records": records,
+    }
+    if all_errored:
+        result["reason"] = (
+            f"all {len(names_to_run)} MCAD lookups raised an error; see per-thread "
+            "records for error_class/status_code detail"
+        )
+    return result
+
+
+def _render_mcad_concurrency_body(data: dict) -> str:
+    """Markdown body for the `MCAD 8-Way Concurrency` heading.
+
+    Counts, status codes and latencies only. `data["records"]` never
+    carries a lookup result payload (only `name_index`/`latency_s`/
+    `outcome`/`error_class`/`status_code`), so rendering it verbatim
+    cannot leak a property/mailing address (T-10-01).
+    """
+    lines = [f"Run at: {data['run_at']}", ""]
+    lines.append(f"Threads: {data['threads']}")
+    lines.append(
+        "Token fetches observed (token-endpoint requests, not get_token() "
+        f"calls): {data['token_fetches']}"
+    )
+    lines.append(f"Settled: {data['settled']}")
+    if not data["settled"]:
+        lines.append(f"Reason: {data.get('reason', '')}")
+    lines.append("")
+    lines.append(f"Outcome counts: {json.dumps(data['outcomes'], sort_keys=True)}")
+    lines.append(f"Status codes observed: {json.dumps(data['status_codes'], sort_keys=True)}")
+    lines.append(f"Throttled (429 observed): {data['throttled']}")
+    lines.append(
+        "Latency (s) min / median / max: "
+        f"{data['latency_min_s']} / {data['latency_median_s']} / {data['latency_max_s']}"
+    )
+    lines.append("")
+    lines.append(
+        "Per-thread records (name_index, latency_s, outcome, error_class, "
+        "status_code only -- never a lookup payload):"
+    )
+    lines.append("")
+    lines.append("```json")
+    lines.append(json.dumps(data["records"], indent=2, sort_keys=True))
+    lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -211,11 +392,28 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 2
 
-    # D-19's check itself lands in the next plan task -- this shell only
-    # proves the CLI surface, the shared-throttle builders, and the
-    # merge-by-heading artifact writer.
-    write_preflight_md({})
-    return 0
+    exit_code = 0
+    new_sections: dict[str, str] = {}
+
+    if args.mcad_concurrency:
+        names = [name.strip() for name in args.mcad_names.split(",") if name.strip()]
+        redis_client = build_redis_client()
+        mcad_client, _accessor, enricher, token_fetch_counter = _wire_mcad(redis_client)
+        try:
+            data = check_mcad_concurrency(enricher, names, token_fetch_counter=token_fetch_counter)
+        finally:
+            mcad_client.close()
+        new_sections["MCAD 8-Way Concurrency"] = _render_mcad_concurrency_body(data)
+        _log(
+            f"mcad-concurrency: settled={data['settled']} "
+            f"token_fetches={data['token_fetches']} throttled={data['throttled']} "
+            f"latency_median_s={data['latency_median_s']}"
+        )
+        if not data["settled"]:
+            exit_code = 1
+
+    write_preflight_md(new_sections)
+    return exit_code
 
 
 if __name__ == "__main__":
