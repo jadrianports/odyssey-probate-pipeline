@@ -54,8 +54,17 @@ import redis  # noqa: E402
 
 from src.anonymize import pools  # noqa: E402
 from src.common.logging import get_logger  # noqa: E402
+from src.queue.consumer import extract_case_ids  # noqa: E402
 from src.sources.mcad.enricher import McadEnricher, McadRequestError, McadResponseError  # noqa: E402
 from src.sources.mcad.token import McadTokenAccessor, McadTokenError  # noqa: E402
+from src.sources.odyssey.errors import (  # noqa: E402
+    AuthExpiredError,
+    BlockedError,
+    IncompleteCaseError,
+    ParserDriftError,
+)
+from src.sources.odyssey.httpx_source import HttpxOdysseySource  # noqa: E402
+from src.sources.odyssey.parser import parse_case_detail  # noqa: E402
 from src.throttle.interface import (  # noqa: E402
     MCAD_BURST,
     MCAD_RATE_PER_SEC,
@@ -360,6 +369,209 @@ def _render_mcad_concurrency_body(data: dict) -> str:
 
 
 # --------------------------------------------------------------------------
+# D-02/D-03 -- dry-run gate (stages 2-4) with severity classification
+# --------------------------------------------------------------------------
+
+# D-03: the exact fields the CRM CSV depends on. `case_number`/`filing_date`
+# are read straight off the parsed `ValidatedCase`
+# (`src/validation/completeness.py`); `name`/`role`/`address` are read off
+# its first `Party` -- these are that module's own field spellings, never
+# guessed. Drift in any of these produces a worthless CRM deliverable and
+# aborts the dry-run; drift anywhere else (`case_type`, `case_status`,
+# `gender`, `dod`, `attorney`, `attorney_phone`) is merely interesting and
+# is logged to the friction log while the run proceeds (D-03's severity
+# rule).
+CRM_LOAD_BEARING_FIELDS: tuple[str, ...] = ("case_number", "filing_date", "name", "role", "address")
+
+_CASE_LEVEL_FIELDS: tuple[str, ...] = (
+    "case_number",
+    "case_id",
+    "filing_date",
+    "case_type",
+    "case_status",
+)
+_PARTY_LEVEL_FIELDS: tuple[str, ...] = (
+    "role",
+    "name",
+    "address",
+    "gender",
+    "dod",
+    "attorney",
+    "attorney_phone",
+)
+
+
+def _field_presence(case: object) -> dict[str, bool]:
+    """Map every parsed field name to a bool -- never the value itself
+    (T-10-10). Case-level scalar fields are read straight off `case`;
+    party-level fields are read off the first parsed party only -- a
+    dry-run fetches and parses exactly one CaseDetail page, so there is
+    exactly one party list to judge blank-ness against.
+    """
+    presence: dict[str, bool] = {name: bool(getattr(case, name)) for name in _CASE_LEVEL_FIELDS}
+    parties = getattr(case, "parties", None) or []
+    first_party = parties[0] if parties else None
+    for name in _PARTY_LEVEL_FIELDS:
+        presence[name] = bool(getattr(first_party, name, None)) if first_party is not None else False
+    return presence
+
+
+def check_dry_run(
+    source,
+    *,
+    date_from: str,
+    date_to: str,
+    parse_fn: Callable[[str, dict], object] = parse_case_detail,
+) -> dict:
+    """D-02's stages 2-4 dry run, through `source`'s own public methods only
+    (never a reimplementation of session/search/detail), plus D-03's
+    severity classification.
+
+    Stage 1 of D-02 (the container-side `/healthz` portal probe) is
+    deliberately NOT run here -- it is a separate operator command against
+    the running stack (`src/api/health.py::_check_portal_live`), recorded
+    by plan 10-06. This function starts at stage 2.
+
+    Never raises: an `AuthExpiredError`/`BlockedError` from `new_session`,
+    `fetch_search` or `fetch_detail` (a `BlockedError` here is D-10's
+    immediate-stop signal) and a `ParserDriftError`/`IncompleteCaseError`
+    from `parse_fn` are all caught and folded into the returned result dict.
+    """
+    stages: list[dict] = []
+    result: dict = {"run_at": _now_iso(), "stages": stages}
+
+    def _run_stage(name: str, fn: Callable[[], object]) -> tuple[object | None, bool]:
+        start = time.monotonic()
+        try:
+            value = fn()
+        except (AuthExpiredError, BlockedError) as exc:
+            stages.append(
+                {
+                    "name": name,
+                    "ok": False,
+                    "duration_s": round(time.monotonic() - start, 3),
+                    "error_class": type(exc).__name__,
+                }
+            )
+            result["settled"] = False
+            result["reason"] = f"{name} raised {type(exc).__name__}"
+            return None, False
+        stages.append({"name": name, "ok": True, "duration_s": round(time.monotonic() - start, 3)})
+        return value, True
+
+    _, ok = _run_stage("session", source.new_session)
+    if not ok:
+        return result
+
+    search_html, ok = _run_stage("search", lambda: source.fetch_search(date_from, date_to))
+    if not ok:
+        return result
+    case_ids = extract_case_ids(search_html)
+    stages[-1]["rows"] = len(case_ids)
+    if not case_ids:
+        result["settled"] = False
+        result["rows"] = 0
+        result["reason"] = "search returned zero case ids for the dry-run range"
+        return result
+
+    case_id = case_ids[0]
+    detail_html, ok = _run_stage("detail", lambda: source.fetch_detail(case_id))
+    if not ok:
+        return result
+    stages[-1]["case_id"] = case_id
+
+    parse_start = time.monotonic()
+    try:
+        case = parse_fn(detail_html, {"case_id": case_id, "case_number": ""})
+    except (ParserDriftError, IncompleteCaseError) as exc:
+        stages.append(
+            {
+                "name": "parse",
+                "ok": False,
+                "duration_s": round(time.monotonic() - parse_start, 3),
+                "error_class": type(exc).__name__,
+            }
+        )
+        result.update(
+            {
+                "settled": True,
+                "severity": "abort",
+                "case_id": case_id,
+                "rows": len(case_ids),
+            }
+        )
+        return result
+
+    stages.append(
+        {"name": "parse", "ok": True, "duration_s": round(time.monotonic() - parse_start, 3)}
+    )
+
+    field_presence = _field_presence(case)
+    blank_load_bearing = [
+        name for name in CRM_LOAD_BEARING_FIELDS if not field_presence.get(name, False)
+    ]
+    blank_other = sorted(
+        name
+        for name, present in field_presence.items()
+        if not present and name not in CRM_LOAD_BEARING_FIELDS
+    )
+
+    result.update(
+        {
+            "settled": True,
+            "case_id": case_id,
+            "rows": len(case_ids),
+            "field_presence": field_presence,
+            "blank_load_bearing_fields": blank_load_bearing,
+            "blank_other_fields": blank_other,
+            "severity": "abort" if blank_load_bearing else "log-and-continue",
+        }
+    )
+    return result
+
+
+def _render_dry_run_body(data: dict) -> str:
+    """Markdown body for the `D-02 Dry Run` heading.
+
+    `field_presence` values are booleans only (T-10-10) -- never a parsed
+    field value -- so rendering the result verbatim cannot leak a real
+    party name, address, or date of death.
+    """
+    lines = [f"Run at: {data['run_at']}", ""]
+    lines.append(f"Settled: {data.get('settled')}")
+    if not data.get("settled"):
+        lines.append(f"Reason: {data.get('reason', '')}")
+    if "severity" in data:
+        lines.append(f"Severity: {data['severity']}")
+    if "rows" in data:
+        lines.append(f"Search rows: {data['rows']}")
+    if "case_id" in data:
+        lines.append(f"CaseID used: {data['case_id']}")
+    lines.append("")
+    lines.append("Stages:")
+    lines.append("")
+    lines.append("```json")
+    lines.append(json.dumps(data["stages"], indent=2, sort_keys=True))
+    lines.append("```")
+    if "field_presence" in data:
+        lines.append("")
+        lines.append("Field presence (booleans only, never a value):")
+        lines.append("")
+        lines.append("```json")
+        lines.append(json.dumps(data["field_presence"], indent=2, sort_keys=True))
+        lines.append("```")
+        lines.append("")
+        lines.append(
+            "Blank load-bearing fields (D-03 abort trigger): "
+            f"{data.get('blank_load_bearing_fields', [])}"
+        )
+        lines.append(
+            f"Blank other fields (logged, not aborted): {data.get('blank_other_fields', [])}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -386,9 +598,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Comma-separated surnames for --mcad-concurrency "
         "(default: 8 synthetic surnames from src/anonymize/pools.py)",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="D-02 stages 2-4: mint a session, one narrow date search, one "
+        "CaseDetail fetched and parsed, classified by D-03's severity rule "
+        "(requires US/VPN egress)",
+    )
+    parser.add_argument(
+        "--dry-run-from",
+        default="06/01/2026",
+        help="--dry-run's narrow search range start date (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--dry-run-to",
+        default="06/07/2026",
+        help="--dry-run's narrow search range end date (default: %(default)s)",
+    )
     args = parser.parse_args(argv)
 
-    if not any([args.mcad_concurrency]):
+    if not any([args.mcad_concurrency, args.dry_run]):
         parser.print_help()
         return 2
 
@@ -410,6 +639,19 @@ def main(argv: list[str] | None = None) -> int:
             f"latency_median_s={data['latency_median_s']}"
         )
         if not data["settled"]:
+            exit_code = 1
+
+    if args.dry_run:
+        redis_client = build_redis_client()
+        odyssey_throttle = build_odyssey_throttle(redis_client)
+        source = HttpxOdysseySource(throttle=odyssey_throttle)
+        data = check_dry_run(source, date_from=args.dry_run_from, date_to=args.dry_run_to)
+        new_sections["D-02 Dry Run"] = _render_dry_run_body(data)
+        _log(
+            f"dry-run: settled={data.get('settled')} severity={data.get('severity')} "
+            f"rows={data.get('rows')} case_id={data.get('case_id')}"
+        )
+        if not (data.get("settled") and data.get("severity") == "log-and-continue"):
             exit_code = 1
 
     write_preflight_md(new_sections)
