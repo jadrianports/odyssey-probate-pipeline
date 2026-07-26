@@ -39,8 +39,9 @@ catches drift on the next live run, not on the next CI run.
 ## These fixtures are linkable, not unlinkable
 
 The anonymizer (`src/anonymize/anonymizer.py`, D-20) scrubs every
-person-identifying value -- party names, the case-caption "Estate of: ..."
-heading, street addresses, attorney names/phones, dates of death and birth --
+person-identifying value -- party names, the case-caption heading ("Estate of"
+plus the decedent name), street addresses, attorney names/phones, dates of
+death and birth --
 and replaces each with a deterministic synthetic value drawn from a public,
 committed pool (`src/anonymize/pools.py`). It deliberately **keeps** case
 numbers, CaseIDs, filing dates, case types, and case statuses: they carry no

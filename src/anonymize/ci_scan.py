@@ -57,16 +57,32 @@ _AKA_SPLIT_RE = re.compile(r"\s+[Aa]lso\s+[Kk]nown\s+[Aa]s\b")
 # anonymizer already claims to cover would be defense in depth in name only.
 _ESTATE_CAPTION_RE = re.compile(r"Estate of:\s*([^<\n]+)")
 
-# Two non-phone contexts where a 7/10-digit phone-CANDIDATE match is structural, not
-# PII (D-20 explicitly keeps CaseIDs and case numbers -- neither carries personal
-# detail). Measured against real captured detail pages (Plan 07's live capture): every
-# non-reserved-range phone-shaped match that survives anonymization falls into one of
-# these two categories -- a `CaseID=NNNNNNN` cross-reference in a related-case href, or
-# the portal's own `YYYY-NNNNNNN` cause-number format -- never an actual undetected
-# attorney phone number. Neither of the two patterns synthetic fixtures (Plan 03/04)
-# ever exercised, since a hand-authored fixture had no reason to include a
-# cross-reference link or a full cause-number string.
+# Non-phone contexts where a 7/10-digit phone-CANDIDATE match is structural, not PII
+# (D-20 explicitly keeps CaseIDs and case numbers -- neither carries personal detail).
+# Measured against real captured detail pages (Plan 07's live capture): every
+# non-reserved-range phone-shaped match that survives anonymization in HTML falls into
+# one of the first two categories -- a `CaseID=NNNNNNN` cross-reference in a
+# related-case href, or the portal's own `YYYY-NNNNNNN` cause-number format -- never an
+# actual undetected attorney phone number.
+#
+# Widening `scan_path` to JSON/Markdown (this plan) surfaced two more structural shapes
+# that only exist in this repo's own committed test-fixture metadata, never in scraped
+# portal HTML: the sidecar/manifest JSON files' `"case_id"`/`"CaseID"` key-value pairs
+# (tests/fixtures/benchmark_caseids.json, tests/fixtures/happy_path/detail_*.json,
+# tests/fixtures/scenarios/manifest.json) and prose that names a CaseID without the
+# HTML href's `=` separator (tests/fixtures/scenarios/manifest.json's own commentary).
+# Confirmed by running the widened scan_path against the full committed fixture tree
+# before this addition existed: every one of the resulting findings was one of these
+# two new shapes, none was a real phone number.
 _CASE_ID_QUERY_RE = re.compile(r"CaseID=$")
+_CASE_ID_JSON_KEY_RE = re.compile(r'"(?:case_id|CaseID)":\s*"$')
+_CASE_ID_PROSE_RE = re.compile(r"CaseID\s+$")
+# tests/fixtures/benchmark_caseids.json stores its CaseID list as a bare JSON array
+# ("case_ids": ["2876734", ...]) -- each element has no per-item key immediately
+# before it (only the array's own opening key does), so the fixed-window checks above
+# cannot see it. _in_case_id_array walks back to the nearest unclosed array whose key
+# names case IDs instead.
+_CASE_ID_ARRAY_KEY_RE = re.compile(r'"(?:case_ids?|CaseIDs?)":\s*\[')
 _CAUSE_NUMBER_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}-$")
 
 # Search-results-page "Style/Defendant Info" column -- mirrors anonymizer.py's
@@ -117,29 +133,76 @@ def scan_text(text: str, source: str = "<text>") -> list[Finding]:
     return findings
 
 
+# Widened from a single glob (previously "*.html" only) so this scanner covers
+# every artifact type this phase's live-topology benchmark pair and
+# preflight/friction records can actually land as: the benchmark artifacts are
+# JSON and Markdown. `.txt` is included so a plain-text dump of a failure list
+# is covered too. Before this widening, pointing scan_path at benchmarks/
+# silently scanned zero files and exited 0 -- a clean scan that never actually
+# read anything.
+SCANNED_GLOBS: tuple[str, ...] = ("*.html", "*.json", "*.md", "*.txt")
+
+
+class ScanDecodeError(ValueError):
+    """Raised when a file matched by SCANNED_GLOBS is not valid UTF-8.
+
+    A file this gate cannot decode is a file it did not actually check --
+    silently skipping it (via errors="ignore"/"replace") would let real PII
+    through unexamined instead of failing loudly. Carries the offending path
+    so `main` can name it without echoing any file content.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        super().__init__(f"{path}: not valid UTF-8, cannot be scanned")
+
+
 def scan_path(root: Path) -> list[Finding]:
-    """Walk every `.html` file under `root` and aggregate findings, in a stable
-    (sorted-path) order so two runs over the same tree agree exactly.
+    """Walk every file matching `SCANNED_GLOBS` under `root` and aggregate
+    findings, in a stable (sorted-path) order across all globs -- never
+    grouped by glob -- so two runs over the same tree agree exactly. The
+    matched-file set is a union (a Python `set`, deduplicated by resolved
+    identity), so a file matched by more than one pattern is read and scanned
+    exactly once and can never produce a duplicate `Finding`. Each file is
+    read as UTF-8; a file whose bytes are not valid UTF-8 raises
+    `ScanDecodeError` rather than being silently skipped.
     """
     findings: list[Finding] = []
     root = Path(root)
     if not root.exists():
         return findings
-    for html_file in sorted(root.rglob("*.html")):
-        text = html_file.read_text(encoding="utf-8")
-        findings.extend(scan_text(text, source=str(html_file)))
+    matched = sorted({p for pattern in SCANNED_GLOBS for p in root.rglob(pattern)})
+    for file in matched:
+        try:
+            text = file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise ScanDecodeError(file) from None
+        findings.extend(scan_text(text, source=str(file)))
     return findings
 
 
 def main(argv: list[str] | None = None) -> int:
     """`python -m src.anonymize.ci_scan <path>` -- exit 0 on a clean tree, non-zero with
-    findings printed to stderr (never the matched value) on a dirty one.
+    findings printed to stderr (never the matched value) on a dirty one. Every path
+    argument is scanned, not just the first; a decode failure on any matched file is a
+    separate non-zero exit that names the offending path and reason, never any file
+    content.
     """
     args = sys.argv[1:] if argv is None else argv
     if not args:
         print("usage: python -m src.anonymize.ci_scan <path>", file=sys.stderr)
         return 2
-    findings = scan_path(Path(args[0]))
+    findings: list[Finding] = []
+    for arg in args:
+        try:
+            findings.extend(scan_path(Path(arg)))
+        except ScanDecodeError as exc:
+            print(
+                f"{exc.path}: could not be decoded as UTF-8 -- scan aborted, "
+                "file content withheld",
+                file=sys.stderr,
+            )
+            return 3
     if findings:
         for finding in findings:
             print(
@@ -189,14 +252,41 @@ def _is_reserved_fictional_phone(matched: str) -> bool:
     return False
 
 
+def _in_case_id_array(text: str, start: int) -> bool:
+    """True if `start` falls inside a still-open JSON array whose key names case IDs
+    (e.g. `"case_ids": [...]`) -- see the comment above `_CASE_ID_ARRAY_KEY_RE`.
+    """
+    prefix = text[:start]
+    last_key_end = None
+    for match in _CASE_ID_ARRAY_KEY_RE.finditer(prefix):
+        last_key_end = match.end()
+    if last_key_end is None:
+        return False
+    depth = 1
+    for char in prefix[last_key_end:]:
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return False
+    return True
+
+
 def _is_structural_identifier_context(text: str, start: int) -> bool:
     """True if the phone-shaped match starting at `start` is immediately preceded by
     a known non-phone structural-identifier context -- see the module-level comment
-    above `_CASE_ID_QUERY_RE` for what these two contexts are and why they are
+    above `_CASE_ID_QUERY_RE` for what these contexts are and why they are
     D-20-permitted rather than PII.
     """
     context = text[max(0, start - 12) : start]
-    return bool(_CASE_ID_QUERY_RE.search(context) or _CAUSE_NUMBER_YEAR_RE.search(context))
+    return bool(
+        _CASE_ID_QUERY_RE.search(context)
+        or _CASE_ID_JSON_KEY_RE.search(context)
+        or _CASE_ID_PROSE_RE.search(context)
+        or _CAUSE_NUMBER_YEAR_RE.search(context)
+        or _in_case_id_array(text, start)
+    )
 
 
 def _scan_phones(text: str, source: str) -> list[Finding]:
