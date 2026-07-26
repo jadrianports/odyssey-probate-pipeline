@@ -64,6 +64,7 @@ from src.sources.odyssey.errors import (  # noqa: E402
     ParserDriftError,
 )
 from src.sources.odyssey.httpx_source import HttpxOdysseySource  # noqa: E402
+from src.sources.odyssey.pager import is_truncated  # noqa: E402
 from src.sources.odyssey.parser import parse_case_detail  # noqa: E402
 from src.throttle.interface import (  # noqa: E402
     MCAD_BURST,
@@ -572,6 +573,135 @@ def _render_dry_run_body(data: dict) -> str:
 
 
 # --------------------------------------------------------------------------
+# D-17 -- 200-row-cap cross-validation
+# --------------------------------------------------------------------------
+
+# Two adjacent, non-overlapping halves of the D-08 harvest window whose
+# shared edge (06/15 -> 06/16) is exactly the boundary the adjacency check
+# in `check_cross_validate` probes.
+DEFAULT_SUB_RANGES: tuple[tuple[str, str], ...] = (
+    ("06/01/2026", "06/15/2026"),
+    ("06/16/2026", "06/30/2026"),
+)
+
+
+def check_cross_validate(
+    source,
+    *,
+    date_from: str,
+    date_to: str,
+    sub_ranges: tuple[tuple[str, str], ...] = DEFAULT_SUB_RANGES,
+) -> dict:
+    """D-17's 200-row-cap cross-validation: search POSTs only, `fetch_detail`
+    is never called.
+
+    Compares `source.collect_all_pages` (the SUBJECT under validation)
+    against a union built independently from `is_truncated`/
+    `extract_case_ids` over the full window and each of `sub_ranges` (the
+    VALIDATING mechanism). `collect_all_pages`'s own output is read only
+    into `chunked_ids` and is never merged into the union -- T-10-12's
+    self-validation trap this check must not fall into.
+
+    Sets, not sequences, are compared throughout -- CaseID order is
+    explicitly not part of the contract. Difference lists are sorted only
+    when emitted, so two runs over identical input produce byte-identical
+    output.
+    """
+    full_html = source.fetch_search(date_from, date_to)
+    full_truncated = is_truncated(full_html)
+    full_rows = len(extract_case_ids(full_html))
+
+    sub_range_records: list[dict] = []
+    union_ids: set[str] = set()
+    duplicated: set[str] = set()
+    for sub_from, sub_to in sub_ranges:
+        sub_html = source.fetch_search(sub_from, sub_to)
+        sub_ids = set(extract_case_ids(sub_html))
+        # Shared-edge adjacency test: an id already in the union that also
+        # appears in this sub-range means two adjacent sub-ranges overlapped
+        # rather than partitioned.
+        duplicated |= union_ids & sub_ids
+        sub_range_records.append(
+            {
+                "date_from": sub_from,
+                "date_to": sub_to,
+                "rows": len(sub_ids),
+                "truncated": is_truncated(sub_html),
+            }
+        )
+        union_ids |= sub_ids
+
+    chunked_pages = source.collect_all_pages(date_from, date_to)
+    chunked_ids: set[str] = set()
+    for page_html in chunked_pages:
+        chunked_ids |= set(extract_case_ids(page_html))
+
+    missing_ids = sorted(chunked_ids - union_ids)
+    extra_ids = sorted(union_ids - chunked_ids)
+    duplicated_ids = sorted(duplicated)
+    passed = not duplicated_ids and not missing_ids and not extra_ids
+
+    result: dict = {
+        "run_at": _now_iso(),
+        "settled": True,
+        "full_truncated": full_truncated,
+        "full_rows": full_rows,
+        "sub_ranges": sub_range_records,
+        "union_count": len(union_ids),
+        "chunked_count": len(chunked_ids),
+        "duplicated_ids": duplicated_ids,
+        "missing_ids": missing_ids,
+        "extra_ids": extra_ids,
+        "passed": passed,
+    }
+    if not full_truncated:
+        result["reason"] = (
+            "full-window search did not trip the 200-row truncation cap -- "
+            "the window genuinely holds under 200 rows; this is data, not a failure"
+        )
+    return result
+
+
+def _render_cross_validate_body(data: dict) -> str:
+    """Markdown body for the `D-17 200-Row Cap Cross-Validation` heading.
+
+    CaseIDs are D-20-permitted content (they carry no personal detail), so
+    the difference lists are rendered verbatim.
+    """
+    lines = [f"Run at: {data['run_at']}", ""]
+    lines.append(f"Passed: {data['passed']}")
+    lines.append(f"Full-window truncated (at 200-row cap): {data['full_truncated']}")
+    lines.append(f"Full-window rows: {data['full_rows']}")
+    if "reason" in data:
+        lines.append(f"Reason: {data['reason']}")
+    lines.append("")
+    lines.append(f"Union count (independent sub-range fetches): {data['union_count']}")
+    lines.append(f"Chunked count (collect_all_pages, the subject): {data['chunked_count']}")
+    lines.append(f"Duplicated CaseIDs (shared-edge overlap): {data['duplicated_ids']}")
+    lines.append(f"Missing CaseIDs (in chunked, absent from union): {data['missing_ids']}")
+    lines.append(f"Extra CaseIDs (in union, absent from chunked): {data['extra_ids']}")
+    lines.append("")
+    lines.append("Sub-ranges:")
+    lines.append("")
+    lines.append("```json")
+    lines.append(json.dumps(data["sub_ranges"], indent=2, sort_keys=True))
+    lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
+def _parse_sub_ranges(raw: str) -> list[tuple[str, str]]:
+    """Parse `--sub-ranges`'s semicolon-separated `from,to` pairs."""
+    ranges: list[tuple[str, str]] = []
+    for chunk in raw.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        sub_from, sub_to = (part.strip() for part in chunk.split(",", 1))
+        ranges.append((sub_from, sub_to))
+    return ranges
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -615,9 +745,31 @@ def main(argv: list[str] | None = None) -> int:
         default="06/07/2026",
         help="--dry-run's narrow search range end date (default: %(default)s)",
     )
+    parser.add_argument(
+        "--cross-validate",
+        action="store_true",
+        help="D-17: 200-row-cap cross-validation, search requests only, "
+        "never fetch_detail (requires US/VPN egress)",
+    )
+    parser.add_argument(
+        "--window-from",
+        default="06/01/2026",
+        help="--cross-validate's full-window search start date (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--window-to",
+        default="06/30/2026",
+        help="--cross-validate's full-window search end date (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--sub-ranges",
+        default="06/01/2026,06/15/2026;06/16/2026,06/30/2026",
+        help="Semicolon-separated from,to pairs for --cross-validate's "
+        "independent sub-range fetches (default: %(default)s)",
+    )
     args = parser.parse_args(argv)
 
-    if not any([args.mcad_concurrency, args.dry_run]):
+    if not any([args.mcad_concurrency, args.dry_run, args.cross_validate]):
         parser.print_help()
         return 2
 
@@ -641,18 +793,39 @@ def main(argv: list[str] | None = None) -> int:
         if not data["settled"]:
             exit_code = 1
 
-    if args.dry_run:
+    if args.dry_run or args.cross_validate:
+        # One shared HttpxOdysseySource instance across both flags when both
+        # are given in one invocation -- one client, one session, mirroring
+        # tools/recon_portal.py's own one-source-per-run rule.
         redis_client = build_redis_client()
         odyssey_throttle = build_odyssey_throttle(redis_client)
         source = HttpxOdysseySource(throttle=odyssey_throttle)
-        data = check_dry_run(source, date_from=args.dry_run_from, date_to=args.dry_run_to)
-        new_sections["D-02 Dry Run"] = _render_dry_run_body(data)
-        _log(
-            f"dry-run: settled={data.get('settled')} severity={data.get('severity')} "
-            f"rows={data.get('rows')} case_id={data.get('case_id')}"
-        )
-        if not (data.get("settled") and data.get("severity") == "log-and-continue"):
-            exit_code = 1
+
+        if args.dry_run:
+            data = check_dry_run(source, date_from=args.dry_run_from, date_to=args.dry_run_to)
+            new_sections["D-02 Dry Run"] = _render_dry_run_body(data)
+            _log(
+                f"dry-run: settled={data.get('settled')} severity={data.get('severity')} "
+                f"rows={data.get('rows')} case_id={data.get('case_id')}"
+            )
+            if not (data.get("settled") and data.get("severity") == "log-and-continue"):
+                exit_code = 1
+
+        if args.cross_validate:
+            sub_ranges = _parse_sub_ranges(args.sub_ranges)
+            data = check_cross_validate(
+                source,
+                date_from=args.window_from,
+                date_to=args.window_to,
+                sub_ranges=sub_ranges,
+            )
+            new_sections["D-17 200-Row Cap Cross-Validation"] = _render_cross_validate_body(data)
+            _log(
+                f"cross-validate: passed={data['passed']} full_rows={data['full_rows']} "
+                f"union_count={data['union_count']} chunked_count={data['chunked_count']}"
+            )
+            if not data["passed"]:
+                exit_code = 1
 
     write_preflight_md(new_sections)
     return exit_code
