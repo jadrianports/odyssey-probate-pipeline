@@ -6,11 +6,14 @@ here is hand-authored and fictional -- realistic *shape*, never real *data*.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pytest
 
 from src.anonymize import pools
 from src.anonymize.anonymizer import anonymize_html
-from src.anonymize.ci_scan import Finding, scan_path, scan_text
+from src.anonymize.ci_scan import Finding, ScanDecodeError, main, scan_path, scan_text
 
 NAME_CELL_TEMPLATE = (
     "<table><tr>"
@@ -152,6 +155,102 @@ def test_scan_path_over_committed_fixture_tree_yields_no_findings():
     fixtures_dir = Path(__file__).parent / "fixtures"
     findings = scan_path(fixtures_dir)
     assert findings == [], f"committed fixtures tripped the PII scan: {findings}"
+
+
+# --- SCANNED_GLOBS widening (D-22, this plan) -----------------------------------------
+#
+# Extends scan_path's coverage from "*.html" only to html/json/md/txt, and main() from
+# args[0] only to every path argument. See src/anonymize/ci_scan.py:120-131's prior
+# state (module docstring / RESEARCH.md Pitfall 3) for exactly what was missing.
+
+
+def test_scan_path_walks_json_and_md_files(tmp_path: Path):
+    (tmp_path / "a.json").write_text(
+        json.dumps({"note": REAL_SHAPED_CORPUS}), encoding="utf-8"
+    )
+    (tmp_path / "b.md").write_text(_synthetic_corpus(), encoding="utf-8")
+    findings = scan_path(tmp_path)
+    assert any(f.file.endswith("a.json") for f in findings)
+    assert not any(f.file.endswith("b.md") for f in findings)
+
+
+def test_scan_path_walks_txt_files(tmp_path: Path):
+    (tmp_path / "c.txt").write_text(REAL_SHAPED_CORPUS, encoding="utf-8")
+    findings = scan_path(tmp_path)
+    assert any(f.file.endswith("c.txt") for f in findings)
+
+
+def test_scan_path_is_sorted_and_deterministic_across_globs(tmp_path: Path):
+    (tmp_path / "a.txt").write_text(REAL_SHAPED_CORPUS, encoding="utf-8")
+    (tmp_path / "b.html").write_text(REAL_SHAPED_CORPUS, encoding="utf-8")
+    (tmp_path / "c.json").write_text(
+        json.dumps({"note": REAL_SHAPED_CORPUS}), encoding="utf-8"
+    )
+    (tmp_path / "d.md").write_text(REAL_SHAPED_CORPUS, encoding="utf-8")
+
+    first = scan_path(tmp_path)
+    second = scan_path(tmp_path)
+    assert first == second
+    assert first, "expected every planted file to trip at least one finding"
+
+    files_in_order = [f.file for f in first]
+    assert files_in_order == sorted(files_in_order), (
+        "findings must be ordered by path across all globs, never grouped by "
+        "which glob pattern matched"
+    )
+    # a.txt sorts first by path even though "*.txt" is the LAST pattern in
+    # SCANNED_GLOBS -- if ordering were grouped by glob, b.html's findings
+    # would appear first instead. This is the proof ordering is truly
+    # sorted-path, not glob-order.
+    assert files_in_order[0].endswith("a.txt")
+
+
+def test_scan_path_scans_each_file_once(tmp_path: Path):
+    """A file can only match one of the four (disjoint-by-extension) globs today,
+    but the union-then-sorted-set construction in scan_path must still be proven to
+    never emit a duplicate Finding for a single matched file."""
+    (tmp_path / "only.json").write_text(
+        json.dumps({"phone": "Attorney phone: 713-956-9400"}), encoding="utf-8"
+    )
+    findings = scan_path(tmp_path)
+    assert len(findings) == 1
+
+
+def test_scan_path_empty_inputs_return_no_findings(tmp_path: Path):
+    assert scan_path(tmp_path / "does-not-exist") == []
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    assert scan_path(empty_dir) == []
+
+    zero_byte_dir = tmp_path / "zero-byte"
+    zero_byte_dir.mkdir()
+    (zero_byte_dir / "empty.json").write_bytes(b"")
+    assert scan_path(zero_byte_dir) == []
+
+
+def test_scan_path_rejects_non_utf8_file_loudly(tmp_path: Path, capsys):
+    (tmp_path / "bad.json").write_bytes(b"\xff\xfe not utf-8")
+
+    with pytest.raises(ScanDecodeError):
+        scan_path(tmp_path)
+
+    exit_code = main([str(tmp_path)])
+    captured = capsys.readouterr()
+    assert exit_code != 0
+    assert "bad.json" in captured.err
+
+
+def test_main_scans_every_path_argument(tmp_path: Path):
+    """Against the pre-change main (scan_path(Path(args[0])) only), this fails --
+    the second directory's finding would never be seen."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (second / "leak.md").write_text(REAL_SHAPED_CORPUS, encoding="utf-8")
+
+    assert main([str(first), str(second)]) == 1
 
 
 def test_entity_encoded_address_span_locates_the_address_not_the_file_head():
