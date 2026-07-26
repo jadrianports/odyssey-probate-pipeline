@@ -6,6 +6,7 @@ VALIDATION.md's pinned path for TRAN-06.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 
 import httpx
@@ -318,3 +319,95 @@ def test_mid_pagination_expiry_reauths_and_the_collected_row_set_is_complete():
         r for r in transport.recorded_requests if r.method == "GET" and str(r.url) == SEARCH
     ]
     assert len(session_requests) == 2, "one re-auth mid-pagination, not more"
+
+
+# -- Task 3: passive session-age instrumentation (D-18, LIVE-02) ------------
+#
+# Verifies HttpxOdysseySource.session_age_s and the two log fields it feeds
+# (`session_age_s` on establishment, `expired_session_age_s` on re-auth)
+# without altering a single control-flow decision -- every test above this
+# marker must keep passing unmodified.
+
+
+class _FakeClock:
+    """Returns each value from a fixed sequence in order, repeating the final
+    value once exhausted -- deterministic, no wall-clock wait, mirrors the
+    plan's `time_fn` injection seam (`McadTokenAccessor`'s own pattern)."""
+
+    def __init__(self, values: list[float]) -> None:
+        self._values = list(values)
+
+    def __call__(self) -> float:
+        if len(self._values) > 1:
+            return self._values.pop(0)
+        return self._values[0]
+
+
+def test_session_age_s_is_none_before_establishment():
+    source = HttpxOdysseySource(transport=ScriptedTransport({}), throttle=_fast_throttle())
+    assert source.session_age_s is None
+
+
+def test_session_age_s_reflects_injected_time_fn_advance():
+    clock = _FakeClock([100.0, 1400.0])
+    sequences: dict[SemanticKey, list[httpx.Response]] = {_SESSION_KEY: [_session_step("one")]}
+    transport = ScriptedTransport(sequences)
+    source = HttpxOdysseySource(transport=transport, throttle=_fast_throttle(), time_fn=clock)
+
+    source.new_session()
+
+    assert source.session_age_s == 1300
+    assert isinstance(source.session_age_s, int)
+
+
+def test_new_session_logs_one_record_with_session_age_s_field(caplog):
+    sequences: dict[SemanticKey, list[httpx.Response]] = {_SESSION_KEY: [_session_step("one")]}
+    transport = ScriptedTransport(sequences)
+    source = HttpxOdysseySource(transport=transport, throttle=_fast_throttle())
+
+    with caplog.at_level(logging.INFO, logger="src.sources.odyssey.httpx_source"):
+        source.new_session()
+
+    established = [r for r in caplog.records if r.msg == "odyssey session established"]
+    assert len(established) == 1
+    assert established[0].session_age_s == 0
+
+
+def test_reauth_logs_expired_session_age_s_captured_before_reset(caplog):
+    case_id = "2876734"
+    detail_key = semantic_key(httpx.Request("GET", f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"))
+    sequences: dict[SemanticKey, list[httpx.Response]] = {
+        _SESSION_KEY: [_session_step("old"), _session_step("new")],
+        detail_key: _detail_sequence(case_id),
+    }
+    transport = _RecordingScriptedTransport(sequences)
+    clock = _FakeClock([100.0, 1500.0, 1500.0])
+    source = HttpxOdysseySource(transport=transport, throttle=_fast_throttle(), time_fn=clock)
+
+    with caplog.at_level(logging.WARNING, logger="src.sources.odyssey.httpx_source"):
+        source.fetch_detail(case_id)
+
+    reauth_records = [r for r in caplog.records if r.msg == "session re-authenticated"]
+    assert len(reauth_records) == 1
+    assert reauth_records[0].expired_session_age_s == 1400
+    assert isinstance(reauth_records[0].expired_session_age_s, int)
+
+
+def test_no_log_record_leaks_a_session_cookie_name(caplog):
+    case_id = "2876734"
+    detail_key = semantic_key(httpx.Request("GET", f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"))
+    sequences: dict[SemanticKey, list[httpx.Response]] = {
+        _SESSION_KEY: [_session_step("old"), _session_step("new")],
+        detail_key: _detail_sequence(case_id),
+    }
+    transport = _RecordingScriptedTransport(sequences)
+    source = HttpxOdysseySource(transport=transport, throttle=_fast_throttle())
+
+    with caplog.at_level(logging.INFO, logger="src.sources.odyssey.httpx_source"):
+        source.fetch_detail(case_id)
+
+    forbidden = ("ASP.NET_SessionId", ".ASPXFORMSPUBLICACCESS")
+    for record in caplog.records:
+        assert not any(name in str(record.msg) for name in forbidden)
+        for value in record.__dict__.values():
+            assert not any(name in str(value) for name in forbidden)

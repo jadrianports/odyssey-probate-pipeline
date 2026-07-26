@@ -47,6 +47,7 @@ selected, and retries the same request exactly once — see
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import TypeVar
@@ -128,6 +129,7 @@ class HttpxOdysseySource:
         *,
         throttle: RateLimiter | None = None,
         transport: httpx.BaseTransport | None = None,
+        time_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         """Construct without touching the network.
 
@@ -135,12 +137,18 @@ class HttpxOdysseySource:
         plan's own test suite) — production callers never pass it, and the
         default `httpx.HTTPTransport` (optionally proxied per `config.mounts`)
         is what actually reaches the portal.
+
+        `time_fn` is a test-only seam mirroring `McadTokenAccessor.__init__`'s
+        own injectable `time_fn` (`src/sources/mcad/token.py`) — it backs
+        `session_age_s`'s arithmetic so a test can advance it deterministically
+        instead of sleeping for real.
         """
         self._config = config or OdysseyConfig()
         self._throttle: RateLimiter = throttle or InProcessTokenBucket(
             ODYSSEY_RATE_PER_SEC, ODYSSEY_BURST
         )
         self._logger = get_logger(__name__)
+        self._time_fn = time_fn
 
         client_kwargs: dict[str, object] = {
             "follow_redirects": True,
@@ -154,6 +162,23 @@ class HttpxOdysseySource:
 
         self._node_soup: BeautifulSoup | None = None
         self._session_established = False
+        self._session_established_at: float | None = None
+
+    # -- session-age instrumentation (D-18 passive half, LIVE-02) ---------
+
+    @property
+    def session_age_s(self) -> int | None:
+        """Whole seconds since this instance's session was last (re-)established.
+
+        `None` before `new_session()` has ever succeeded. Deliberately an
+        `int`, not a float: the value only ever feeds a categorical
+        classification (`tools/live_ttl_probe.py::classify_ttl_kind`), and
+        reporting sub-second precision would invite a threshold comparison
+        where none belongs.
+        """
+        if self._session_established_at is None:
+            return None
+        return int(self._time_fn() - self._session_established_at)
 
     # -- cross-cutting request seam --------------------------------------
 
@@ -221,6 +246,12 @@ class HttpxOdysseySource:
         Follows the 302 Login.aspx -> 302 default.aspx bounce (the client is
         constructed with `follow_redirects=True`) and asserts both expected
         cookie names landed in the jar.
+
+        On success, logs one INFO record carrying `session_age_s`: the age
+        of the session just replaced (0 on a first establishment), captured
+        before the new timestamp overwrites it -- D-18's passive half, the
+        measurement that answers whether the 20-minute TTL bites in practice.
+        Never logs a cookie name or value.
         """
         self._do_request("GET", SEARCH)
         missing = [name for name in _SESSION_COOKIE_NAMES if name not in self.client.cookies]
@@ -231,6 +262,9 @@ class HttpxOdysseySource:
             log_failure(self._logger, err, url=SEARCH)
             raise err
         self._session_established = True
+        prior_age = self.session_age_s or 0
+        self._session_established_at = self._time_fn()
+        self._logger.info("odyssey session established", extra={"session_age_s": prior_age})
 
     def _ensure_session(self) -> None:
         if not self._session_established:
@@ -258,13 +292,25 @@ class HttpxOdysseySource:
         node-select page. Skipped when no node-select had happened yet —
         forcing one for a pure detail-fetch retry would be an unrequested
         extra request against a public server.
+
+        Also records `expired_session_age_s`, the age (in whole seconds) of
+        the session that just raised `AuthExpiredError`, captured before
+        `new_session()` resets the timestamp -- D-18's passive measurement of
+        whether the 20-minute TTL bites in practice. This does not make
+        renewal clock-driven: the field is observational only, recorded
+        because a re-auth is already happening, never a trigger for one.
         """
         outcome = retry_state.outcome
         exc = outcome.exception() if outcome is not None else None
         case_id = getattr(exc, "case_id", None)
+        expired_age = self.session_age_s
         self._logger.warning(
             "session re-authenticated",
-            extra={"trigger": "auth-expired", "case_id": case_id},
+            extra={
+                "trigger": "auth-expired",
+                "case_id": case_id,
+                "expired_session_age_s": expired_age,
+            },
         )
         had_node_selected = self._node_soup is not None
         self._session_established = False
