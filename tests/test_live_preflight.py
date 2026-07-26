@@ -9,21 +9,30 @@ internals.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import threading
 
 import tools.live_preflight as live_preflight
 from src.sources.mcad.enricher import McadRequestError
+from src.sources.odyssey.errors import ParserDriftError
+from src.sources.odyssey.pager import TRUNCATION_WARNING
 from src.throttle.interface import (
     MCAD_BURST,
     MCAD_RATE_PER_SEC,
     ODYSSEY_BURST,
     ODYSSEY_RATE_PER_SEC,
 )
+from src.validation.completeness import Party, ValidatedCase
 from tools.live_preflight import (
+    _render_cross_validate_body,
+    _render_dry_run_body,
     _render_mcad_concurrency_body,
     _split_sections,
     build_mcad_throttle,
     build_odyssey_throttle,
+    check_cross_validate,
+    check_dry_run,
     check_mcad_concurrency,
     main,
     write_preflight_md,
@@ -221,3 +230,325 @@ def test_write_preflight_md_merges_and_preserves_other_sections(tmp_path, monkey
     sections = _split_sections(written)
     assert sections["Heading A"].strip() == "Updated A body."
     assert sections["Heading B"].strip() == "Original B body, must survive untouched."
+
+
+# ---------------------------------------------------------------------------
+# check_dry_run / check_cross_validate -- shared fake source
+# ---------------------------------------------------------------------------
+
+
+def _search_page(case_ids: list[str]) -> str:
+    """Real-shaped-enough search-results HTML: one `CaseID=` link per id,
+    matching `src.queue.consumer._CASE_ID_LINK_RE`.
+    """
+    links = "".join(f"<a href='CaseDetail.aspx?CaseID={case_id}'>x</a>" for case_id in case_ids)
+    return f"<html><body>{links}</body></html>"
+
+
+def _truncated_page(case_ids: list[str]) -> str:
+    return _search_page(case_ids) + TRUNCATION_WARNING
+
+
+class _FakeSource:
+    """`new_session`/`fetch_search`/`fetch_detail`/`collect_all_pages` return
+    canned HTML from a per-test map; every call is recorded in `calls`, in
+    order, so a test can assert stage/call ordering.
+
+    `search_htmls`, when given, is consumed sequentially across successive
+    `fetch_search` calls (the full-window call first, then one per
+    sub-range, matching `check_cross_validate`'s own call order). Otherwise
+    every `fetch_search` call returns the fixed `search_html`.
+    """
+
+    def __init__(
+        self,
+        *,
+        search_html: str = "",
+        search_htmls: list[str] | None = None,
+        detail_html: str = "",
+        pages: list[str] | None = None,
+    ) -> None:
+        self.calls: list[str] = []
+        self._search_html = search_html
+        self._search_htmls = list(search_htmls) if search_htmls is not None else None
+        self._search_index = 0
+        self._detail_html = detail_html
+        self._pages = pages if pages is not None else []
+
+    def new_session(self) -> None:
+        self.calls.append("new_session")
+
+    def fetch_search(self, date_from: str, date_to: str) -> str:
+        self.calls.append("fetch_search")
+        if self._search_htmls is not None:
+            html = self._search_htmls[self._search_index]
+            self._search_index += 1
+            return html
+        return self._search_html
+
+    def fetch_detail(self, case_id: str) -> str:
+        self.calls.append("fetch_detail")
+        return self._detail_html
+
+    def collect_all_pages(self, date_from: str, date_to: str) -> list[str]:
+        self.calls.append("collect_all_pages")
+        return self._pages
+
+
+def _complete_case(case_id: str = "123") -> ValidatedCase:
+    return ValidatedCase(
+        case_number="24-12345-P1",
+        case_id=case_id,
+        filing_date="06/01/2026",
+        case_type="Probate",
+        case_status="Open",
+        parties=[Party(role="Decedent", name="Jane Doe", address="123 Main St, Conroe, TX 77301")],
+    )
+
+
+# ---------------------------------------------------------------------------
+# check_dry_run
+# ---------------------------------------------------------------------------
+
+
+def test_dry_run_happy_path_returns_log_and_continue():
+    source = _FakeSource(search_html=_search_page(["123"]), detail_html="<html>detail</html>")
+
+    result = check_dry_run(
+        source,
+        date_from="06/01/2026",
+        date_to="06/07/2026",
+        parse_fn=lambda html, info: _complete_case(info["case_id"]),
+    )
+
+    assert result["settled"] is True
+    assert result["severity"] == "log-and-continue"
+    assert [stage["name"] for stage in result["stages"]] == ["session", "search", "detail", "parse"]
+    assert all(stage["ok"] for stage in result["stages"])
+    assert source.calls == ["new_session", "fetch_search", "fetch_detail"]
+
+
+def test_dry_run_parser_drift_aborts():
+    source = _FakeSource(search_html=_search_page(["123"]), detail_html="<html>detail</html>")
+
+    def _raiser(html: str, info: dict) -> ValidatedCase:
+        raise ParserDriftError("structural anchors absent", case_id=info["case_id"])
+
+    result = check_dry_run(source, date_from="06/01/2026", date_to="06/07/2026", parse_fn=_raiser)
+
+    assert result["severity"] == "abort"
+    assert result["stages"][-1]["error_class"] == "ParserDriftError"
+
+
+def test_dry_run_blank_load_bearing_field_aborts():
+    source = _FakeSource(search_html=_search_page(["123"]), detail_html="<html>detail</html>")
+
+    def _blank_case_number(html: str, info: dict) -> ValidatedCase:
+        return dataclasses.replace(_complete_case(info["case_id"]), case_number="")
+
+    result = check_dry_run(
+        source, date_from="06/01/2026", date_to="06/07/2026", parse_fn=_blank_case_number
+    )
+
+    assert result["severity"] == "abort"
+    assert "case_number" in result["blank_load_bearing_fields"]
+
+
+def test_dry_run_blank_non_load_bearing_field_continues():
+    source = _FakeSource(search_html=_search_page(["123"]), detail_html="<html>detail</html>")
+
+    def _blank_case_type(html: str, info: dict) -> ValidatedCase:
+        return dataclasses.replace(_complete_case(info["case_id"]), case_type="")
+
+    result = check_dry_run(
+        source, date_from="06/01/2026", date_to="06/07/2026", parse_fn=_blank_case_type
+    )
+
+    assert result["severity"] == "log-and-continue"
+    assert "case_type" in result["blank_other_fields"]
+
+
+def test_dry_run_empty_search_returns_unsettled_and_skips_detail():
+    source = _FakeSource(search_html="<html><body>no results</body></html>")
+    parse_called = {"value": False}
+
+    def _parse_fn(html: str, info: dict) -> ValidatedCase:
+        parse_called["value"] = True
+        return _complete_case(info["case_id"])
+
+    result = check_dry_run(
+        source, date_from="06/01/2026", date_to="06/07/2026", parse_fn=_parse_fn
+    )
+
+    assert result["settled"] is False
+    assert result["reason"]
+    assert "fetch_detail" not in source.calls
+    assert parse_called["value"] is False
+
+
+def test_dry_run_records_field_presence_without_values():
+    source = _FakeSource(search_html=_search_page(["123"]), detail_html="<html>detail</html>")
+    sentinel_case = ValidatedCase(
+        case_number="SENTINEL-FIELD-VALUE",
+        case_id="123",
+        filing_date="SENTINEL-FIELD-VALUE",
+        case_type="SENTINEL-FIELD-VALUE",
+        case_status="SENTINEL-FIELD-VALUE",
+        parties=[
+            Party(
+                role="SENTINEL-FIELD-VALUE",
+                name="SENTINEL-FIELD-VALUE",
+                address="SENTINEL-FIELD-VALUE",
+                gender="SENTINEL-FIELD-VALUE",
+                dod="SENTINEL-FIELD-VALUE",
+                attorney="SENTINEL-FIELD-VALUE",
+                attorney_phone="SENTINEL-FIELD-VALUE",
+            )
+        ],
+    )
+
+    result = check_dry_run(
+        source,
+        date_from="06/01/2026",
+        date_to="06/07/2026",
+        parse_fn=lambda html, info: sentinel_case,
+    )
+    rendered = _render_dry_run_body(result)
+
+    assert all(isinstance(value, bool) for value in result["field_presence"].values())
+    assert "SENTINEL-FIELD-VALUE" not in json.dumps(result)
+    assert "SENTINEL-FIELD-VALUE" not in rendered
+
+
+# ---------------------------------------------------------------------------
+# check_cross_validate
+# ---------------------------------------------------------------------------
+
+_TWO_HALVES = [("06/01/2026", "06/15/2026"), ("06/16/2026", "06/30/2026")]
+
+
+def test_cross_validate_clean_partition_passes():
+    source = _FakeSource(
+        search_htmls=[_truncated_page(["1", "2", "3"]), _search_page(["1", "2"]), _search_page(["3"])],
+        pages=[_search_page(["1", "2", "3"])],
+    )
+
+    result = check_cross_validate(
+        source, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES
+    )
+
+    assert result["passed"] is True
+    assert result["full_truncated"] is True
+    assert result["duplicated_ids"] == []
+    assert result["missing_ids"] == []
+    assert result["extra_ids"] == []
+
+
+def test_cross_validate_detects_duplicate_at_shared_edge():
+    source = _FakeSource(
+        search_htmls=[_truncated_page(["1", "2", "3"]), _search_page(["1", "2"]), _search_page(["2", "3"])],
+        pages=[_search_page(["1", "2", "3"])],
+    )
+
+    result = check_cross_validate(
+        source, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES
+    )
+
+    assert result["duplicated_ids"] == ["2"]
+    assert result["passed"] is False
+
+
+def test_cross_validate_detects_gap_against_chunked_result():
+    source = _FakeSource(
+        search_htmls=[_truncated_page(["1", "2", "3"]), _search_page(["1"]), _search_page(["2"])],
+        pages=[_search_page(["1", "2", "3"])],
+    )
+
+    result = check_cross_validate(
+        source, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES
+    )
+
+    assert result["missing_ids"] == ["3"]
+    assert result["passed"] is False
+
+
+def test_cross_validate_tolerates_empty_sub_range():
+    source = _FakeSource(
+        search_htmls=[
+            _truncated_page(["1", "2"]),
+            _search_page(["1", "2"]),
+            "<html><body>no results</body></html>",
+        ],
+        pages=[_search_page(["1", "2"])],
+    )
+
+    result = check_cross_validate(
+        source, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES
+    )
+
+    assert result["sub_ranges"][1]["rows"] == 0
+    assert result["passed"] is True
+
+
+def test_cross_validate_records_untruncated_full_window():
+    source = _FakeSource(
+        search_htmls=[_search_page(["1", "2"]), _search_page(["1"]), _search_page(["2"])],
+        pages=[_search_page(["1", "2"])],
+    )
+
+    result = check_cross_validate(
+        source, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES
+    )
+
+    assert result["full_truncated"] is False
+    assert result["settled"] is True
+    assert result["reason"]
+
+
+def test_cross_validate_is_order_independent_and_deterministic():
+    source_a = _FakeSource(
+        search_htmls=[_truncated_page(["1", "2", "3"]), _search_page(["1", "2"]), _search_page(["3"])],
+        pages=[_search_page(["3", "2", "1"])],
+    )
+    source_b = _FakeSource(
+        search_htmls=[_truncated_page(["1", "2", "3"]), _search_page(["2", "1"]), _search_page(["3"])],
+        pages=[_search_page(["1", "3", "2"])],
+    )
+
+    result_a = check_cross_validate(
+        source_a, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES
+    )
+    result_b = check_cross_validate(
+        source_b, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES
+    )
+
+    assert result_a["duplicated_ids"] == result_b["duplicated_ids"]
+    assert result_a["missing_ids"] == result_b["missing_ids"]
+    assert result_a["extra_ids"] == result_b["extra_ids"]
+
+
+def test_cross_validate_never_fetches_detail():
+    source = _FakeSource(
+        search_htmls=[_truncated_page(["1", "2"]), _search_page(["1"]), _search_page(["2"])],
+        pages=[_search_page(["1", "2"])],
+    )
+
+    check_cross_validate(source, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES)
+
+    assert "fetch_detail" not in source.calls
+
+
+def test_cross_validate_does_not_use_collect_all_pages_to_build_the_union():
+    source = _FakeSource(
+        search_htmls=[_truncated_page(["1", "2"]), _search_page(["1"]), _search_page(["2"])],
+        pages=[_search_page(["1", "2", "999"])],  # 999 only ever appears in collect_all_pages' output
+    )
+
+    result = check_cross_validate(
+        source, date_from="06/01/2026", date_to="06/30/2026", sub_ranges=_TWO_HALVES
+    )
+
+    assert result["missing_ids"] == ["999"]
+    assert "999" not in result["extra_ids"]
+    rendered = _render_cross_validate_body(result)
+    assert "999" in rendered
