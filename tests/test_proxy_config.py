@@ -50,6 +50,33 @@ def test_scheme_only_no_netloc_raises_typed_error():
         build_odyssey_mounts("http://")
 
 
+def test_empty_string_proxy_url_returns_no_mounts_not_a_raise():
+    """10-07 live defect: Compose resolves `${ODYSSEY_PROXY_URL:-}` to `""`
+    when the var is unset -- it can never emit "absent" for a declared key.
+    Only `None` was ever treated as absent, so the empty string fell through
+    to validation and raised, killing discovery before a single request went
+    out. Empty must be treated the same as `None`: no mounts, no raise.
+    """
+    mounts = build_odyssey_mounts("")
+    assert mounts == {}
+
+
+def test_whitespace_only_proxy_url_returns_no_mounts_not_a_raise():
+    """Same trap, whitespace-padded -- a `.env` value like `ODYSSEY_PROXY_URL= `
+    must not be treated as configured either."""
+    mounts = build_odyssey_mounts("   ")
+    assert mounts == {}
+
+
+def test_malformed_non_empty_url_still_rejected_after_empty_string_fix():
+    """The empty/whitespace carve-out must not widen into accepting junk --
+    a genuinely malformed non-empty value is still a typed error."""
+    with pytest.raises(OdysseyError):
+        build_odyssey_mounts("notaurl")
+    with pytest.raises(OdysseyError):
+        build_odyssey_mounts("ftp://x")
+
+
 def test_mcad_transport_builder_never_returns_odyssey_mounts(monkeypatch):
     monkeypatch.delenv(ODYSSEY_PROXY_URL, raising=False)
     transport_unset = build_mcad_transport()
