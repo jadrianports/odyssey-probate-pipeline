@@ -143,3 +143,39 @@ def test_non_json_serializable_extra_value_is_coerced_to_string(formatter_cls):
     line = formatter_cls().format(record)  # must not raise
     parsed = json.loads(line)
     assert isinstance(parsed["observed_at"], str)
+
+
+def test_logger_exception_call_includes_traceback_and_exception_type(formatter_cls):
+    """10-07 live finding (b): `consume_once`'s `logger.exception(...)` call
+    already carries `exc_info=True`, but this formatter previously read only
+    `record.getMessage()` and `extra` -- it never consulted `record.exc_info`
+    at all, so every exception logged anywhere in the system was silently
+    reduced to its bare message with zero traceback and zero exception type.
+    Diagnosing the 10-07 proxy defect required manually reproducing the call
+    stack inside the container because the logs alone gave no such detail.
+    """
+    logger = logging.getLogger("test.json_logging.exception_detail")
+    logger.setLevel(logging.ERROR)
+    handler = _CaptureHandler()
+    handler.setFormatter(formatter_cls())
+    logger.addHandler(handler)
+    try:
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            logger.exception("discovery failed", extra={"job_id": 5})
+        assert len(handler.lines) == 1
+        parsed = json.loads(handler.lines[0])
+        assert "exception" in parsed
+        assert "ValueError" in parsed["exception"]
+        assert "boom" in parsed["exception"]
+    finally:
+        logger.removeHandler(handler)
+
+
+def test_no_exc_info_omits_exception_field(formatter_cls):
+    """A record with no exception attached carries no `exception` key at
+    all -- the field is additive, not a permanent top-level slot."""
+    record = _make_record("hello", extra={"job_id": 1})
+    parsed = json.loads(formatter_cls().format(record))
+    assert "exception" not in parsed
