@@ -81,10 +81,14 @@ _MAX_PAGINATION_DEPTH = 30
 # 10-07 retry fix: CaseDetail.aspx silently serves a stub "Public Access
 # Error" page (no structural anchors, no auth-expired marker either -- see
 # `_ensure_warmed_up`'s docstring) to any session that has never performed a
-# search. This single-day range is a deliberately cheap, disposable warm-up
-# search -- its own result rows are never read -- run once per session, not
-# once per item, so its politeness cost stays negligible (~one extra search
-# per worker session) against ~200 detail fetches.
+# search. KNOWN INSUFFICIENT on its own for the real portal (10-07 retry,
+# second pass): a single disposable day with zero matching rows does not
+# authorize an arbitrary CaseID -- only a search whose rendered results
+# contain the target case does. Production callers must call
+# `HttpxOdysseySource.set_warmup_range` with the job's real date range;
+# this constant only backs the fallback path for callers that never do
+# (every unit test in this module, and any caller that already performs a
+# real fetch_search/collect_all_pages before fetch_detail).
 #
 # Deliberately public (not `_`-prefixed): `src/replay/happy_path.py`,
 # `src/bench/runner.py`, and `tests/test_replay_mode.py` each widen their own
@@ -179,6 +183,7 @@ class HttpxOdysseySource:
         self._session_established = False
         self._session_established_at: float | None = None
         self._warmed_up = False
+        self._warmup_range: tuple[str, str] | None = None
 
     # -- session-age instrumentation (D-18 passive half, LIVE-02) ---------
 
@@ -292,46 +297,68 @@ class HttpxOdysseySource:
         if not self._session_established:
             self.new_session()
 
-    # -- search warm-up (10-07 retry fix) ----------------------------------
+    # -- search warm-up (10-07 retry fix, second pass) ----------------------
+
+    def set_warmup_range(self, date_from: str, date_to: str) -> None:
+        """Record the date range `_ensure_warmed_up` must search (once, and
+        again after any reauth) instead of the disposable placeholder date.
+
+        **Second-pass correction (10-07 retry, see 10-FRICTION-LOG.md).**
+        The first-pass fix (any throwaway search satisfies the session)
+        looked right against a mocked session-establishment repro, but a
+        second live reproduction against the real portal disproved it:
+        `fetch_search(WARMUP_SEARCH_DATE, WARMUP_SEARCH_DATE)` -- a single
+        disposable day with zero matching rows -- does NOT unlock an
+        arbitrary `CaseID`; `CaseDetail.aspx` still 302-redirected to
+        `ErrorOccured.aspx` and served the same ~2,843-byte stub. A search
+        for a real, non-matching range (results present, but not THIS case)
+        also failed to unlock it. Only a search whose RENDERED results
+        actually contain the target `CaseID` succeeded. Odyssey ties
+        `CaseDetail.aspx` authorization to "this case appeared in a search
+        result this session rendered," not merely "this session searched."
+
+        The caller that actually knows which cases a session will fetch is
+        `src/queue/worker.py`'s `run_pool` (the job's own `date_from`/
+        `date_to`, the exact range discovery already searched to produce
+        every `work_items` row for this job) -- it calls this method once,
+        right after building each worker's source (QUEUE-05: still once per
+        session, never per item), before entering the claim loop.
+        `_ensure_warmed_up` then runs `collect_all_pages` over that range --
+        the SAME recursive 200-cap chunking discovery itself uses -- so
+        every case in the job is guaranteed to have appeared in a rendered
+        result at least once, regardless of how many chunks that took.
+        """
+        self._warmup_range = (date_from, date_to)
 
     def _ensure_warmed_up(self) -> None:
-        """Run one throwaway search in this session if it has not already
-        searched, so `CaseDetail.aspx` will actually serve the real page.
+        """Run a search in this session if it has not already searched, so
+        `CaseDetail.aspx` will actually serve the real page for cases in
+        `self._warmup_range`.
 
-        **Root cause (10-07 retry, see 10-FRICTION-LOG.md):** live
-        reproduction showed `fetch_detail` called on a session that had only
-        ever GET-established (no search performed) got back a ~2,843-byte
-        stub reading "Public Access Error ... contact your system
-        administrator" for every case, including one confirmed moments
-        earlier to render correctly in a browser. The SAME case, fetched
-        after `collect_all_pages` ran a real search in the SAME session,
-        returned the real page. Odyssey requires server-side search context
-        before it will serve a case detail page at all.
+        Runs `collect_all_pages(*self._warmup_range)` when a range has been
+        set via `set_warmup_range` (the production path -- see that
+        method's docstring for the corrected root cause and why a single
+        disposable-date search is not sufficient). Falls back to one
+        throwaway single-day search when no range was set -- this fallback
+        establishes "a search happened" but is KNOWN INSUFFICIENT to
+        authorize an arbitrary `CaseID` against the real portal; it exists
+        only so a caller that never calls `set_warmup_range` (every unit
+        test in this module, and any caller that already performs its own
+        real `fetch_search`/`collect_all_pages` before `fetch_detail`, e.g.
+        `tools/live_preflight.py::check_dry_run`, which satisfies this via
+        `_fetch_search_once`'s own `_warmed_up = True` side effect before
+        `_ensure_warmed_up` is ever reached) does not raise on construction.
 
-        This stub is NOT the documented auth-expired signal --
-        `classify_response` finds neither `Login.aspx` nor the search-form
-        marker in it -- so it silently fell through undetected to the parser
-        layer, where the absent `PIr0`-id structural anchors raised
-        `ParserDriftError`. Every one of this phase's live detail fetches
-        failed exactly this way, misreported as portal-side parser drift
-        when the actual defect was the worker's own session never having
-        searched (`src/queue/worker.py`'s per-worker session never calls
-        `fetch_search` -- only the discovery consumer does, in a different
-        session). The user's decision for 10-07 declines to reclassify the
-        error code; a cheap explicit detector for this exact stub body would
-        make a future occurrence self-describing, logged as a finding for a
-        later phase rather than built here.
-
-        Idempotent per session: a real `fetch_search` call (from any caller,
-        e.g. `tools/live_preflight.py::check_dry_run`, which already searches
-        before fetching) also satisfies this and skips the extra request --
-        see `_fetch_search_once`'s own `_warmed_up = True`. Reused for the
-        session's lifetime, never re-run per item; `new_session` resets the
-        flag so a reauth mid-harvest re-warms exactly once before its retry.
+        Idempotent per session either way. `new_session` resets the flag so
+        a reauth mid-harvest re-warms exactly once before its retry, using
+        the SAME stored range -- never re-run per item.
         """
         if self._warmed_up:
             return
-        self.fetch_search(WARMUP_SEARCH_DATE, WARMUP_SEARCH_DATE)
+        if self._warmup_range is not None:
+            self.collect_all_pages(*self._warmup_range)
+        else:
+            self.fetch_search(WARMUP_SEARCH_DATE, WARMUP_SEARCH_DATE)
 
     # -- reactive re-auth with in-flight retry (TRAN-06, D-28) -------------
 

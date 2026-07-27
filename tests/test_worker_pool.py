@@ -44,10 +44,16 @@ _WAIT_TIMEOUT_S = 15.0
 
 
 def _seed_job(db):
+    # 10-07 retry fix (second pass): MM/DD/YYYY, matching the real API
+    # contract (src/api/jobs.py's JobCreate) and the committed
+    # tests/fixtures/happy_path/ search fixtures for exactly this range --
+    # run_pool now looks up the job's own date range and warms each
+    # worker's session up with it (HttpxOdysseySource.set_warmup_range),
+    # so this must resolve to a real fixture, not an arbitrary ISO date.
     with db.cursor() as cur:
         cur.execute(
             "INSERT INTO jobs (source, date_from, date_to) VALUES (%s, %s, %s) RETURNING id",
-            ("odyssey", "2026-01-01", "2026-01-31"),
+            ("odyssey", "06/01/2026", "06/30/2026"),
         )
         job_id = cur.fetchone()[0]
     db.commit()
@@ -62,7 +68,7 @@ def _seed_job_with_submitted_at(db, submitted_at):
         cur.execute(
             "INSERT INTO jobs (source, date_from, date_to, submitted_at) "
             "VALUES (%s, %s, %s, %s) RETURNING id",
-            ("odyssey", "2026-01-01", "2026-01-31", submitted_at),
+            ("odyssey", "06/01/2026", "06/30/2026", submitted_at),
         )
         job_id = cur.fetchone()[0]
     db.commit()

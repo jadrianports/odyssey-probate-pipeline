@@ -410,12 +410,29 @@ def _seed_pass(pool: "ConnectionPool", case_ids: Sequence[str]) -> int:
     entry, for a single benchmark pass. Mirrors `tools/seed_demo_work_items.py`'s
     `ON CONFLICT (job_id, case_id) DO NOTHING` idiom locally -- `src/` must
     not import from `tools/`.
+
+    `date_from`/`date_to` are MM/DD/YYYY (10-07 retry fix, second pass):
+    `run_pool` now looks up the seeded job's own date range and warms each
+    worker's session up with it (`HttpxOdysseySource.set_warmup_range`), so
+    an ISO-format placeholder here would raise `IncompleteCaseError` out of
+    `parse_court_date` before a single request. `06/01/2026`-`06/30/2026`
+    matches this project's own replay window and resolves against the
+    committed `tests/fixtures/happy_path/` search fixtures the modeled
+    path's `SerializingReplayTransport` already loads via
+    `load_replay_fixtures()`.
+
+    Known caveat for the (separate, not-yet-run) `--live` leg: this same
+    range is used verbatim against the real portal too, and is not
+    guaranteed to contain every pinned `src/bench/caseids.py` CaseID's own
+    filing date -- logged as a finding for whoever next runs
+    `session_bench.py --live` (D-20), not fixed here (out of this
+    checkpoint's scope).
     """
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 _INSERT_JOB_SQL,
-                {"source": "session-bench", "date_from": "2026-01-01", "date_to": "2026-01-31"},
+                {"source": "session-bench", "date_from": "06/01/2026", "date_to": "06/30/2026"},
             )
             (job_id,) = cur.fetchone()
             for case_id in case_ids:

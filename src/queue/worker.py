@@ -363,10 +363,24 @@ def _run_worker_thread(
     stop_event: threading.Event,
     redis_client: "redis_module.Redis | None" = None,
     engine: str = DEFAULT_ENGINE,
+    job_date_range: tuple[str, str] | None = None,
 ) -> None:
     # Built ONCE per thread -- this call site IS the one-session-per-worker
     # mechanism (QUEUE-05).
     source = source_builder()
+    # 10-07 retry fix (second pass): a worker session that has never
+    # searched must not go straight to fetch_detail -- CaseDetail.aspx
+    # ties authorization to "this case appeared in a rendered search
+    # result this session", not merely "this session searched"
+    # (HttpxOdysseySource.set_warmup_range's docstring has the live
+    # reproduction). `job_date_range` is this job's own date_from/date_to
+    # -- the exact range discovery already searched to produce every
+    # work_items row for this job -- so warming up with it guarantees
+    # every case this worker might claim was already rendered once.
+    # `hasattr` guard: only HttpxOdysseySource implements this; a stub/spy
+    # source in tests, or a future non-searching engine, simply skips it.
+    if job_date_range is not None and hasattr(source, "set_warmup_range"):
+        source.set_warmup_range(*job_date_range)
     worker_loop(
         worker_id,
         job_id,
@@ -416,6 +430,24 @@ def _log_worker_thread_result(worker_id: str, job_id: int, future: "Future[None]
         )
 
 
+# 10-07 retry fix (second pass): read once per run_pool call (not once per
+# worker thread -- the value is identical for every worker on this job), so
+# every worker's warm-up search covers this job's real date range instead
+# of the disposable placeholder that live reproduction proved insufficient
+# (HttpxOdysseySource.set_warmup_range's docstring).
+_SELECT_JOB_DATE_RANGE_SQL = "SELECT date_from, date_to FROM jobs WHERE id = %(job_id)s"
+
+
+def _get_job_date_range(pool: "ConnectionPool", job_id: int) -> tuple[str, str] | None:
+    """This job's `(date_from, date_to)`, or `None` if the job row is
+    somehow absent -- callers treat `None` as "fall back to the disposable
+    warm-up date" rather than raising, since a missing job row is already a
+    problem `claim_next` would surface on its own claim attempt."""
+    with pool.connection() as conn:
+        row = conn.execute(_SELECT_JOB_DATE_RANGE_SQL, {"job_id": job_id}).fetchone()
+    return (row[0], row[1]) if row is not None else None
+
+
 def run_pool(
     pool: "ConnectionPool",
     bucket: "RateLimiter",
@@ -450,6 +482,7 @@ def run_pool(
     )
     resolved_stop_event = stop_event or threading.Event()
     build = source_builder or _default_source_builder(bucket=bucket, transport=transport)
+    job_date_range = _get_job_date_range(pool, job_id)
 
     executor = ThreadPoolExecutor(max_workers=resolved_concurrency)
     futures: list["Future[None]"] = []
@@ -467,6 +500,7 @@ def run_pool(
             resolved_stop_event,
             redis_client,
             engine,
+            job_date_range,
         )
         # WR-03: without inspecting this Future, an exception _run_worker_thread
         # doesn't itself handle would silently end this worker thread with no

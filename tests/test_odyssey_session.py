@@ -283,6 +283,77 @@ def test_throttle_acquired_before_every_request():
     assert throttle.calls == ["odyssey"]
 
 
+_WARMUP_TARGET_CASE_ID = "424242"
+_CASE_SPECIFIC_SEARCH_HTML = (
+    f'<html><body><a href="CaseDetail.aspx?CaseID={_WARMUP_TARGET_CASE_ID}">x</a></body></html>'
+)
+_EMPTY_SEARCH_HTML = "<html><body>no results</body></html>"
+
+
+def _handler_authorizing_only_cases_actually_in_search_results(call_log, seen_case_ids=None):
+    """Second-pass correction (10-07 retry, see 10-FRICTION-LOG.md and
+    `HttpxOdysseySource.set_warmup_range`'s docstring): the real portal ties
+    `CaseDetail.aspx` authorization to "this case appeared in a rendered
+    search result this session", not merely "this session searched". A
+    search for `WARMUP_SEARCH_DATE` (the disposable fallback -- identifiable
+    by its unique year, "2015") returns zero rows and authorizes nothing;
+    any other search returns `_WARMUP_TARGET_CASE_ID` and authorizes it.
+    """
+    seen = seen_case_ids if seen_case_ids is not None else set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_log.append((request.method, str(request.url), request.content))
+        body = request.content.decode() if request.content else ""
+        if request.method == "GET" and str(request.url).startswith(SEARCH):
+            return httpx.Response(200, text=SESSION_LANDING_HTML, headers=_SESSION_COOKIES)
+        if request.method == "POST" and "NodeID" in body and "SearchBy" not in body:
+            return httpx.Response(200, text=NODE_SELECT_HTML)
+        if request.method == "POST" and "SearchBy" in body:
+            if "2015" in body:
+                return httpx.Response(200, text=_EMPTY_SEARCH_HTML)
+            seen.add(_WARMUP_TARGET_CASE_ID)
+            return httpx.Response(200, text=_CASE_SPECIFIC_SEARCH_HTML)
+        if request.method == "GET" and "CaseDetail.aspx" in str(request.url):
+            requested_case_id = str(request.url).rsplit("=", 1)[-1]
+            if requested_case_id in seen:
+                return httpx.Response(200, text=DETAIL_HTML)
+            return httpx.Response(200, text=PUBLIC_ACCESS_ERROR_HTML)
+        return httpx.Response(404, text="unexpected mock request")
+
+    return handler
+
+
+def test_disposable_fallback_date_does_not_authorize_an_arbitrary_case():
+    """Pins the second-pass root cause: without `set_warmup_range`,
+    `_ensure_warmed_up`'s fallback search (`WARMUP_SEARCH_DATE`, zero
+    matching rows) does NOT authorize `_WARMUP_TARGET_CASE_ID` -- exactly
+    what the live reproduction against the real portal showed."""
+    calls: list = []
+    source = HttpxOdysseySource(
+        transport=httpx.MockTransport(
+            _handler_authorizing_only_cases_actually_in_search_results(calls)
+        )
+    )
+    html = source.fetch_detail(_WARMUP_TARGET_CASE_ID)
+    assert html == PUBLIC_ACCESS_ERROR_HTML
+
+
+def test_set_warmup_range_authorizes_the_target_case_via_collect_all_pages():
+    """`set_warmup_range` (called by `src/queue/worker.py::run_pool` with
+    the job's own date range) makes `_ensure_warmed_up` run
+    `collect_all_pages` over that range instead of the disposable fallback
+    -- the case then appears in a rendered result and is authorized."""
+    calls: list = []
+    source = HttpxOdysseySource(
+        transport=httpx.MockTransport(
+            _handler_authorizing_only_cases_actually_in_search_results(calls)
+        )
+    )
+    source.set_warmup_range("06/01/2026", "06/30/2026")
+    html = source.fetch_detail(_WARMUP_TARGET_CASE_ID)
+    assert html == DETAIL_HTML
+
+
 @pytest.mark.live
 def test_live_session_mints_both_cookies_against_real_portal():
     source = HttpxOdysseySource()
