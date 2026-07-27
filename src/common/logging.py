@@ -64,6 +64,13 @@ class _JsonFormatter(logging.Formatter):
         for key, value in record.__dict__.items():
             if key not in self._RESERVED:
                 payload[key] = value
+        # 10-07 live finding (b): `logger.exception(...)` sets `exc_info` on
+        # the record, but nothing previously read it -- every exception
+        # logged anywhere in the system was silently reduced to its bare
+        # message, with no traceback and no exception type. Additive only:
+        # a record with no exception attached carries no `exception` key.
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
         line = json.dumps(payload, default=str)
         return line.encode("ascii", errors="backslashreplace").decode("ascii")
 
