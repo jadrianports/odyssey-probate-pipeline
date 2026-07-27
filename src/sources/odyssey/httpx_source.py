@@ -78,6 +78,21 @@ _T = TypeVar("_T")
 # it means something is genuinely wrong, not merely a wide date range.
 _MAX_PAGINATION_DEPTH = 30
 
+# 10-07 retry fix: CaseDetail.aspx silently serves a stub "Public Access
+# Error" page (no structural anchors, no auth-expired marker either -- see
+# `_ensure_warmed_up`'s docstring) to any session that has never performed a
+# search. This single-day range is a deliberately cheap, disposable warm-up
+# search -- its own result rows are never read -- run once per session, not
+# once per item, so its politeness cost stays negligible (~one extra search
+# per worker session) against ~200 detail fetches.
+#
+# Deliberately public (not `_`-prefixed): `src/replay/happy_path.py`,
+# `src/bench/runner.py`, and `tests/test_replay_mode.py` each widen their own
+# fixture mapping with one aliased warm-up-search entry, mirroring the
+# existing session-cookie alias each of those modules already carries -- they
+# need this exact value to build a matching semantic key.
+WARMUP_SEARCH_DATE = "01/01/2015"
+
 BASE = "https://odyssey.mctx.org"
 SEARCH = f"{BASE}/County/Search.aspx?ID=200"
 UA = (
@@ -163,6 +178,7 @@ class HttpxOdysseySource:
         self._node_soup: BeautifulSoup | None = None
         self._session_established = False
         self._session_established_at: float | None = None
+        self._warmed_up = False
 
     # -- session-age instrumentation (D-18 passive half, LIVE-02) ---------
 
@@ -262,6 +278,12 @@ class HttpxOdysseySource:
             log_failure(self._logger, err, url=SEARCH)
             raise err
         self._session_established = True
+        # A freshly minted session (first ever, or post-reauth) carries no
+        # search context yet -- see `_ensure_warmed_up`. Reset unconditionally
+        # here, the single choke point for every new session, so a reauth
+        # mid-harvest re-arms the warm-up exactly as a first establishment
+        # would (10-07 retry fix).
+        self._warmed_up = False
         prior_age = self.session_age_s or 0
         self._session_established_at = self._time_fn()
         self._logger.info("odyssey session established", extra={"session_age_s": prior_age})
@@ -269,6 +291,47 @@ class HttpxOdysseySource:
     def _ensure_session(self) -> None:
         if not self._session_established:
             self.new_session()
+
+    # -- search warm-up (10-07 retry fix) ----------------------------------
+
+    def _ensure_warmed_up(self) -> None:
+        """Run one throwaway search in this session if it has not already
+        searched, so `CaseDetail.aspx` will actually serve the real page.
+
+        **Root cause (10-07 retry, see 10-FRICTION-LOG.md):** live
+        reproduction showed `fetch_detail` called on a session that had only
+        ever GET-established (no search performed) got back a ~2,843-byte
+        stub reading "Public Access Error ... contact your system
+        administrator" for every case, including one confirmed moments
+        earlier to render correctly in a browser. The SAME case, fetched
+        after `collect_all_pages` ran a real search in the SAME session,
+        returned the real page. Odyssey requires server-side search context
+        before it will serve a case detail page at all.
+
+        This stub is NOT the documented auth-expired signal --
+        `classify_response` finds neither `Login.aspx` nor the search-form
+        marker in it -- so it silently fell through undetected to the parser
+        layer, where the absent `PIr0`-id structural anchors raised
+        `ParserDriftError`. Every one of this phase's live detail fetches
+        failed exactly this way, misreported as portal-side parser drift
+        when the actual defect was the worker's own session never having
+        searched (`src/queue/worker.py`'s per-worker session never calls
+        `fetch_search` -- only the discovery consumer does, in a different
+        session). The user's decision for 10-07 declines to reclassify the
+        error code; a cheap explicit detector for this exact stub body would
+        make a future occurrence self-describing, logged as a finding for a
+        later phase rather than built here.
+
+        Idempotent per session: a real `fetch_search` call (from any caller,
+        e.g. `tools/live_preflight.py::check_dry_run`, which already searches
+        before fetching) also satisfies this and skips the extra request --
+        see `_fetch_search_once`'s own `_warmed_up = True`. Reused for the
+        session's lifetime, never re-run per item; `new_session` resets the
+        flag so a reauth mid-harvest re-warms exactly once before its retry.
+        """
+        if self._warmed_up:
+            return
+        self.fetch_search(WARMUP_SEARCH_DATE, WARMUP_SEARCH_DATE)
 
     # -- reactive re-auth with in-flight retry (TRAN-06, D-28) -------------
 
@@ -415,6 +478,9 @@ class HttpxOdysseySource:
         response = self._do_request(
             "POST", SEARCH, data=form, headers={"Referer": SEARCH}, expect_search_form=True
         )
+        # Any real search (warm-up or a genuine discovery search) satisfies
+        # `_ensure_warmed_up` -- see that method's docstring.
+        self._warmed_up = True
         return response.text
 
     # -- pagination (TRAN-04) -------------------------------------------------
@@ -525,10 +591,16 @@ class HttpxOdysseySource:
             err = OdysseyError(f"invalid case_id (must match ^\\d+$): {case_id!r}", case_id=case_id)
             log_failure(self._logger, err)
             raise err
-        self._ensure_session()
         return self._with_reauth_retry(lambda: self._fetch_detail_once(case_id))
 
     def _fetch_detail_once(self, case_id: str) -> str:
+        # Both calls are inside the retried callable, not `fetch_detail`
+        # itself: a reauth resets `_session_established`/`_warmed_up`
+        # (`new_session`), and the retry re-invokes this whole method, so
+        # the retried attempt re-establishes AND re-warms before its GET --
+        # not just the very first attempt (10-07 retry fix).
+        self._ensure_session()
+        self._ensure_warmed_up()
         url = f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"
         response = self._do_request("GET", url, case_id=case_id)
         return response.text
