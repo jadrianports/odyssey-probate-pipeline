@@ -425,16 +425,25 @@ _PARTY_LEVEL_FIELDS: tuple[str, ...] = (
 
 def _field_presence(case: object) -> dict[str, bool]:
     """Map every parsed field name to a bool -- never the value itself
-    (T-10-10). Case-level scalar fields are read straight off `case`;
-    party-level fields are read off the first parsed party only -- a
-    dry-run fetches and parses exactly one CaseDetail page, so there is
-    exactly one party list to judge blank-ness against.
+    (T-10-10). Case-level scalar fields are read straight off `case`.
+
+    Party-level fields are read across every parsed party, not just the
+    first one (10-06 live-run finding): `gender`/`dod`/`attorney`/
+    `attorney_phone` are role-specific in practice -- `dod` is populated on
+    the Decedent's row, not the Applicant's, and party order in
+    `case.parties` follows document order on the page (Applicant before
+    Decedent in every observed fixture), so reading only `parties[0]`
+    reports the Applicant's blank `dod` cell and never reaches the
+    Decedent's populated one, even though `parse_case_detail` attached the
+    date correctly to the Decedent `Party`. A field counts as present if
+    ANY parsed party carries it -- that is the question this diagnostic
+    exists to answer ("did the parser extract this field from the page at
+    all"), not "did the first party in document order happen to have it".
     """
     presence: dict[str, bool] = {name: bool(getattr(case, name)) for name in _CASE_LEVEL_FIELDS}
     parties = getattr(case, "parties", None) or []
-    first_party = parties[0] if parties else None
     for name in _PARTY_LEVEL_FIELDS:
-        presence[name] = bool(getattr(first_party, name, None)) if first_party is not None else False
+        presence[name] = any(bool(getattr(party, name, None)) for party in parties)
     return presence
 
 

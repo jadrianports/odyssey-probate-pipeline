@@ -25,6 +25,7 @@ from src.throttle.interface import (
 )
 from src.validation.completeness import Party, ValidatedCase
 from tools.live_preflight import (
+    _field_presence,
     _render_cross_validate_body,
     _render_dry_run_body,
     _render_mcad_concurrency_body,
@@ -445,6 +446,70 @@ def test_dry_run_extracts_case_number_from_detail_html_with_the_real_default_par
     assert result["field_presence"]["case_number"] is True
     assert "case_number" not in result["blank_load_bearing_fields"]
     assert result["severity"] == "log-and-continue"
+
+
+def test_field_presence_finds_dod_on_a_non_first_party():
+    """Regression for a live-run finding (10-06, CaseID 2876734): the
+    Applicant and Decedent are separate `Party` rows, and only the
+    Decedent's row carries a `dod` -- the portal renders it as
+    `"<gender> DOD: <mm/dd/yyyy>"` in a cell shared with that party's own
+    gender, never on the Applicant's row. Document order on every observed
+    real page puts Applicant before Decedent, so `case.parties[0]` is
+    always the Applicant. The live dry-run reported `dod: false` even
+    though `parse_case_detail` correctly attached the date to the
+    Decedent's `Party.dod` -- the bug was `_field_presence` reading only
+    `parties[0]` instead of checking whether ANY parsed party carries the
+    field. `gender` was unaffected only by coincidence (this Applicant also
+    had a gender-only cell), which is exactly why the browser eyeball saw
+    `gender: true, dod: false` together and first suspected the cell-split
+    itself, not the presence check.
+    """
+    case = ValidatedCase(
+        case_number="26-50286-P",
+        case_id="2876734",
+        filing_date="06/02/2026",
+        case_type="Probate of Will-Independent",
+        case_status="",
+        parties=[
+            Party(role="Applicant", name="Kingsley, Imogen", address="1 Main St", gender="Female", dod=None),
+            Party(
+                role="Decedent",
+                name="Lockhart, Kieran",
+                address="2 Oak Ave",
+                gender="Male",
+                dod="12/11/2024",
+            ),
+        ],
+    )
+
+    presence = _field_presence(case)
+
+    assert presence["gender"] is True
+    assert presence["dod"] is True
+
+
+def test_dry_run_field_presence_finds_dod_via_real_two_party_fixture():
+    """Same regression as `test_field_presence_finds_dod_on_a_non_first_party`,
+    exercised end-to-end through `check_dry_run`'s real default `parse_fn`
+    against a captured fixture whose Applicant and Decedent rows both carry
+    a gender cell (matching the live page's shape) -- not a synthetic
+    `ValidatedCase`, so this also proves `parse_case_detail` itself was
+    never the defect.
+    """
+    from tests.conftest import HAPPY_PATH_DIR
+
+    detail_path = HAPPY_PATH_DIR / "detail_dd594dddf732.html"
+    detail_html = detail_path.read_text(encoding="utf-8")
+    # The fixture filename is an anonymized content hash, not a numeric
+    # CaseID -- `extract_case_ids` only recognizes `CaseID=<digits>` in the
+    # search page, independent of the detail HTML's own content, exactly as
+    # `test_dry_run_extracts_case_number_from_detail_html_...` establishes.
+    source = _FakeSource(search_html=_search_page(["2876734"]), detail_html=detail_html)
+
+    result = check_dry_run(source, date_from="06/01/2026", date_to="06/07/2026")
+
+    assert result["field_presence"]["gender"] is True
+    assert result["field_presence"]["dod"] is True
 
 
 # ---------------------------------------------------------------------------
