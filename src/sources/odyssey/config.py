@@ -49,17 +49,23 @@ def build_odyssey_mounts(proxy_url: str | None) -> dict[str, httpx.HTTPTransport
     """Build the Odyssey client's `mounts` mapping for an optional proxy.
 
     Returns `{}` (no mounts at all — not a mount pointing at nothing) when
-    `proxy_url` is `None`. Otherwise validates the URL before constructing
-    any transport (RESEARCH.md Security Domain, threat T-01-03): the scheme
-    must be `http` or `https` and a netloc must be present, or a typed
-    `OdysseyError` is raised naming the rejected value. This is config
-    hygiene on a primary boundary rather than an exploitable injection
-    surface — the proxy target is operator-supplied local config (an env var
-    or CLI flag), never something an external user can set — but an
-    unvalidated scheme would otherwise fail confusingly deep inside httpx's
-    own transport construction, far from its actual cause.
+    `proxy_url` is `None` OR empty/whitespace-only. The latter carve-out
+    exists because Docker Compose resolves a declared-but-unset
+    `${ODYSSEY_PROXY_URL:-}` to `""`, never to an absent key (10-07 live
+    defect: this is genuinely how Compose behaves for every reviewer, not a
+    one-off misconfiguration) — treating only `None` as absent left every
+    Compose-launched process one empty env var away from discovery dying
+    before a single request went out. Otherwise validates the URL before
+    constructing any transport (RESEARCH.md Security Domain, threat
+    T-01-03): the scheme must be `http` or `https` and a netloc must be
+    present, or a typed `OdysseyError` is raised naming the rejected value.
+    This is config hygiene on a primary boundary rather than an exploitable
+    injection surface — the proxy target is operator-supplied local config
+    (an env var or CLI flag), never something an external user can set —
+    but an unvalidated scheme would otherwise fail confusingly deep inside
+    httpx's own transport construction, far from its actual cause.
     """
-    if proxy_url is None:
+    if proxy_url is None or not proxy_url.strip():
         return {}
     parsed = urlparse(proxy_url)
     if parsed.scheme not in _ALLOWED_PROXY_SCHEMES or not parsed.netloc:
