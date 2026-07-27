@@ -37,6 +37,19 @@ SEARCH_RESULTS_HTML = (
 
 DETAIL_HTML = "<html><body>case detail page</body></html>"
 
+# The real ~2,843-byte stub Odyssey's CaseDetail.aspx silently serves to a
+# session that has never performed a search (10-07 retry root cause, see
+# 10-FRICTION-LOG.md). Generic system-message copy, not PII -- safe to
+# reproduce verbatim. It carries NEITHER of classify_response's auth-expired
+# markers (`Login.aspx`, `name="DateFiledOnAfter"`), so it silently fell
+# through undetected to the parser layer and masqueraded as ParserDriftError.
+PUBLIC_ACCESS_ERROR_HTML = (
+    "<html><body>Public Access Error - An error occurred while processing "
+    "your request. Please contact your system administrator. "
+    "Odyssey User Configured SiteID Configured (PROD2023) Mode ISAPI"
+    "</body></html>"
+)
+
 _SESSION_COOKIES = [
     ("set-cookie", "ASP.NET_SessionId=abc123; path=/"),
     ("set-cookie", ".ASPXFORMSPUBLICACCESS=xyz789; path=/"),
@@ -56,6 +69,32 @@ def _handler(call_log, *, node_html=NODE_SELECT_HTML, with_cookies=True):
             return httpx.Response(200, text=node_html)
         if request.method == "POST" and "SearchBy" in body:
             return httpx.Response(200, text=SEARCH_RESULTS_HTML)
+        return httpx.Response(404, text="unexpected mock request")
+
+    return handler
+
+
+def _handler_requiring_search_before_detail(call_log, searched=None):
+    """Mimics the real portal's actual behavior (10-07 retry reproduction):
+    `CaseDetail.aspx` serves `PUBLIC_ACCESS_ERROR_HTML` until a search POST
+    has completed in this session, then serves `DETAIL_HTML` for every
+    subsequent detail GET."""
+    state = searched if searched is not None else {"done": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_log.append((request.method, str(request.url), request.content))
+        body = request.content.decode() if request.content else ""
+        if request.method == "GET" and str(request.url).startswith(SEARCH):
+            return httpx.Response(200, text=SESSION_LANDING_HTML, headers=_SESSION_COOKIES)
+        if request.method == "POST" and "NodeID" in body and "SearchBy" not in body:
+            return httpx.Response(200, text=NODE_SELECT_HTML)
+        if request.method == "POST" and "SearchBy" in body:
+            state["done"] = True
+            return httpx.Response(200, text=SEARCH_RESULTS_HTML)
+        if request.method == "GET" and "CaseDetail.aspx" in str(request.url):
+            if not state["done"]:
+                return httpx.Response(200, text=PUBLIC_ACCESS_ERROR_HTML)
+            return httpx.Response(200, text=DETAIL_HTML)
         return httpx.Response(404, text="unexpected mock request")
 
     return handler
@@ -126,6 +165,101 @@ def test_fetch_detail_valid_case_id_returns_html():
     source = HttpxOdysseySource(transport=httpx.MockTransport(_handler(calls)))
     html = source.fetch_detail("12345")
     assert html == DETAIL_HTML
+
+
+def test_fetch_detail_warms_up_session_with_a_search_before_first_detail_fetch():
+    """10-07 retry fix: a worker session that has never searched must not
+    get the real `CaseDetail.aspx` GET rejected with the silent error-page
+    stub. `fetch_detail` must perform a warm-up search first."""
+    calls: list = []
+    source = HttpxOdysseySource(
+        transport=httpx.MockTransport(_handler_requiring_search_before_detail(calls))
+    )
+    html = source.fetch_detail("12345")
+    assert html == DETAIL_HTML
+    assert PUBLIC_ACCESS_ERROR_HTML not in html
+
+    search_index = next(
+        i for i, c in enumerate(calls) if c[0] == "POST" and b"SearchBy" in c[2]
+    )
+    detail_index = next(
+        i for i, c in enumerate(calls) if c[0] == "GET" and "CaseDetail.aspx" in c[1]
+    )
+    assert search_index < detail_index
+
+
+def test_warmup_search_runs_once_per_session_not_per_item():
+    """The warm-up search must be a one-time per-session cost, not a
+    per-item tax -- politeness budget must stay ~one search per worker
+    session (~8 per run), negligible against 212 detail fetches."""
+    calls: list = []
+    source = HttpxOdysseySource(
+        transport=httpx.MockTransport(_handler_requiring_search_before_detail(calls))
+    )
+    source.fetch_detail("111")
+    source.fetch_detail("222")
+    search_posts = [c for c in calls if c[0] == "POST" and b"SearchBy" in c[2]]
+    assert len(search_posts) == 1
+
+
+def test_warmup_search_reruns_after_reauth_resets_the_session():
+    """A reauth mints a genuinely new session -- the prior session's search
+    context does not carry over, so the warm-up must run again before the
+    retried detail fetch, not just once ever."""
+    calls: list = []
+    state = {"done": False}
+    handler = _handler_requiring_search_before_detail(calls, state)
+
+    def reauth_aware_handler(request: httpx.Request) -> httpx.Response:
+        # A second detail GET bounces to Login.aspx once, forcing exactly
+        # one reauth -- simulating a genuine AuthExpiredError mid-harvest.
+        if (
+            request.method == "GET"
+            and "CaseDetail.aspx" in str(request.url)
+            and "222" in str(request.url)
+            and not reauth_aware_handler.bounced
+        ):
+            reauth_aware_handler.bounced = True
+            calls.append((request.method, str(request.url), request.content))
+            state["done"] = False  # the new session has no search context yet
+            return httpx.Response(200, text='<html><body>Login.aspx</body></html>')
+        return handler(request)
+
+    reauth_aware_handler.bounced = False
+
+    source = HttpxOdysseySource(transport=httpx.MockTransport(reauth_aware_handler))
+    source.fetch_detail("111")
+    html = source.fetch_detail("222")
+    assert html == DETAIL_HTML
+
+    search_posts = [c for c in calls if c[0] == "POST" and b"SearchBy" in c[2]]
+    # One warm-up search for the first session, one more after the reauth
+    # minted a fresh session -- never zero, never per-item.
+    assert len(search_posts) == 2
+
+
+def test_public_access_error_stub_masquerades_as_parser_drift_if_it_ever_reaches_the_parser():
+    """Regression pin for the 10-07 retry root cause (10-FRICTION-LOG.md).
+
+    `classify_response` finds no signal at all in the stub -- neither
+    `BlockedError` nor `AuthExpiredError` -- which is exactly why it
+    previously fell through undetected all the way to the parser, where it
+    reads as `ParserDriftError` (no `PIr0`-id structural anchors), burning
+    the item with no retry budget (`src/queue/worker.py` D-09). The user's
+    scope for 10-07 explicitly declines to reclassify this error code; this
+    test exists so the shape of the failure is pinned and cannot silently
+    regress once the warm-up fix above is in place.
+    """
+    from src.sources.odyssey.errors import classify_response
+
+    assert classify_response(PUBLIC_ACCESS_ERROR_HTML, None, case_id="12345") is None
+
+    from src.sources.odyssey.parser import parse_case_detail
+
+    with pytest.raises(ParserDriftError):
+        parse_case_detail(
+            PUBLIC_ACCESS_ERROR_HTML, {"case_id": "12345", "case_number": "26-1-P"}
+        )
 
 
 def test_two_instances_have_two_distinct_clients_and_cookie_jars():
