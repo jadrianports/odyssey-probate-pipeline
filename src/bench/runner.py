@@ -112,7 +112,7 @@ from src.replay.keys import SemanticKey, semantic_key
 from src.replay.transport import FixtureReplayTransport
 from src.sources.odyssey.errors import OdysseyError
 from src.sources.odyssey.factory import build_source
-from src.sources.odyssey.httpx_source import SEARCH
+from src.sources.odyssey.httpx_source import NODE, SEARCH, WARMUP_SEARCH_DATE
 from src.sources.odyssey.protocol import OdysseySource
 from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC, InProcessTokenBucket, RateLimiter
 
@@ -249,6 +249,13 @@ def _build_replay_fixtures() -> dict[SemanticKey, httpx.Response]:
     `tests/test_replay_mode.py::build_full_flow_fixtures` for the original
     of this exact reasoning -- duplicated here (not imported) because that
     helper lives in `tests/`, which `src/` must not depend on.
+
+    Also widened by one aliased warm-up-search entry (10-07 retry fix,
+    `HttpxOdysseySource._ensure_warmed_up`): this benchmark's `--replay` path
+    calls `instance.fetch_detail(case_id)` directly, with no preceding real
+    `fetch_search` -- exactly the session-lock-measuring shape
+    `spike_sessions.py` proved out, and exactly the shape that needs the
+    warm-up alias to resolve rather than raise `UnmatchedFixtureError`.
     """
     fixtures = _load_happy_path_fixtures()
     session_response = next(
@@ -274,6 +281,34 @@ def _build_replay_fixtures() -> dict[SemanticKey, httpx.Response]:
             ("set-cookie", "ASP.NET_SessionId=bench00000000000000000000000; Path=/"),
             ("set-cookie", ".ASPXFORMSPUBLICACCESS=1; Path=/"),
         ],
+    )
+    search_response = next(
+        (
+            response
+            for key, response in fixtures.items()
+            if key[0] == "POST" and key[1].endswith("/Search.aspx") and dict(key[2]).get("SearchBy")
+        ),
+        None,
+    )
+    if search_response is None:
+        raise OdysseyError(
+            "replay fixtures missing a captured search-results entry under "
+            f"{_HAPPY_PATH_DIR} -- cannot warm up a --replay benchmark session"
+        )
+    warmup_request = httpx.Request(
+        "POST",
+        SEARCH,
+        data={
+            **NODE,
+            "SearchBy": "6",
+            "SearchType": "CASE",
+            "SearchMode": "FILED",
+            "DateFiledOnAfter": WARMUP_SEARCH_DATE,
+            "DateFiledOnBefore": WARMUP_SEARCH_DATE,
+        },
+    )
+    fixtures[semantic_key(warmup_request)] = httpx.Response(
+        200, request=warmup_request, text=search_response.text
     )
     return fixtures
 

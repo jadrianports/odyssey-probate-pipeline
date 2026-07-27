@@ -42,7 +42,7 @@ from src.replay.keys import SemanticKey, semantic_key
 from src.replay.transport import FixtureReplayTransport, build_replay_client
 from src.sources.odyssey.errors import ParserDriftError, UnmatchedFixtureError
 from src.sources.odyssey.forms import serialize_form
-from src.sources.odyssey.httpx_source import SEARCH, HttpxOdysseySource
+from src.sources.odyssey.httpx_source import NODE, SEARCH, WARMUP_SEARCH_DATE, HttpxOdysseySource
 from src.sources.odyssey.parser import parse_case_detail
 from src.throttle.interface import InProcessTokenBucket
 from src.validation.completeness import ValidatedCase
@@ -71,6 +71,16 @@ def fast_replay_throttle() -> InProcessTokenBucket:
 def build_full_flow_fixtures() -> dict[SemanticKey, httpx.Response]:
     """`load_happy_path_fixtures()`'s mapping, widened by one aliased session
     entry -- see module docstring for why the alias is necessary and safe.
+
+    Also widened by one aliased warm-up-search entry (10-07 retry fix,
+    `HttpxOdysseySource._ensure_warmed_up`): a worker session that has never
+    searched must run one throwaway search before its first
+    `fetch_detail` -- any caller building a replay fixture map for a
+    `fetch_detail`-only flow (no preceding real `fetch_search`, exactly
+    `run_pool`'s own production shape) needs this key to resolve, or the
+    warm-up itself raises `UnmatchedFixtureError`. Reuses an existing
+    captured search response's HTML verbatim -- the warm-up's own result
+    rows are never read by production code, so its content is immaterial.
     """
     fixtures: dict[SemanticKey, httpx.Response] = dict(load_happy_path_fixtures())
     session_response = next(
@@ -94,6 +104,32 @@ def build_full_flow_fixtures() -> dict[SemanticKey, httpx.Response]:
             ("set-cookie", "ASP.NET_SessionId=replay0000000000000000000000; Path=/"),
             ("set-cookie", ".ASPXFORMSPUBLICACCESS=1; Path=/"),
         ],
+    )
+    search_response = next(
+        (
+            response
+            for key, response in fixtures.items()
+            if key[0] == "POST" and key[1].endswith("/Search.aspx") and dict(key[2]).get("SearchBy")
+        ),
+        None,
+    )
+    assert search_response is not None, (
+        "expected at least one captured search fixture in tests/fixtures/happy_path/"
+    )
+    warmup_request = httpx.Request(
+        "POST",
+        SEARCH,
+        data={
+            **NODE,
+            "SearchBy": "6",
+            "SearchType": "CASE",
+            "SearchMode": "FILED",
+            "DateFiledOnAfter": WARMUP_SEARCH_DATE,
+            "DateFiledOnBefore": WARMUP_SEARCH_DATE,
+        },
+    )
+    fixtures[semantic_key(warmup_request)] = httpx.Response(
+        200, request=warmup_request, text=search_response.text
     )
     return fixtures
 

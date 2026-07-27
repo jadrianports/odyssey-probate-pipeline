@@ -15,7 +15,7 @@ import pytest
 from src.replay.keys import SemanticKey, semantic_key
 from src.replay.scripted import ScriptedTransport
 from src.sources.odyssey.errors import AuthExpiredError, UnmatchedFixtureError
-from src.sources.odyssey.httpx_source import BASE, NODE, SEARCH, HttpxOdysseySource
+from src.sources.odyssey.httpx_source import BASE, NODE, SEARCH, WARMUP_SEARCH_DATE, HttpxOdysseySource
 from src.sources.odyssey.parser import parse_case_detail
 from src.throttle.interface import InProcessTokenBucket
 from src.validation.completeness import ValidatedCase
@@ -176,6 +176,18 @@ def _search_key_and_response(date_from: str, date_to: str, html: str) -> tuple[S
     return semantic_key(request), httpx.Response(200, request=request, text=html)
 
 
+# 10-07 retry fix: `fetch_detail` now runs `_ensure_warmed_up()` (one
+# throwaway search) before its first GET on a never-searched session --
+# every `fetch_detail`-only scenario below (no preceding real `fetch_search`)
+# needs this key present in its scripted sequences, or the warm-up itself
+# raises `UnmatchedFixtureError`. Content is immaterial; never read.
+_WARMUP_KEY, _WARMUP_RESPONSE = _search_key_and_response(
+    WARMUP_SEARCH_DATE,
+    WARMUP_SEARCH_DATE,
+    "<html><body>throwaway warm-up search results</body></html>",
+)
+
+
 class _RecordingScriptedTransport(ScriptedTransport):
     """Records every outbound request before delegating to the scripted
     lookup -- needed to assert the retried request's actual Cookie header,
@@ -204,6 +216,8 @@ def test_detail_fetch_bounce_once_then_real_page_yields_the_real_page_with_one_r
     detail_key = semantic_key(httpx.Request("GET", f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"))
     sequences: dict[SemanticKey, list[httpx.Response]] = {
         _SESSION_KEY: [_session_step("old"), _session_step("new")],
+        _NODE_KEY: [_node_select_step()],
+        _WARMUP_KEY: [_WARMUP_RESPONSE],
         detail_key: _detail_sequence(case_id),
     }
     transport = _RecordingScriptedTransport(sequences)
@@ -231,6 +245,8 @@ def test_retried_request_carries_the_new_sessions_cookies_not_the_expired_ones()
     detail_key = semantic_key(httpx.Request("GET", f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"))
     sequences: dict[SemanticKey, list[httpx.Response]] = {
         _SESSION_KEY: [_session_step("old"), _session_step("new")],
+        _NODE_KEY: [_node_select_step()],
+        _WARMUP_KEY: [_WARMUP_RESPONSE],
         detail_key: _detail_sequence(case_id),
     }
     transport = _RecordingScriptedTransport(sequences)
@@ -258,6 +274,8 @@ def test_two_consecutive_auth_expired_responses_raise_rather_than_retry_a_third_
     detail_key = semantic_key(detail_request)
     sequences: dict[SemanticKey, list[httpx.Response]] = {
         _SESSION_KEY: [_session_step("old"), _session_step("new")],
+        _NODE_KEY: [_node_select_step()],
+        _WARMUP_KEY: [_WARMUP_RESPONSE],
         detail_key: [
             httpx.Response(200, request=detail_request, text=always_bounces),
             httpx.Response(200, request=detail_request, text=always_bounces),
@@ -378,6 +396,8 @@ def test_reauth_logs_expired_session_age_s_captured_before_reset(caplog):
     detail_key = semantic_key(httpx.Request("GET", f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"))
     sequences: dict[SemanticKey, list[httpx.Response]] = {
         _SESSION_KEY: [_session_step("old"), _session_step("new")],
+        _NODE_KEY: [_node_select_step()],
+        _WARMUP_KEY: [_WARMUP_RESPONSE],
         detail_key: _detail_sequence(case_id),
     }
     transport = _RecordingScriptedTransport(sequences)
@@ -398,6 +418,8 @@ def test_no_log_record_leaks_a_session_cookie_name(caplog):
     detail_key = semantic_key(httpx.Request("GET", f"{BASE}/County/CaseDetail.aspx?CaseID={case_id}"))
     sequences: dict[SemanticKey, list[httpx.Response]] = {
         _SESSION_KEY: [_session_step("old"), _session_step("new")],
+        _NODE_KEY: [_node_select_step()],
+        _WARMUP_KEY: [_WARMUP_RESPONSE],
         detail_key: _detail_sequence(case_id),
     }
     transport = _RecordingScriptedTransport(sequences)

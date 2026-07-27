@@ -40,7 +40,7 @@ import httpx
 
 from src.replay.keys import SemanticKey, semantic_key
 from src.sources.odyssey.errors import OdysseyError
-from src.sources.odyssey.httpx_source import SEARCH
+from src.sources.odyssey.httpx_source import NODE, SEARCH, WARMUP_SEARCH_DATE
 
 __all__ = ["load_replay_fixtures", "HAPPY_PATH_DIR"]
 
@@ -80,6 +80,15 @@ def load_replay_fixtures() -> dict[SemanticKey, httpx.Response]:
     `HttpxOdysseySource` end to end with zero sockets: every captured
     happy-path fixture, plus one aliased session entry so
     `new_session()`'s own `GET SEARCH` resolves (see module docstring).
+
+    Also widened by one aliased warm-up-search entry (10-07 retry fix,
+    `HttpxOdysseySource._ensure_warmed_up`): the compose `worker`/`consumer`
+    containers' `--replay` path calls `fetch_detail` with no preceding real
+    `fetch_search` (`src/queue/worker.py::_process_item`), exactly like the
+    production live shape -- without this alias the offline docker-kill demo
+    (PROJECT.md's offline-demo constraint) would raise `UnmatchedFixtureError`
+    on its first detail fetch. Reuses an existing captured search response's
+    HTML verbatim; the warm-up's own result rows are never read.
     """
     fixtures = _load_happy_path_fixtures()
     session_response = next(
@@ -105,5 +114,33 @@ def load_replay_fixtures() -> dict[SemanticKey, httpx.Response]:
             ("set-cookie", "ASP.NET_SessionId=demo00000000000000000000000; Path=/"),
             ("set-cookie", ".ASPXFORMSPUBLICACCESS=1; Path=/"),
         ],
+    )
+    search_response = next(
+        (
+            response
+            for key, response in fixtures.items()
+            if key[0] == "POST" and key[1].endswith("/Search.aspx") and dict(key[2]).get("SearchBy")
+        ),
+        None,
+    )
+    if search_response is None:
+        raise OdysseyError(
+            "replay fixtures missing a captured search-results entry under "
+            f"{HAPPY_PATH_DIR} -- cannot warm up a network-free worker/discoverer session"
+        )
+    warmup_request = httpx.Request(
+        "POST",
+        SEARCH,
+        data={
+            **NODE,
+            "SearchBy": "6",
+            "SearchType": "CASE",
+            "SearchMode": "FILED",
+            "DateFiledOnAfter": WARMUP_SEARCH_DATE,
+            "DateFiledOnBefore": WARMUP_SEARCH_DATE,
+        },
+    )
+    fixtures[semantic_key(warmup_request)] = httpx.Response(
+        200, request=warmup_request, text=search_response.text
     )
     return fixtures
