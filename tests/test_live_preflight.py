@@ -420,6 +420,33 @@ def test_dry_run_records_field_presence_without_values():
     assert "SENTINEL-FIELD-VALUE" not in rendered
 
 
+def test_dry_run_extracts_case_number_from_detail_html_with_the_real_default_parse_fn():
+    """Regression for a live-run finding (10-06): `check_dry_run` used to hand
+    `parse_fn` a hardcoded `case_number=""`, so the dry-run's own default
+    `parse_fn=parse_case_detail` (the REAL production parse function, never
+    overridden here) always reported `case_number` blank and always aborted
+    -- even against a page that has a perfectly good "Case No." header. The
+    real worker pipeline (`src/queue/worker.py::_process_item`) extracts
+    `case_number` from the detail HTML via a regex over the page's own
+    header before calling `parse_case_detail`; `check_dry_run` must mirror
+    that exactly, or the dry-run is not validating the real live parse path
+    it claims to (D-02 stage 4). Uses a real captured detail fixture
+    (`tests/fixtures/happy_path/`), not synthetic HTML, and does not pass a
+    `parse_fn` override -- this exercises `check_dry_run`'s actual default.
+    """
+    from tests.conftest import HAPPY_PATH_DIR
+
+    detail_path = HAPPY_PATH_DIR / "detail_007673af80c1.html"
+    detail_html = detail_path.read_text(encoding="utf-8")
+    source = _FakeSource(search_html=_search_page(["007673af80c1"]), detail_html=detail_html)
+
+    result = check_dry_run(source, date_from="06/01/2026", date_to="06/07/2026")
+
+    assert result["field_presence"]["case_number"] is True
+    assert "case_number" not in result["blank_load_bearing_fields"]
+    assert result["severity"] == "log-and-continue"
+
+
 # ---------------------------------------------------------------------------
 # check_cross_validate
 # ---------------------------------------------------------------------------

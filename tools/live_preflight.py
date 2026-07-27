@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import statistics
 import sys
 import threading
@@ -384,6 +385,26 @@ def _render_mcad_concurrency_body(data: dict) -> str:
 # rule).
 CRM_LOAD_BEARING_FIELDS: tuple[str, ...] = ("case_number", "filing_date", "name", "role", "address")
 
+# Same header regex as `src/data/ingest.py::_extract_case_number` /
+# `src/queue/worker.py::_extract_case_number` -- this module keeps its own
+# copy rather than importing a same-package private helper across an
+# unrelated module boundary (matches the established per-module
+# duplication rationale documented in `src/queue/worker.py`'s module
+# docstring / 03-07-SUMMARY.md).
+_CASE_NUMBER_RE = re.compile(r"Case No\.\s*<span[^>]*>([^<]+)</span>")
+
+
+def _extract_case_number(html: str) -> str:
+    """Pull the `26-NNNNN-P`-shaped case number from the CaseDetail page
+    header, exactly as the real worker pipeline does before calling
+    `parse_case_detail` (`src/queue/worker.py::_process_item`). Returns
+    `""` if absent -- a missing case number is a data gap, not a reason to
+    crash the dry-run (mirrors `src/data/ingest.py`/`src/queue/worker.py`).
+    """
+    match = _CASE_NUMBER_RE.search(html)
+    return match.group(1).strip() if match else ""
+
+
 _CASE_LEVEL_FIELDS: tuple[str, ...] = (
     "case_number",
     "case_id",
@@ -483,7 +504,8 @@ def check_dry_run(
 
     parse_start = time.monotonic()
     try:
-        case = parse_fn(detail_html, {"case_id": case_id, "case_number": ""})
+        case_info = {"case_id": case_id, "case_number": _extract_case_number(detail_html)}
+        case = parse_fn(detail_html, case_info)
     except (ParserDriftError, IncompleteCaseError) as exc:
         stages.append(
             {
