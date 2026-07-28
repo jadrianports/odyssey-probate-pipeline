@@ -1,0 +1,58 @@
+{
+  "run_date": "20260728T001126Z",
+  "target": "live-portal",
+  "workers": 8,
+  "item_count": 8,
+  "delay_s": null,
+  "runs": 2,
+  "case_ids": [
+    "2876734",
+    "2876791",
+    "2876825",
+    "2876993",
+    "2877478",
+    "2877171",
+    "2877182",
+    "2877445"
+  ],
+  "arms": [
+    {
+      "arm": "independent",
+      "workers": 8,
+      "item_count": 8,
+      "warmup_duration_s": 12.98073559999466,
+      "run_durations_s": [
+        25.193369599990547,
+        19.966570300006424
+      ],
+      "median_s": 22.579969949998485,
+      "min_s": 19.966570300006424,
+      "max_s": 25.193369599990547,
+      "items_completed": [
+        8,
+        8
+      ]
+    },
+    {
+      "arm": "shared",
+      "workers": 8,
+      "item_count": 8,
+      "warmup_duration_s": 17.66634840000188,
+      "run_durations_s": [
+        16.2933355000132,
+        18.61073969998688
+      ],
+      "median_s": 17.45203760000004,
+      "min_s": 16.2933355000132,
+      "max_s": 18.61073969998688,
+      "items_completed": [
+        8,
+        8
+      ]
+    }
+  ],
+  "speedup": 0.7728990622505771,
+  "passed": null,
+  "pass_criterion": "no threshold applies -- the live portal is an uncontrolled third-party target, so this run is supplementary evidence only, never a pass/fail measurement; the 2.0x floor stays modeled-only",
+  "request_budget": 48
+}
