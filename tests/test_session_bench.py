@@ -23,18 +23,22 @@ import json
 import os
 import threading
 import time
+from datetime import datetime
 
 import httpx
 import pytest
 
+from src.bench.caseids import load_benchmark_caseids
 from src.bench.session_bench import (
     DEFAULT_DELAY_S,
     DEFAULT_LIVE_ITEMS,
     LIVE_PASS_CRITERION,
     LIVE_TARGET,
+    LIVE_WARMUP_DATE_RANGE,
     MIN_DELAY_S,
     MIN_SPEEDUP,
     MODELED_TARGET,
+    MODELED_WARMUP_DATE_RANGE,
     SerializingReplayTransport,
     SessionArmResult,
     SessionBenchResult,
@@ -478,6 +482,83 @@ def test_live_abort_predicate_does_not_trip_when_clean():
     _check_live_abort(
         counts, started_at=time.monotonic(), deadline_s=120.0, arm="independent", pass_idx=0
     )
+
+
+# -----------------------------------------------------------------------------
+# 10-08 regression: `_seed_pass`'s live warm-up range must not require
+# 200-row-cap chunking AND must actually contain the pinned CaseIDs it warms
+# up for -- the exact defect (`MODELED_WARMUP_DATE_RANGE` reused verbatim on
+# the live path) that made `--live` abort 100% of the time, root-caused with
+# zero live requests in 10-08-SUMMARY.md / 10-FRICTION-LOG.md. Both tests
+# below are network-free and DB-free: pure date arithmetic plus a frozen
+# filing-date table captured (once, from Postgres) during that diagnosis.
+# -----------------------------------------------------------------------------
+
+# Filing dates for every one of the 10 "core" pinned CaseIDs in
+# `tests/fixtures/benchmark_caseids.json`, captured from this phase's own
+# harvested `cases` table (10-08, a single zero-live-request Postgres query
+# -- see 10-FRICTION-LOG.md). Excludes `2836386`, the 11th pinned entry,
+# added later over a DIFFERENT, non-June range specifically because no June
+# case had a confidential address; it is not part of the June harvest's
+# `cases` table and `--live-items`'s default of 8 never reaches it (it sorts
+# last in `load_benchmark_caseids()`'s file order). A filing date carries no
+# name, address, or case content -- not PII (D-21/D-22).
+_PINNED_CASE_ID_FILING_DATES = {
+    "2876734": "06/01/2026",
+    "2876791": "06/01/2026",
+    "2876825": "06/01/2026",
+    "2876993": "06/01/2026",
+    "2877478": "06/01/2026",
+    "2877171": "06/02/2026",
+    "2877182": "06/02/2026",
+    "2877445": "06/02/2026",
+    "2877458": "06/02/2026",
+    "2877533": "06/02/2026",
+}
+
+
+def test_live_warmup_date_range_stays_inside_the_cross_validated_no_chunk_half():
+    """`LIVE_WARMUP_DATE_RANGE` must stay entirely inside `06/01/2026`-
+    `06/15/2026`, the half-month D-17's live cross-validation already
+    measured at 108 rows, NOT truncated -- well under the 200-row cap (see
+    10-FRICTION-LOG.md). A range nested inside an already-proven no-chunk
+    half cannot itself trigger `collect_all_pages`'s midpoint-split
+    chunking, so it is unconditionally the session's one and only (and
+    therefore last-rendered, authorizing) search."""
+    no_chunk_half_start = datetime.strptime("06/01/2026", "%m/%d/%Y")
+    no_chunk_half_end = datetime.strptime("06/15/2026", "%m/%d/%Y")
+    live_from = datetime.strptime(LIVE_WARMUP_DATE_RANGE[0], "%m/%d/%Y")
+    live_to = datetime.strptime(LIVE_WARMUP_DATE_RANGE[1], "%m/%d/%Y")
+
+    assert no_chunk_half_start <= live_from <= live_to <= no_chunk_half_end
+
+
+def test_live_warmup_date_range_contains_every_default_live_item_pinned_case_id():
+    """The exact defect 10-08 fixed: the live warm-up range must actually
+    contain the filing date of every pinned CaseID `--live-items`'s default
+    (`DEFAULT_LIVE_ITEMS`) draws on, or the live run aborts 100% on D-12's
+    session-authorization mechanism (only a session's last-rendered search
+    result authorizes `CaseDetail.aspx`) regardless of item count."""
+    live_from = datetime.strptime(LIVE_WARMUP_DATE_RANGE[0], "%m/%d/%Y")
+    live_to = datetime.strptime(LIVE_WARMUP_DATE_RANGE[1], "%m/%d/%Y")
+
+    default_pinned_ids = load_benchmark_caseids()[:DEFAULT_LIVE_ITEMS]
+    for case_id in default_pinned_ids:
+        filing_date = datetime.strptime(_PINNED_CASE_ID_FILING_DATES[case_id], "%m/%d/%Y")
+        assert live_from <= filing_date <= live_to, (
+            f"pinned CaseID {case_id} filed {filing_date} falls outside "
+            f"LIVE_WARMUP_DATE_RANGE={LIVE_WARMUP_DATE_RANGE} -- the live run "
+            "would abort 100% on D-12's session-authorization mechanism"
+        )
+
+
+def test_modeled_warmup_date_range_unchanged_from_shipped_shape():
+    """`MODELED_WARMUP_DATE_RANGE` must stay byte-for-byte the full-month
+    range the committed `tests/fixtures/happy_path/search_*.json` replay
+    fixtures are keyed to -- narrowing it (as `LIVE_WARMUP_DATE_RANGE` does
+    for the live arm only) would raise `UnmatchedFixtureError` on every
+    modeled-path run."""
+    assert MODELED_WARMUP_DATE_RANGE == ("06/01/2026", "06/30/2026")
 
 
 @pytest.mark.requires_postgres

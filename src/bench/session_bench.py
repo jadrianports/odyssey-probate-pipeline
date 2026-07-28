@@ -136,6 +136,8 @@ __all__ = [
     "DEFAULT_LIVE_RUNS",
     "DEFAULT_LIVE_DEADLINE_S",
     "LIVE_PASS_CRITERION",
+    "MODELED_WARMUP_DATE_RANGE",
+    "LIVE_WARMUP_DATE_RANGE",
     "SerializingReplayTransport",
     "SessionArmResult",
     "SessionBenchResult",
@@ -180,6 +182,35 @@ LIVE_PASS_CRITERION = (
     "target, so this run is supplementary evidence only, never a pass/fail "
     "measurement; the 2.0x floor stays modeled-only"
 )
+
+# 10-08 fix: `_seed_pass`'s date range doubles as BOTH the seeded job's
+# `date_from`/`date_to` (which `run_pool` warms every worker's session up
+# with, per D-12/10-07's `set_warmup_range`) AND, on the modeled arm only,
+# the replay-fixture lookup key -- the committed
+# `tests/fixtures/happy_path/search_*.json` sidecars are keyed to the exact
+# full-month range below, midpoint-split. Narrowing that ONE range for both
+# arms at once would silently break the modeled path's fixture matching, so
+# the two arms get their OWN range: the modeled default stays byte-for-byte
+# what 03-09/03-10 shipped and tested; only the live arm's range narrows.
+MODELED_WARMUP_DATE_RANGE = ("06/01/2026", "06/30/2026")
+# The narrowest literal range containing every one of the 10 "core" pinned
+# CaseIDs in `tests/fixtures/benchmark_caseids.json` (all filed 06/01 or
+# 06/02/2026 -- confirmed against this phase's own harvested `cases` table
+# with zero live requests; see 10-FRICTION-LOG.md) that also resolves in
+# ONE search, well under the 200-row cap D-17 already measured live
+# (06/01-06/15 = 108 rows, not truncated -- a 2-day slice of that half is a
+# small fraction of it, so this range cannot possibly need chunking
+# either). A single-search, unchunked result is unconditionally the
+# session's last-rendered search, so every pinned CaseID this range's
+# warm-up touches is authorized for CaseDetail.aspx (D-12's mechanism).
+# The 11th pinned entry, `2836386`, was added later over a DIFFERENT,
+# non-June date range (`01/01/2026`-`07/17/2026` per its own provenance
+# note in `tests/fixtures/benchmark_caseids.json`) specifically because no
+# June case had a confidential address -- it is not part of the June
+# harvest's `cases` table at all, and `--live-items`'s default of 8 never
+# reaches it (`load_benchmark_caseids()`'s first 8 entries are all "core"),
+# so it does not need to be covered by this range.
+LIVE_WARMUP_DATE_RANGE = ("06/01/2026", "06/02/2026")
 
 # A worker thread's own idle-poll cadence inside run_pool (worker.py's own
 # `poll_interval`), and this module's own completion-poll cadence -- both
@@ -405,34 +436,40 @@ ON CONFLICT (job_id, case_id) DO NOTHING
 """
 
 
-def _seed_pass(pool: "ConnectionPool", case_ids: Sequence[str]) -> int:
+def _seed_pass(
+    pool: "ConnectionPool",
+    case_ids: Sequence[str],
+    *,
+    date_range: tuple[str, str] = MODELED_WARMUP_DATE_RANGE,
+) -> int:
     """Seed one fresh `jobs` row plus one `work_items` row per `case_ids`
     entry, for a single benchmark pass. Mirrors `tools/seed_demo_work_items.py`'s
     `ON CONFLICT (job_id, case_id) DO NOTHING` idiom locally -- `src/` must
     not import from `tools/`.
 
-    `date_from`/`date_to` are MM/DD/YYYY (10-07 retry fix, second pass):
-    `run_pool` now looks up the seeded job's own date range and warms each
-    worker's session up with it (`HttpxOdysseySource.set_warmup_range`), so
-    an ISO-format placeholder here would raise `IncompleteCaseError` out of
-    `parse_court_date` before a single request. `06/01/2026`-`06/30/2026`
-    matches this project's own replay window and resolves against the
-    committed `tests/fixtures/happy_path/` search fixtures the modeled
-    path's `SerializingReplayTransport` already loads via
-    `load_replay_fixtures()`.
+    `date_range` is `(date_from, date_to)`, both MM/DD/YYYY (10-07 retry
+    fix, second pass): `run_pool` now looks up the seeded job's own date
+    range and warms each worker's session up with it
+    (`HttpxOdysseySource.set_warmup_range`), so an ISO-format placeholder
+    here would raise `IncompleteCaseError` out of `parse_court_date` before
+    a single request.
 
-    Known caveat for the (separate, not-yet-run) `--live` leg: this same
-    range is used verbatim against the real portal too, and is not
-    guaranteed to contain every pinned `src/bench/caseids.py` CaseID's own
-    filing date -- logged as a finding for whoever next runs
-    `session_bench.py --live` (D-20), not fixed here (out of this
-    checkpoint's scope).
+    Defaults to `MODELED_WARMUP_DATE_RANGE`, which matches this project's
+    own replay window and resolves against the committed
+    `tests/fixtures/happy_path/` search fixtures the modeled path's
+    `SerializingReplayTransport` already loads via `load_replay_fixtures()`.
+    `run_session_benchmark` passes `LIVE_WARMUP_DATE_RANGE` instead on the
+    live path (10-08 fix): the modeled range needs 200-row-cap chunking and
+    every pinned CaseID sits outside its last-rendered (authorizing) half,
+    so it can never pass live -- see `LIVE_WARMUP_DATE_RANGE`'s own
+    docstring for the fully deterministic root cause this replaced.
     """
+    date_from, date_to = date_range
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 _INSERT_JOB_SQL,
-                {"source": "session-bench", "date_from": "06/01/2026", "date_to": "06/30/2026"},
+                {"source": "session-bench", "date_from": date_from, "date_to": date_to},
             )
             (job_id,) = cur.fetchone()
             for case_id in case_ids:
@@ -536,6 +573,7 @@ def _run_arm(
     live: bool = False,
     deadline_s: float = DEFAULT_LIVE_DEADLINE_S,
     live_started_at: float | None = None,
+    date_range: tuple[str, str] = MODELED_WARMUP_DATE_RANGE,
 ) -> SessionArmResult:
     """Run `runs + 1` passes (1 discarded warmup + `runs` measured) of
     `run_pool` at `workers` concurrency over a fresh seed of `case_ids` each
@@ -548,13 +586,18 @@ def _run_arm(
     replaced by `_check_live_abort`, which ALSO enforces `deadline_s` as a
     cumulative wall-clock ceiling across the whole live run (see that
     function's docstring) -- the modeled path is untouched either way.
+
+    `date_range` is forwarded to `_seed_pass` verbatim each pass --
+    `run_session_benchmark` passes `LIVE_WARMUP_DATE_RANGE` here on the live
+    path and leaves the `MODELED_WARMUP_DATE_RANGE` default in place on the
+    modeled path (10-08 fix).
     """
     item_count = len(case_ids)
     run_durations: list[float] = []
     items_completed: list[int] = []
 
     for pass_idx in range(runs + 1):
-        job_id = _seed_pass(pool, case_ids)
+        job_id = _seed_pass(pool, case_ids, date_range=date_range)
         source_builder = make_source_builder()
         stop_event = threading.Event()
 
@@ -749,6 +792,8 @@ def run_session_benchmark(
         result_delay_s = delay_s
         live_started_at = None
 
+    date_range = LIVE_WARMUP_DATE_RANGE if live else MODELED_WARMUP_DATE_RANGE
+
     independent = _run_arm(
         pool,
         bucket,
@@ -761,6 +806,7 @@ def run_session_benchmark(
         live=live,
         deadline_s=deadline_s,
         live_started_at=live_started_at,
+        date_range=date_range,
     )
     shared = _run_arm(
         pool,
@@ -774,6 +820,7 @@ def run_session_benchmark(
         live=live,
         deadline_s=deadline_s,
         live_started_at=live_started_at,
+        date_range=date_range,
     )
 
     _assert_equal_completed_work(independent, shared)
