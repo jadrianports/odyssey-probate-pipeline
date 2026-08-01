@@ -45,27 +45,37 @@ specific narrow exception type or tuple, never a bare `except Exception`.
    warm-up range from that same file, runs both checks against the real
    portal, prints the JSON verdict to stdout, and merges the result into
    `.planning/phases/11-parse-drift-canary-completeness-signal/11-CANARY.md`
-   (D-06). To induce drift on demand with no VPN and no Redis at all --
-   the forced-drift walkthrough D-16 depends on -- point `--detail-fixture`
-   at a committed HTML file instead:
+   (D-06). To induce drift on demand with no VPN at all -- the
+   forced-drift walkthrough D-16 depends on this -- point
+   `--detail-fixture` at a committed HTML file instead:
 
        python tools/parse_drift_canary.py --detail-fixture tests/fixtures/scenarios/parser_drift_detail.html --json-only
+
+   This mode needs no VPN, and for a clean or inconclusive verdict no
+   Redis either -- `check_pinned_details` runs entirely off the local
+   file. Redis only enters the picture if the verdict comes back drift:
+   at that point the run lazily builds a real Redis client and attempts
+   the same `webhooks:deliver` `XADD` a live drift run would (D-16). If
+   Redis is reachable (e.g. `docker compose up -d redis`), the alert
+   really publishes, which is what lets the walkthrough exercise the full
+   pipeline with no VPN; if it is not, the run still completes with exit
+   code `2` and a WARN naming the failure, exactly as item 5 below
+   describes.
 
    `--limit N` caps how many pinned detail pages a live run fetches
    (default: all pinned). `--pins PATH` loads an alternate pins file
    instead of the committed default -- useful for testing against a
    different CaseID set without editing the committed one. `--no-alert`
    computes and reports the verdict but suppresses the outbound drift
-   alert (the alert call site itself is wired in a later plan; this flag
-   is accepted and threaded now so that change touches only the alert
-   call site). `--json-only` prints the JSON verdict and skips the
+   alert entirely, including the offline path's lazy Redis-client build
+   described above. `--json-only` prints the JSON verdict and skips the
    markdown write, for scripted invocations that only want the
    machine-readable result.
 
 2. What each exit code means. `0` (`EXIT_CLEAN`): every check settled and
-   no drift signal was found. `2` (`EXIT_DRIFT`): drift confirmed -- a
-   later plan's alert XADD fires on this code. `3` (`EXIT_INCONCLUSIVE`):
-   could not check -- no VPN, the portal is down, or the
+   no drift signal was found. `2` (`EXIT_DRIFT`): drift confirmed -- the
+   alert XADD onto `webhooks:deliver` fires on this code. `3`
+   (`EXIT_INCONCLUSIVE`): could not check -- no VPN, the portal is down, or the
    session-authorization stub fired -- and this deliberately does NOT
    alert. `1` is deliberately never used: it is what an uncaught traceback
    or an argparse usage error already produces, and reusing it for
@@ -113,7 +123,11 @@ specific narrow exception type or tuple, never a bare `except Exception`.
    never a change to the exit code (D-14). There is deliberately no
    deduplication anywhere in this path (D-13): every failing run alerts,
    with no fingerprint or transition state that could suppress a genuine
-   alert.
+   alert. This is identical whether the run was live or the offline
+   `--detail-fixture` path (item 1 above): the offline path builds its
+   Redis client lazily, only once a drift verdict is in hand, and an
+   unreachable Redis there WARNs the exact same way a live run's failed
+   `XADD` does -- one WARN, exit code `2` unchanged, never a traceback.
 
 6. The inconclusive trap, stated explicitly. A string of exit-`3` runs is
    NOT a string of clean runs -- it is a string of runs that proved
@@ -691,9 +705,13 @@ class _DetailFixtureSource:
     """Offline stand-in for the real `HttpxOdysseySource`, used only by
     `--detail-fixture` (D-16). `fetch_detail` returns the same committed
     HTML regardless of `case_id` -- the single pseudo-case the offline path
-    runs `check_pinned_details` against. No network, no Redis, no session
-    state: this is what makes the forced-drift walkthrough possible with
-    the demo stack stopped.
+    runs `check_pinned_details` against. No network, no session state, and
+    -- for a clean or inconclusive verdict -- no Redis either: the parse
+    itself never depends on the demo stack being up. A drift verdict is the
+    one exception: `main()` lazily builds a real Redis client at that point
+    and attempts the same alert `XADD` a live run would, so the
+    forced-drift walkthrough can prove the alert fires for real with no
+    VPN, whether or not the demo stack happens to be running.
     """
 
     def __init__(self, html: str) -> None:
@@ -730,9 +748,14 @@ def _publish_drift_alert(redis_client, verdict: dict) -> None:
     exactly one WARN is logged per attempt, never a raised exception past
     `main`:
 
-    - `redis_client` is `None` (offline `--detail-fixture` mode has no
-      Redis at all): the alert cannot even be attempted. WARN that it was
-      not published because the run was offline.
+    - `redis_client` is `None`: no client could even be attempted. As of
+      the 11-11 forced-drift-walkthrough fix, `main()` itself no longer
+      passes `None` here for the offline `--detail-fixture` path -- that
+      path now lazily builds a real client on the drift branch and only
+      skips calling this function at all if that build itself fails
+      (a malformed `REDIS_URL`), logging its own WARN at that point
+      instead. This branch remains as a defensive fallback for any other
+      caller that passes `None` directly.
     - The `XADD` itself raises `redis.RedisError` (Redis reachable but the
       publish failed): WARN naming the error, same "not published" family.
       Only `redis.RedisError` is caught by name here -- never a bare
@@ -750,10 +773,7 @@ def _publish_drift_alert(redis_client, verdict: dict) -> None:
       would make silence the report, which is exactly what D-14 forbids.
     """
     if redis_client is None:
-        _log(
-            "drift alert not published: no Redis client available "
-            "(offline --detail-fixture run) -- the drift verdict stands"
-        )
+        _log("drift alert not published: no Redis client available -- the drift verdict stands")
         return
 
     payload = build_drift_alert_payload(verdict)
@@ -843,9 +863,11 @@ def main(argv: list[str] | None = None) -> int:
             "failed_fields": [],
         }
         details_result = check_pinned_details(fixture_source, [pseudo_case_id])
-        # Offline mode never builds a Redis client (test_main_detail_fixture_
-        # never_constructs_redis_client) -- `_publish_drift_alert` reads this
-        # `None` as its own "cannot even attempt the XADD" signal (D-14).
+        # Offline mode builds no Redis client here -- only lazily, below,
+        # and only if the verdict below turns out to be drift (D-16). A
+        # clean or inconclusive offline run leaves this `None` for the rest
+        # of `main()`, which is exactly what
+        # test_main_detail_fixture_never_constructs_redis_client pins down.
         redis_client = None
     else:
         redis_client = build_redis_client()
@@ -874,7 +896,32 @@ def main(argv: list[str] | None = None) -> int:
     # transition tracking anywhere in this call site. `--no-alert` computes
     # and reports the verdict exactly as above and suppresses only this call.
     if exit_code == EXIT_DRIFT and not args.no_alert:
-        _publish_drift_alert(redis_client, verdict)
+        skip_alert = False
+        if args.detail_fixture is not None:
+            # The offline path's one and only Redis touchpoint (D-16,
+            # closing the 11-08/11-09/11-11 contradiction the forced-drift
+            # walkthrough surfaced): build a real client here, lazily, only
+            # because the verdict above is drift and `--no-alert` was not
+            # given. `build_redis_client()` itself opens no socket
+            # (redis-py's `Redis.from_url` is lazy), so the only thing that
+            # can raise here is a malformed `REDIS_URL` -- caught narrowly
+            # as `ValueError`, never a bare `except Exception`. A
+            # genuinely unreachable-but-well-formed Redis instead fails
+            # later, inside `_publish_drift_alert`'s own `XADD` attempt,
+            # which already downgrades `redis.RedisError` to a WARN
+            # (D-14) -- so exactly one WARN is logged per run either way,
+            # never both branches at once.
+            try:
+                redis_client = build_redis_client()
+            except ValueError as exc:
+                _log(
+                    "drift alert not published: could not build a Redis "
+                    f"client from REDIS_URL ({type(exc).__name__}: {exc}) "
+                    "-- the drift verdict stands"
+                )
+                skip_alert = True
+        if not skip_alert:
+            _publish_drift_alert(redis_client, verdict)
 
     return exit_code
 

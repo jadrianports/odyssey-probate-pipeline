@@ -517,11 +517,15 @@ def test_main_help_lists_all_five_flags(capsys):
 
 
 def test_main_detail_fixture_drift_exits_drift_and_json_verdict_matches(capsys):
+    # `--no-alert`: this test is about the JSON verdict shape, not the
+    # alert-publish path (covered separately below) -- suppressing the
+    # alert keeps it from touching a real Redis client at all (D-16).
     exit_code = main(
         [
             "--detail-fixture",
             str(SCENARIOS_DIR / "parser_drift_detail.html"),
             "--json-only",
+            "--no-alert",
         ]
     )
 
@@ -561,11 +565,14 @@ def test_main_detail_fixture_marks_search_form_skipped(capsys):
 
 
 def test_main_detail_fixture_stdout_is_ascii(capsys):
+    # `--no-alert`: this test only cares about stdout encoding, not the
+    # alert-publish path -- see the comment on the sibling test above.
     main(
         [
             "--detail-fixture",
             str(SCENARIOS_DIR / "parser_drift_detail.html"),
             "--json-only",
+            "--no-alert",
         ]
     )
 
@@ -956,7 +963,18 @@ def test_drift_alert_xadd_failure_downgrades_to_warn_never_changes_exit_code(
     assert "Traceback" not in captured.err
 
 
-def test_offline_detail_fixture_drift_alert_warns_no_redis_no_traceback(capsys):
+def test_offline_detail_fixture_drift_alert_warns_when_redis_unreachable_no_traceback(
+    monkeypatch, capsys
+):
+    """11-11 forced-drift-walkthrough fix, re-scoped from the 11-09 test of
+    the same shape: the offline path now lazily builds a real Redis client
+    on a drift verdict (D-16) and only reaches this "unreachable" WARN
+    once that client's own `XADD` fails -- this proves that failure path
+    still WARNs exactly once, never raises, and never changes the exit
+    code (D-14), same as the live-mode sibling test above."""
+    fake_redis = _FakeAlertRedis(raise_on_xadd=redis.ConnectionError("dropped"))
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", lambda: fake_redis)
+
     exit_code = main(
         [
             "--detail-fixture",
@@ -969,8 +987,95 @@ def test_offline_detail_fixture_drift_alert_warns_no_redis_no_traceback(capsys):
 
     assert exit_code == EXIT_DRIFT
     assert "not published" in captured.err
-    assert "offline" in captured.err
     assert "Traceback" not in captured.err
+    assert fake_redis.xadd_calls == []
+
+
+def test_offline_detail_fixture_drift_alert_warns_when_redis_url_malformed_no_traceback(
+    monkeypatch, capsys
+):
+    """D-14's third named failure mode: `build_redis_client()` itself
+    raising (a malformed `REDIS_URL`) rather than the later `XADD` --
+    caught before any client exists, WARNs once, never raises, exit code
+    unchanged."""
+
+    def _boom():
+        raise ValueError("Redis URL must specify one of the following schemes...")
+
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", _boom)
+
+    exit_code = main(
+        [
+            "--detail-fixture",
+            str(SCENARIOS_DIR / "parser_drift_detail.html"),
+            "--json-only",
+        ]
+    )
+
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_DRIFT
+    assert "not published" in captured.err
+    assert "REDIS_URL" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_offline_detail_fixture_drift_alert_publishes_when_redis_reachable(monkeypatch, capsys):
+    """The new case D-16 exists to unlock: an offline `--detail-fixture`
+    drift run, with a reachable Redis, really publishes -- not a stub, not
+    a fake asserting call shape only, but a fake modeling a live XADD
+    round trip identically to `test_drift_verdict_performs_one_alert_xadd_
+    onto_webhooks_deliver`'s live-mode counterpart above."""
+    fake_redis = _FakeAlertRedis()
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", lambda: fake_redis)
+    monkeypatch.setenv("WEBHOOK_URL", "https://example.test/hook")
+
+    exit_code = main(
+        [
+            "--detail-fixture",
+            str(SCENARIOS_DIR / "parser_drift_detail.html"),
+            "--json-only",
+        ]
+    )
+
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_DRIFT
+    assert len(fake_redis.xadd_calls) == 1
+    stream, fields = fake_redis.xadd_calls[0]
+    assert stream == "webhooks:deliver"
+    assert fields["event"] == "drift"
+    assert "not published" not in captured.err
+
+
+@pytest.mark.requires_redis
+def test_offline_detail_fixture_drift_alert_round_trips_through_real_redis(
+    monkeypatch, redis_client
+):
+    """Same case as the fake-redis test above, but proven against a real
+    Redis instance (the `redis_client`/`requires_redis` fixture pair every
+    other real-Redis round trip in this file uses) -- confirms the lazy
+    client the offline path builds behaves identically to the one the live
+    path builds eagerly."""
+    redis_client.delete("webhooks:deliver")
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", lambda: redis_client)
+
+    try:
+        exit_code = main(
+            [
+                "--detail-fixture",
+                str(SCENARIOS_DIR / "parser_drift_detail.html"),
+                "--json-only",
+            ]
+        )
+
+        assert exit_code == EXIT_DRIFT
+        entries = redis_client.xrange("webhooks:deliver")
+        assert len(entries) == 1
+        _msg_id, fields = entries[0]
+        assert fields["event"] == "drift"
+    finally:
+        redis_client.delete("webhooks:deliver")
 
 
 @pytest.mark.requires_redis
