@@ -36,6 +36,8 @@ specific narrow exception type or tuple, never a bare `except Exception`.
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import re
 import sys
@@ -67,6 +69,7 @@ from src.sources.odyssey.parser import parse_case_detail  # noqa: E402
 from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC  # noqa: E402
 from src.throttle.redis_bucket import RedisTokenBucket  # noqa: E402
 from src.validation.completeness import validate  # noqa: E402
+from tools.canary_pins import DEFAULT_PINS_PATH, load_canary_pins  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # D-04 -- the three-state exit contract.
@@ -474,3 +477,130 @@ def decide_verdict(search_result: dict, details_result: dict) -> tuple[int, dict
         "pinned_details": details_result,
     }
     return exit_code, result
+
+
+# ---------------------------------------------------------------------------
+# CLI (Task 1: argparse, dependency construction, warm-up wiring, exit code.
+# `write_canary_md`/`_render_verdict_body`, referenced below, are Task 2's
+# deliverable -- both are only reached when `--json-only` is absent, so this
+# module imports and runs cleanly on its own before Task 2 lands them.)
+# ---------------------------------------------------------------------------
+
+
+class _DetailFixtureSource:
+    """Offline stand-in for the real `HttpxOdysseySource`, used only by
+    `--detail-fixture` (D-16). `fetch_detail` returns the same committed
+    HTML regardless of `case_id` -- the single pseudo-case the offline path
+    runs `check_pinned_details` against. No network, no Redis, no session
+    state: this is what makes the forced-drift walkthrough possible with
+    the demo stack stopped.
+    """
+
+    def __init__(self, html: str) -> None:
+        self._html = html
+
+    def fetch_detail(self, case_id: str) -> str:
+        return self._html
+
+
+def _log(msg: str) -> None:
+    # stderr, never stdout: main()'s stdout contract is exactly one JSON
+    # object (D-06) -- a human-readable log line on stdout would corrupt a
+    # wrapper script's `json.loads(subprocess.run(...).stdout)`.
+    print(f"[canary] {msg}", file=sys.stderr, flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The canary's operator surface -- see this module's own docstring,
+    the "Operator runbook." heading, for the full procedure.
+
+    Builds every dependency exactly once per invocation and threads it into
+    the check functions above -- never a module-level singleton, never
+    constructed inside a check function -- so a test substitutes a fake by
+    monkeypatching only this function's own builder call sites
+    (`build_redis_client`/`build_odyssey_throttle`/`build_canary_source`),
+    exactly like `tools/live_preflight.py::main`.
+    """
+    parser = argparse.ArgumentParser(
+        description=(
+            "Parse-drift canary CLI (D-01/D-04/D-05/D-06, CNRY-01/02): fetches "
+            "a pinned CaseID set through the shared Redis token bucket, runs "
+            "the existing parser unchanged, and exits 0 (clean) / 2 (drift) / "
+            "3 (inconclusive). See this module's own docstring, the "
+            "'Operator runbook.' heading, for the full procedure."
+        )
+    )
+    parser.add_argument(
+        "--pins",
+        type=Path,
+        default=DEFAULT_PINS_PATH,
+        help="Alternate canary_pins.json path (default: the committed file)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Cap on pinned detail pages fetched this run (default: all pinned)",
+    )
+    parser.add_argument(
+        "--detail-fixture",
+        type=Path,
+        default=None,
+        help="Offline mode: run the detail half against one committed local "
+        "HTML file, no network and no Redis; search_form is reported as "
+        "skipped rather than fetched",
+    )
+    parser.add_argument(
+        "--no-alert",
+        action="store_true",
+        help="Compute and report the verdict but suppress the outbound "
+        "drift alert (the alert call site itself is wired in a later plan)",
+    )
+    parser.add_argument(
+        "--json-only",
+        action="store_true",
+        help="Print the JSON verdict and skip the markdown write",
+    )
+    args = parser.parse_args(argv)
+
+    # The loader's own OdysseyError propagates with its message and the
+    # offending file path intact -- never wrapped in a generic handler that
+    # would hide which file was malformed (T-11-05).
+    pins = load_canary_pins(args.pins)
+
+    if args.detail_fixture is not None:
+        html = args.detail_fixture.read_text(encoding="utf-8")
+        pseudo_case_id = args.detail_fixture.stem
+        fixture_source = _DetailFixtureSource(html)
+        search_result: dict = {
+            "settled": True,
+            "skipped": "detail-fixture mode",
+            "failed_fields": [],
+        }
+        details_result = check_pinned_details(fixture_source, [pseudo_case_id])
+    else:
+        redis_client = build_redis_client()
+        throttle = build_odyssey_throttle(redis_client)
+        source = build_canary_source(throttle)
+        # This is the whole reason tools/canary_pins.json carries the range
+        # alongside the CaseIDs (D-02): CaseDetail.aspx authorizes only
+        # cases in a session's most-recently-rendered search result.
+        source.set_warmup_range(*pins.warmup_date_range)
+        search_result = check_search_form(
+            source,
+            date_from=pins.warmup_date_range[0],
+            date_to=pins.warmup_date_range[1],
+        )
+        details_result = check_pinned_details(source, pins.case_ids, limit=args.limit)
+
+    exit_code, verdict = decide_verdict(search_result, details_result)
+
+    print(json.dumps(verdict))
+    if not args.json_only:
+        write_canary_md({"## Parse-drift canary": _render_verdict_body(verdict)})
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

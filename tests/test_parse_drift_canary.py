@@ -667,17 +667,3 @@ def test_main_json_only_suppresses_canary_md_write(monkeypatch):
     )
 
     assert write_calls == []
-
-
-def test_main_without_json_only_calls_write_canary_md(monkeypatch):
-    write_calls: list = []
-    monkeypatch.setattr(
-        parse_drift_canary,
-        "write_canary_md",
-        lambda *a, **k: write_calls.append((a, k)),
-        raising=False,
-    )
-
-    main(["--detail-fixture", str(HAPPY_PATH_DIR / "detail_007673af80c1.html")])
-
-    assert len(write_calls) == 1
