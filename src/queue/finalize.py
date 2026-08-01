@@ -82,17 +82,69 @@ _JOB_RUN_EXISTS_SQL = "SELECT 1 FROM job_runs WHERE job_id = %(job_id)s LIMIT 1"
 
 _JOB_LOOKUP_SQL = "SELECT submitted_at, reported_count, degraded FROM jobs WHERE id = %(job_id)s"
 
+# D-21/D-22 -- the one bound-parameter aggregate that computes this run's
+# frozen five-field completeness snapshot, over the only join chain that
+# reaches field-level data (cases/parties carry no job_id of their own).
+#
+# job_cases: a JOIN (never LEFT JOIN) to `cases` is what excludes a `done`
+# work item with no matching `cases` row from both numerator and
+# denominator, so a ratio can never exceed 1.
+#
+# party_presence: LEFT JOIN to `parties`, grouped per case, producing three
+# booleans via `COALESCE(bool_or(...), false)` -- `bool_or` is the any-party
+# rule (10-06, tools/live_preflight.py::_field_presence: a field counts as
+# present if ANY parsed party carries it, not just the first); the
+# `COALESCE` is what makes a zero-party case read false instead of NULL.
+# `address IS NOT NULL` (not `<> ''`) so the confidential-address literal
+# counts as present, matching every other presence check in this codebase.
+_COMPLETENESS_SQL = """
+WITH job_cases AS (
+    SELECT c.case_number, c.filing_date
+    FROM work_items wi
+    JOIN cases c ON c.case_id = wi.case_id
+    WHERE wi.job_id = %(job_id)s AND wi.status = 'done'
+),
+party_presence AS (
+    SELECT
+        jc.case_number,
+        COALESCE(bool_or(p.name <> ''), false)    AS has_name,
+        COALESCE(bool_or(p.role <> ''), false)    AS has_role,
+        COALESCE(bool_or(p.address IS NOT NULL), false) AS has_address
+    FROM job_cases jc
+    LEFT JOIN parties p ON p.case_number = jc.case_number
+    GROUP BY jc.case_number
+)
+SELECT
+    count(*) AS completeness_cases,
+    count(*) FILTER (WHERE jc.case_number <> '') AS n_case_number,
+    count(*) FILTER (
+        WHERE jc.filing_date IS NOT NULL AND jc.filing_date <> ''
+    ) AS n_filing_date,
+    count(*) FILTER (WHERE pp.has_name)    AS n_name,
+    count(*) FILTER (WHERE pp.has_role)    AS n_role,
+    count(*) FILTER (WHERE pp.has_address) AS n_address
+FROM job_cases jc
+JOIN party_presence pp USING (case_number)
+"""
+
 # ingest.py's _JOB_RUN_INSERT_SQL shape (D-14 template), extended with the
-# job_id/reported_count/degraded columns Plan 01 added (0007_alter_job_runs.sql).
+# job_id/reported_count/degraded columns Plan 01 added (0007_alter_job_runs.sql)
+# and the six completeness columns Plan 04 added (0009_alter_job_runs_completeness.sql).
 _JOB_RUN_INSERT_SQL = """
 INSERT INTO job_runs (engine, started_at, finished_at, duration_seconds,
                        cases_found, cases_new, cases_changed, cases_unchanged,
                        parse_failures, parse_failure_rate,
-                       job_id, reported_count, degraded)
+                       job_id, reported_count, degraded,
+                       completeness_cases, completeness_case_number,
+                       completeness_filing_date, completeness_name,
+                       completeness_role, completeness_address)
 VALUES (%(engine)s, %(started_at)s, %(finished_at)s, %(duration_seconds)s,
         %(cases_found)s, %(cases_new)s, %(cases_changed)s, %(cases_unchanged)s,
         %(parse_failures)s, %(parse_failure_rate)s,
-        %(job_id)s, %(reported_count)s, %(degraded)s)
+        %(job_id)s, %(reported_count)s, %(degraded)s,
+        %(completeness_cases)s, %(completeness_case_number)s,
+        %(completeness_filing_date)s, %(completeness_name)s,
+        %(completeness_role)s, %(completeness_address)s)
 """
 
 _SET_JOB_STATUS_SQL = "UPDATE jobs SET status = %(status)s WHERE id = %(job_id)s"
@@ -132,6 +184,26 @@ def maybe_finalize(
     performed the finalize (wrote the `job_runs` row, set `jobs.status`, and
     refreshed `crm_export`); every other call (lock lost, items still in
     flight, or already finalized) returns `False` having done nothing.
+
+    Also computes and writes this run's frozen five-field completeness
+    snapshot (D-21): a single bound-parameter aggregate (`_COMPLETENESS_SQL`)
+    over the run's own `work_items` -> `cases` -> `parties` join chain --
+    the only join chain that reaches field-level data, since `cases` and
+    `parties` carry no `job_id` of their own -- run inside this same
+    advisory-lock-guarded cursor, on the same connection, before the
+    `job_runs` INSERT. The measured field set is exactly
+    `src.sources.odyssey.contract.CRM_LOAD_BEARING_FIELDS`
+    (case_number, filing_date, name, role, address), in that order (D-22).
+    Party-level fields use an any-party-present rule, not a first-party
+    rule (10-06, `tools/live_preflight.py::_field_presence`): a case with
+    zero parties scores absent for all three party-level fields rather than
+    erroring. A job that finalizes with zero done items stores
+    `completeness_cases = 0` and `NULL` for all five ratios -- deliberately
+    NOT `0.0000` -- so "nothing to measure" stays distinct from "measured
+    as zero". Nothing here is threaded through this function's signature:
+    computing it inside the body is what makes every one of the five call
+    sites across `worker.py`/`consumer.py` get it for free, avoiding a
+    repeat of 06-05's `engine`-argument threading bug.
     """
     _now = now or (lambda: datetime.now(timezone.utc))
 
@@ -169,6 +241,29 @@ def maybe_finalize(
                 parse_failure_rate = (failed / total_attempts) if total_attempts else 0.0
                 status = "degraded" if degraded else "completed"
 
+                cur.execute(_COMPLETENESS_SQL, {"job_id": job_id})
+                completeness_row = cur.fetchone()
+                (
+                    completeness_cases,
+                    n_case_number,
+                    n_filing_date,
+                    n_name,
+                    n_role,
+                    n_address,
+                ) = completeness_row
+                if completeness_cases:
+                    completeness_case_number = round(n_case_number / completeness_cases, 4)
+                    completeness_filing_date = round(n_filing_date / completeness_cases, 4)
+                    completeness_name = round(n_name / completeness_cases, 4)
+                    completeness_role = round(n_role / completeness_cases, 4)
+                    completeness_address = round(n_address / completeness_cases, 4)
+                else:
+                    completeness_case_number = None
+                    completeness_filing_date = None
+                    completeness_name = None
+                    completeness_role = None
+                    completeness_address = None
+
                 cur.execute(
                     _JOB_RUN_INSERT_SQL,
                     {
@@ -185,6 +280,12 @@ def maybe_finalize(
                         "job_id": job_id,
                         "reported_count": reported_count,
                         "degraded": degraded,
+                        "completeness_cases": completeness_cases,
+                        "completeness_case_number": completeness_case_number,
+                        "completeness_filing_date": completeness_filing_date,
+                        "completeness_name": completeness_name,
+                        "completeness_role": completeness_role,
+                        "completeness_address": completeness_address,
                     },
                 )
                 cur.execute(_SET_JOB_STATUS_SQL, {"status": status, "job_id": job_id})
@@ -197,6 +298,12 @@ def maybe_finalize(
 
     logger.info(
         "job finalized",
-        extra={"job_id": job_id, "status": status, "cases_found": done, "parse_failures": failed},
+        extra={
+            "job_id": job_id,
+            "status": status,
+            "cases_found": done,
+            "parse_failures": failed,
+            "completeness_cases": completeness_cases,
+        },
     )
     return True
