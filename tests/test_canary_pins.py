@@ -2,8 +2,8 @@
 
 Runs entirely offline against the committed `tools/canary_pins.json` and
 files built in `tmp_path` -- no network, no VPN, no Postgres required
-(`pytest tests/test_canary_pins.py -q`). No `pytest.mark` on this module: it
-must run in CI's default selection.
+(`pytest tests/test_canary_pins.py -q`). No marker decorator applied
+anywhere in this module: it must run in CI's default selection.
 """
 
 from __future__ import annotations
