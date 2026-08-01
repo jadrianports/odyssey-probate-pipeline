@@ -48,10 +48,87 @@
       },
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
-      "position": [-60, 0],
+      "position": [180, -100],
       "id": "b1a2c3d4-0002-4a2b-9c3d-000000000002",
       "name": "Surface Run Summary",
-      "notes": "The Odyssey pipeline stringifies every completion-event field before it reaches this webhook (xadd_webhook_event writes {k: str(v) for k, v in payload.items()} to a Redis Stream, and the consumer posts the Stream entry verbatim). counts and reported_vs_collected therefore arrive as flat strings, not nested objects -- do not add an expression that dereferences a sub-key of either field; it will evaluate to undefined against this producer."
+      "notes": "The Odyssey pipeline stringifies every completion-event field before it reaches this webhook (xadd_webhook_event writes {k: str(v) for k, v in payload.items()} to a Redis Stream, and the consumer posts the Stream entry verbatim). counts and reported_vs_collected therefore arrive as flat strings, not nested objects -- do not add an expression that dereferences a sub-key of either field; it will evaluate to undefined against this producer. Reached only via Check Event Type's False (non-drift) output -- every completion payload lands here unchanged, exactly as before D-12 (WBHK-04/D-20's frozen body contract)."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1a2c3d4-0001-4a2b-9c3d-000000000101",
+              "leftValue": "={{ $json.body.event }}",
+              "rightValue": "drift",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-60, 0],
+      "id": "b1a2c3d4-0007-4a2b-9c3d-000000000007",
+      "name": "Check Event Type",
+      "notes": "D-12 discriminator gate, sitting strictly downstream of Verify Signature so every event type is signature-verified before any routing decision is made -- routing is never a trust boundary. Switches on the drift literal ($json.body.event === 'drift'), never on the field's mere presence: build_webhook_payload's completion shape (src/realtime/publisher.py) carries no event field at all, so its undefined value must resolve False, not throw. typeValidation is 'loose' rather than 'strict' for exactly that reason -- an undefined-vs-string strict comparison error here would render a broken node during the demo this gate exists to protect. True (output 0) -> Surface Drift Alert. False (output 1, every non-drift payload) -> Surface Run Summary, unchanged."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "1", "name": "event", "type": "string", "value": "={{$json.body.event}}" },
+            { "id": "2", "name": "run_at", "type": "string", "value": "={{$json.body.run_at}}" },
+            { "id": "3", "name": "exit_code", "type": "string", "value": "={{$json.body.exit_code}}" },
+            {
+              "id": "4",
+              "name": "failed_checks",
+              "type": "string",
+              "value": "={{$json.body.failed_checks}}"
+            },
+            {
+              "id": "5",
+              "name": "absent_fields",
+              "type": "string",
+              "value": "={{$json.body.absent_fields}}"
+            },
+            {
+              "id": "6",
+              "name": "affected_count",
+              "type": "string",
+              "value": "={{$json.body.affected_count}}"
+            },
+            {
+              "id": "7",
+              "name": "pinned_count",
+              "type": "string",
+              "value": "={{$json.body.pinned_count}}"
+            },
+            {
+              "id": "8",
+              "name": "affected_case_ids",
+              "type": "string",
+              "value": "={{$json.body.affected_case_ids}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [180, 120],
+      "id": "b1a2c3d4-0008-4a2b-9c3d-000000000008",
+      "name": "Surface Drift Alert",
+      "notesInFlow": true,
+      "notes": "DRIFT BRANCH (D-12) -- reached only when Check Event Type's condition matches the drift literal. Surfaces build_drift_alert_payload's own eight fields (src/realtime/publisher.py): event, run_at, exit_code, failed_checks, absent_fields, affected_count, pinned_count, affected_case_ids. failed_checks, absent_fields, and affected_case_ids arrive as JSON ARRAY STRINGS, not arrays -- xadd_webhook_event stringifies every payload value ({k: str(v) for k, v in payload.items()}) because Redis Streams are flat string-to-string, and the producer JSON-encodes those three fields before that coercion so they round-trip through JSON.parse. Do not add an expression that indexes into the zeroth element or dereferences a length/sub-key off any of the three -- it evaluates to undefined against this producer, mirroring the warning Surface Run Summary already carries for counts and reported_vs_collected."
     },
     {
       "parameters": {
@@ -131,7 +208,13 @@
       "main": [[{ "node": "Verify Signature", "type": "main", "index": 0 }]]
     },
     "Verify Signature": {
-      "main": [[{ "node": "Surface Run Summary", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Check Event Type", "type": "main", "index": 0 }]]
+    },
+    "Check Event Type": {
+      "main": [
+        [{ "node": "Surface Drift Alert", "type": "main", "index": 0 }],
+        [{ "node": "Surface Run Summary", "type": "main", "index": 0 }]
+      ]
     },
     "Schedule Trigger": {
       "main": [[{ "node": "Mint Token", "type": "main", "index": 0 }]]

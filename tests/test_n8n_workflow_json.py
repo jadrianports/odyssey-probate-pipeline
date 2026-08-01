@@ -28,11 +28,30 @@ from pathlib import Path
 WORKFLOW_PATH = Path(__file__).parent.parent / "n8n" / "odyssey-completion-webhook.json"
 PUBLISHER_SRC_PATH = Path(__file__).parent.parent / "src" / "realtime" / "publisher.py"
 
-# The producer's real field set (`build_webhook_payload`'s returned dict).
-# Kept as a literal here, but cross-checked against the producer's own
-# source text below -- a rename on either side breaks this test rather than
-# silently breaking the demo.
-PRODUCER_FIELDS = {"job_id", "status", "counts", "reported_vs_collected", "engine", "duration"}
+# The producer's real field set -- the union of `build_webhook_payload`'s
+# completion-event dict and `build_drift_alert_payload`'s drift-event dict
+# (both in src/realtime/publisher.py, D-12/11-10). Kept as a literal here,
+# but cross-checked against the producer's own source text below -- a
+# rename on either side breaks this test rather than silently breaking the
+# demo.
+PRODUCER_FIELDS = {
+    # build_webhook_payload (completion event -- carries no `event` field)
+    "job_id",
+    "status",
+    "counts",
+    "reported_vs_collected",
+    "engine",
+    "duration",
+    # build_drift_alert_payload (drift event, D-09/D-10/D-12)
+    "event",
+    "run_at",
+    "exit_code",
+    "failed_checks",
+    "absent_fields",
+    "affected_count",
+    "pinned_count",
+    "affected_case_ids",
+}
 
 # Matches an n8n expression's field reference off the incoming webhook body,
 # e.g. "={{$json.body.job_id}}" -> "job_id", "={{$json.body.counts}}" -> "counts".
@@ -43,9 +62,29 @@ _BODY_FIELD_REF = re.compile(r"\$json\.body\.(\w+)")
 # Pattern 7 sketch makes and this plan must not repeat.
 _NESTED_DEREF = re.compile(r"\$json\.body\.(counts|reported_vs_collected)\.\w+")
 
+# Matches a sub-key dereference or an array-index dereference beneath one of
+# the three drift-payload fields that arrive as JSON ARRAY STRINGS, not
+# arrays (D-12/11-10) -- e.g. "$json.body.affected_case_ids.length" or
+# "$json.body.absent_fields[0]" both resolve to undefined against this
+# producer, the same class of mistake _NESTED_DEREF guards against above.
+_DRIFT_LIST_DEREF = re.compile(
+    r"\$json\.body\.(affected_case_ids|absent_fields|failed_checks)(?:\.\w+|\[\d+\])"
+)
+
 
 def _load_workflow() -> dict:
     return json.loads(WORKFLOW_PATH.read_text(encoding="utf-8"))
+
+
+def _targets(connections: dict, source_name: str) -> list[str]:
+    """Every node name a given node's `main` output(s) connect to, flattened
+    across all output indices -- shared by the ordering and gate-routing
+    tests below so both walk the same connections graph the same way."""
+    return [
+        target["node"]
+        for group in connections.get(source_name, {}).get("main", [])
+        for target in group
+    ]
 
 
 def test_workflow_file_parses_and_has_n8n_required_top_level_keys():
@@ -151,11 +190,14 @@ def test_webhook_node_captures_raw_body():
 
 
 def test_verify_code_node_sits_between_webhook_and_set():
-    """WBHK-04/D-17: a `n8n-nodes-base.code` node named "Verify Signature"
-    must sit strictly between the Webhook trigger and the existing "Surface
-    Run Summary" Set node -- Webhook -> Verify Signature -> Surface Run
-    Summary -- so no unverified payload ever reaches the Set node's
-    `$json.body.*` expressions."""
+    """WBHK-04/D-17, extended by D-12 (11-10): a `n8n-nodes-base.code` node
+    named "Verify Signature" must sit strictly between the Webhook trigger
+    and the "Check Event Type" discriminator gate -- Webhook -> Verify
+    Signature -> Check Event Type -- so no unverified payload ever reaches
+    a routing decision, let alone the Set node(s) downstream of it. The gate
+    sits strictly AFTER verification, never before it: event-type routing is
+    a display concern, not a trust boundary, so it can never be reached
+    without first passing signature verification (T-11-31)."""
     workflow = _load_workflow()
     nodes_by_name = {n["name"]: n for n in workflow["nodes"]}
     assert "Verify Signature" in nodes_by_name, "expected a node named 'Verify Signature'"
@@ -163,14 +205,72 @@ def test_verify_code_node_sits_between_webhook_and_set():
 
     connections = workflow["connections"]
 
-    def _targets(source_name: str) -> list[str]:
-        return [
-            target["node"]
-            for group in connections.get(source_name, {}).get("main", [])
-            for target in group
-        ]
+    assert _targets(connections, "Webhook") == [
+        "Verify Signature"
+    ], "Webhook must connect only to Verify Signature"
+    assert _targets(connections, "Verify Signature") == [
+        "Check Event Type"
+    ], "Verify Signature must connect only to Check Event Type"
 
-    assert _targets("Webhook") == ["Verify Signature"], "Webhook must connect only to Verify Signature"
-    assert _targets("Verify Signature") == [
-        "Surface Run Summary"
-    ], "Verify Signature must connect only to Surface Run Summary"
+
+def test_event_type_gate_routes_both_branches():
+    """D-12 (11-10): the "Check Event Type" gate must exist downstream of
+    "Verify Signature", target exactly "Surface Drift Alert" and "Surface
+    Run Summary" (one branch each), and both surface nodes must be
+    reachable from "Webhook" only through "Verify Signature" then "Check
+    Event Type" -- walking the connections graph rather than pattern-
+    matching node names, so a future rewire that bypasses verification
+    fails this test loudly instead of silently (T-11-31)."""
+    workflow = _load_workflow()
+    nodes_by_name = {n["name"]: n for n in workflow["nodes"]}
+    connections = workflow["connections"]
+
+    assert "Check Event Type" in nodes_by_name, "expected a node named 'Check Event Type'"
+
+    assert set(_targets(connections, "Check Event Type")) == {
+        "Surface Drift Alert",
+        "Surface Run Summary",
+    }, "Check Event Type must target exactly Surface Drift Alert and Surface Run Summary"
+
+    # Graph walk: every path from Webhook to either surface node must pass
+    # through Verify Signature then Check Event Type -- no edge bypasses
+    # verification or the gate. At a branching node (Check Event Type has
+    # two outputs), the walk follows the branch whose target IS the surface
+    # node being sought, rather than requiring every node to have exactly
+    # one output -- a single unexplained multi-target hop that does NOT
+    # contain the surface node is still a hard failure below.
+    for surface_node in ("Surface Drift Alert", "Surface Run Summary"):
+        path = ["Webhook"]
+        current = "Webhook"
+        while current != surface_node:
+            downstream = _targets(connections, current)
+            if surface_node in downstream:
+                current = surface_node
+            elif len(downstream) == 1:
+                current = downstream[0]
+            else:
+                raise AssertionError(
+                    f"no unambiguous path from {current!r} toward {surface_node!r}, "
+                    f"found branches {downstream}"
+                )
+            path.append(current)
+            assert len(path) <= len(nodes_by_name), f"cycle or dead end reaching {surface_node!r}"
+        assert path == [
+            "Webhook",
+            "Verify Signature",
+            "Check Event Type",
+            surface_node,
+        ], f"unexpected path to {surface_node!r}: {path}"
+
+
+def test_drift_branch_does_not_dereference_a_stringified_list():
+    """D-12 (11-10): no expression on the "Surface Drift Alert" node (or
+    anywhere else in the workflow) may index into or dereference a sub-key
+    of `affected_case_ids`, `absent_fields`, or `failed_checks` -- the exact
+    class of expression that silently resolves to undefined against
+    `build_drift_alert_payload`'s JSON-array-string wire shape
+    (src/realtime/publisher.py) and would render an empty node mid-demo."""
+    workflow = _load_workflow()
+    raw = json.dumps(workflow)
+    offenders = _DRIFT_LIST_DEREF.findall(raw)
+    assert offenders == [], f"found sub-key/index dereference(s) of a stringified list field: {offenders}"
