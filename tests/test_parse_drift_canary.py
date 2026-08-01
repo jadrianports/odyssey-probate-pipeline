@@ -12,16 +12,20 @@ with zero monkeypatching of module internals -- mirrors
 
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
 
+import tools.parse_drift_canary as parse_drift_canary
 from src.sources.odyssey import contract
 from src.sources.odyssey.errors import (
     AuthExpiredError,
     BlockedError,
+    OdysseyError,
     SessionUnauthorizedError,
 )
+from src.sources.odyssey.parser import parse_case_detail
 from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC
 from src.throttle.redis_bucket import RedisTokenBucket
 from src.validation.completeness import Party, ValidatedCase
@@ -34,6 +38,7 @@ from tools.parse_drift_canary import (
     check_pinned_details,
     check_search_form,
     decide_verdict,
+    main,
 )
 
 _NODESELECT_HTML = (HAPPY_PATH_DIR / "nodeselect_99d9802a977f.html").read_text(encoding="utf-8")
@@ -425,3 +430,254 @@ def test_cases_preserve_pinned_file_order_in_absent_by_field():
     details = check_pinned_details(source, case_ids, parse_fn=_parse_fn_from_map(cases))
 
     assert details["absent_by_field"]["address"] == case_ids
+
+
+# ---------------------------------------------------------------------------
+# main() -- the CLI (11-08 Task 1: argparse, dependency construction,
+# warm-up wiring, exit code)
+# ---------------------------------------------------------------------------
+
+
+class _MainFakeSource:
+    """Fake source for `main()`'s non-offline path. Records call order
+    across `set_warmup_range`/`fetch_search`/`fetch_detail` so a test can
+    assert `set_warmup_range` fires before the first detail fetch (D-02).
+    `search_error`/`detail_error`, when set, are raised instead of
+    returning HTML -- used to drive the inconclusive path with no real
+    Redis/network.
+    """
+
+    def __init__(
+        self,
+        *,
+        search_html: str = "",
+        search_error: Exception | None = None,
+        detail_by_case_id: dict[str, str] | None = None,
+        detail_error: Exception | None = None,
+    ) -> None:
+        self._search_html = search_html
+        self._search_error = search_error
+        self._detail_by_case_id = detail_by_case_id or {}
+        self._detail_error = detail_error
+        self.calls: list[str] = []
+        self.warmup_range: tuple[str, str] | None = None
+
+    def set_warmup_range(self, date_from: str, date_to: str) -> None:
+        self.calls.append("set_warmup_range")
+        self.warmup_range = (date_from, date_to)
+
+    def fetch_search(self, date_from: str, date_to: str) -> str:
+        self.calls.append("fetch_search")
+        if self._search_error is not None:
+            raise self._search_error
+        return self._search_html
+
+    def fetch_detail(self, case_id: str) -> str:
+        self.calls.append(f"fetch_detail:{case_id}")
+        if self._detail_error is not None:
+            raise self._detail_error
+        return self._detail_by_case_id[case_id]
+
+
+def _write_pins_file(tmp_path, case_ids, warmup_range=("06/01/2026", "06/02/2026")):
+    path = tmp_path / "pins.json"
+    path.write_text(
+        json.dumps(
+            {
+                "warmup_date_range": list(warmup_range),
+                "warmup_row_count": 1,
+                "case_ids": case_ids,
+                "properties": {},
+                "known_gaps": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _patch_main_builders(monkeypatch, fake_source):
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", lambda: object())
+    monkeypatch.setattr(parse_drift_canary, "build_odyssey_throttle", lambda redis_client: object())
+    monkeypatch.setattr(parse_drift_canary, "build_canary_source", lambda throttle: fake_source)
+
+
+def test_main_help_lists_all_five_flags(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--help"])
+
+    assert exc_info.value.code == 0
+    captured = capsys.readouterr()
+    for flag in ("--pins", "--limit", "--detail-fixture", "--no-alert", "--json-only"):
+        assert flag in captured.out
+
+
+def test_main_detail_fixture_drift_exits_drift_and_json_verdict_matches(capsys):
+    exit_code = main(
+        [
+            "--detail-fixture",
+            str(SCENARIOS_DIR / "parser_drift_detail.html"),
+            "--json-only",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == EXIT_DRIFT
+    assert payload["verdict"] == "drift"
+    assert payload["exit_code"] == exit_code
+
+
+def test_main_detail_fixture_clean_exits_clean_and_json_verdict_matches(capsys):
+    exit_code = main(
+        [
+            "--detail-fixture",
+            str(HAPPY_PATH_DIR / "detail_007673af80c1.html"),
+            "--json-only",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == EXIT_CLEAN
+    assert payload["verdict"] == "clean"
+    assert payload["exit_code"] == exit_code
+
+
+def test_main_detail_fixture_marks_search_form_skipped(capsys):
+    main(
+        [
+            "--detail-fixture",
+            str(HAPPY_PATH_DIR / "detail_007673af80c1.html"),
+            "--json-only",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["search_form"]["skipped"] == "detail-fixture mode"
+    assert payload["search_form"]["settled"] is True
+
+
+def test_main_detail_fixture_stdout_is_ascii(capsys):
+    main(
+        [
+            "--detail-fixture",
+            str(SCENARIOS_DIR / "parser_drift_detail.html"),
+            "--json-only",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    captured.out.encode("ascii")
+
+
+def test_main_detail_fixture_never_constructs_redis_client(monkeypatch):
+    def _boom():
+        raise AssertionError("build_redis_client must not be called in --detail-fixture mode")
+
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", _boom)
+
+    exit_code = main(
+        [
+            "--detail-fixture",
+            str(HAPPY_PATH_DIR / "detail_007673af80c1.html"),
+            "--json-only",
+        ]
+    )
+
+    assert exit_code == EXIT_CLEAN
+
+
+def test_main_non_offline_sets_warmup_range_before_first_detail_fetch(tmp_path, monkeypatch):
+    pins_path = _write_pins_file(tmp_path, ["1000001", "1000002"])
+    fake_source = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={"1000001": _HEALTHY_DETAIL_HTML, "1000002": _HEALTHY_DETAIL_HTML},
+    )
+    _patch_main_builders(monkeypatch, fake_source)
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+
+    assert fake_source.warmup_range == ("06/01/2026", "06/02/2026")
+    warmup_index = fake_source.calls.index("set_warmup_range")
+    first_detail_index = next(
+        i for i, call in enumerate(fake_source.calls) if call.startswith("fetch_detail")
+    )
+    assert warmup_index < first_detail_index
+    assert exit_code == EXIT_CLEAN
+
+
+def test_main_limit_caps_pinned_detail_fetch_count(tmp_path, monkeypatch, capsys):
+    case_ids = ["1000001", "1000002", "1000003"]
+    pins_path = _write_pins_file(tmp_path, case_ids)
+    fake_source = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={cid: _HEALTHY_DETAIL_HTML for cid in case_ids},
+    )
+    _patch_main_builders(monkeypatch, fake_source)
+
+    main(["--pins", str(pins_path), "--limit", "1", "--json-only"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["pinned_details"]["pinned"] == 1
+    detail_calls = [call for call in fake_source.calls if call.startswith("fetch_detail")]
+    assert len(detail_calls) == 1
+
+
+def test_main_malformed_pins_file_raises_named_error(tmp_path):
+    bad_path = tmp_path / "bad_pins.json"
+    bad_path.write_text("{not valid json", encoding="utf-8")
+
+    with pytest.raises(OdysseyError) as exc_info:
+        main(["--pins", str(bad_path), "--json-only"])
+
+    assert str(bad_path) in str(exc_info.value)
+    assert "not valid JSON" in str(exc_info.value)
+
+
+def test_main_all_session_unauthorized_yields_inconclusive(tmp_path, monkeypatch, capsys):
+    pins_path = _write_pins_file(tmp_path, ["1000001", "1000002"])
+    fake_source = _MainFakeSource(
+        search_error=SessionUnauthorizedError("stub", case_id=None),
+        detail_error=SessionUnauthorizedError("stub", case_id=None),
+    )
+    _patch_main_builders(monkeypatch, fake_source)
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == EXIT_INCONCLUSIVE
+    assert payload["verdict"] == "inconclusive"
+    assert payload["exit_code"] == exit_code
+
+
+def test_main_json_only_suppresses_canary_md_write(monkeypatch):
+    write_calls: list = []
+    monkeypatch.setattr(
+        parse_drift_canary,
+        "write_canary_md",
+        lambda *a, **k: write_calls.append((a, k)),
+        raising=False,
+    )
+
+    main(
+        [
+            "--detail-fixture",
+            str(HAPPY_PATH_DIR / "detail_007673af80c1.html"),
+            "--json-only",
+        ]
+    )
+
+    assert write_calls == []
+
+
+def test_main_without_json_only_calls_write_canary_md(monkeypatch):
+    write_calls: list = []
+    monkeypatch.setattr(
+        parse_drift_canary,
+        "write_canary_md",
+        lambda *a, **k: write_calls.append((a, k)),
+        raising=False,
+    )
+
+    main(["--detail-fixture", str(HAPPY_PATH_DIR / "detail_007673af80c1.html")])
+
+    assert len(write_calls) == 1
