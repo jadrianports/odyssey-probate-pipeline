@@ -13,6 +13,17 @@ because the API is a different OS process than the workers that do the
 counting. The parse-failure RATE is deliberately left for the scraper to
 compute via `rate()` over the exposed counters; no pre-divided gauge.
 
+`/metrics` also exposes `case_field_completeness_ratio` (D-23), a
+field-labelled *gauge* -- not a counter -- because a later run's field
+completeness can be lower than an earlier run's, and exposing a
+non-monotonic value as a Prometheus Counter would be a real correctness bug
+against `rate()`/counter-reset semantics. When the most recent finalized
+run's completeness denominator is NULL or unmeasured (a pre-migration row,
+or nothing to measure), the family is omitted entirely rather than
+represented as a `0` gauge -- an absent series is the standard Prometheus
+representation of "unknown", and a `0` would misread as "every case is
+missing every field".
+
 Both routes are unauthenticated by necessity (D-03) -- a container
 healthcheck and a Prometheus scraper cannot log in.
 """
@@ -27,11 +38,12 @@ import redis
 from fastapi import APIRouter, Depends, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest
-from prometheus_client.core import CounterMetricFamily
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 from prometheus_client.registry import Collector
 
 from src.api.deps import get_pool, get_sync_redis
 from src.common.logging import get_logger
+from src.sources.odyssey.contract import CRM_LOAD_BEARING_FIELDS
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -140,6 +152,28 @@ FROM job_runs
 """
 
 
+# D-23: "most recent finalized run" is this metric's deliberate resolution
+# of CNRY-05's literal "per-job" wording -- the completeness value is
+# computed and stored per job (D-21) and the per-job history lives in
+# `job_runs`, where the job API (src/api/jobs.py) and the dashboard read it.
+# Labelling a Prometheus series by `job_id` would grow the series set
+# without bound, one more series per job, forever -- the textbook
+# unbounded-cardinality anti-pattern. No bound parameters needed; every
+# identifier below is a static column/table name.
+_LATEST_COMPLETENESS_SQL = """
+SELECT
+    completeness_cases,
+    completeness_case_number,
+    completeness_filing_date,
+    completeness_name,
+    completeness_role,
+    completeness_address
+FROM job_runs
+ORDER BY finished_at DESC NULLS LAST, id DESC
+LIMIT 1
+"""
+
+
 class JobRunsCollector(Collector):
     """Re-queries `job_runs` fresh on every `collect()` call (D-13) --
     never an in-process/Redis-shared counter. `pool` is the shared
@@ -152,6 +186,7 @@ class JobRunsCollector(Collector):
     def collect(self):
         with self._pool.connection() as conn:
             row = conn.execute(_METRICS_SQL).fetchone()
+            completeness_row = conn.execute(_LATEST_COMPLETENESS_SQL).fetchone()
         cases_parsed, parse_failures, jobs_total, jobs_degraded = row
         yield CounterMetricFamily(
             "cases_parsed_total", "Cases successfully parsed, all-time", value=cases_parsed
@@ -163,6 +198,33 @@ class JobRunsCollector(Collector):
         yield CounterMetricFamily(
             "jobs_degraded_total", "Jobs finalized degraded, all-time", value=jobs_degraded
         )
+
+        yield from self._completeness_family(completeness_row)
+
+    def _completeness_family(self, completeness_row):
+        """D-23: five field-labelled gauges from the most recent finalized
+        run. Omits the family entirely (yields nothing) when there is no
+        `job_runs` row, or the denominator (`completeness_cases`) is NULL
+        (never measured -- a pre-migration row) or `0` (nothing to
+        measure) -- never a `0` gauge, which would misread as "every case
+        is missing this field" for the two real Phase 10 harvest runs."""
+        if completeness_row is None:
+            return
+        cases, *ratios = completeness_row
+        if not cases:
+            return
+
+        family = GaugeMetricFamily(
+            "case_field_completeness_ratio",
+            "Fraction of this run's parsed cases carrying this CRM "
+            "load-bearing field, most recent finalized run.",
+            labels=["field"],
+        )
+        for field, ratio in zip(CRM_LOAD_BEARING_FIELDS, ratios):
+            if ratio is None:
+                continue
+            family.add_metric([field], float(ratio))
+        yield family
 
 
 @router.get("/metrics")
