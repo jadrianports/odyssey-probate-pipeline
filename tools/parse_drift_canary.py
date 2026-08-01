@@ -37,10 +37,12 @@ specific narrow exception type or tuple, never a bare `except Exception`.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -52,7 +54,7 @@ if str(_REPO_ROOT) not in sys.path:
 import redis  # noqa: E402
 from bs4 import BeautifulSoup  # noqa: E402
 
-from src.sources.odyssey import contract  # noqa: E402
+from src.sources.odyssey import contract, metrics  # noqa: E402
 from src.sources.odyssey.errors import (  # noqa: E402
     AuthExpiredError,
     BlockedError,
@@ -61,8 +63,10 @@ from src.sources.odyssey.errors import (  # noqa: E402
     SessionUnauthorizedError,
 )
 from src.sources.odyssey.factory import build_source  # noqa: E402
+from src.sources.odyssey.parser import parse_case_detail  # noqa: E402
 from src.throttle.interface import ODYSSEY_BURST, ODYSSEY_RATE_PER_SEC  # noqa: E402
 from src.throttle.redis_bucket import RedisTokenBucket  # noqa: E402
+from src.validation.completeness import validate  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # D-04 -- the three-state exit contract.
@@ -93,9 +97,7 @@ false alert."""
 
 _DRIFT_ERRORS = (ParserDriftError, IncompleteCaseError)
 """D-01's structural-drift signal, raised by `validate()`/`parse_case_detail`
--- never redefined here, only caught by name. Not yet consumed by this
-task's own code (`check_search_form` never raises or catches a parse-level
-error); `check_pinned_details` (Task 2) is the first consumer."""
+-- never redefined here, only caught by name."""
 
 
 def _now_iso() -> str:
@@ -191,3 +193,284 @@ def check_search_form(source, *, date_from: str, date_to: str) -> dict:
         "failed_fields": failed_fields,
         "duration_s": round(time.monotonic() - start, 3),
     }
+
+
+# ---------------------------------------------------------------------------
+# D-01/CNRY-01 -- the pinned detail-page check.
+# ---------------------------------------------------------------------------
+
+# Same header regex as `tools/live_preflight.py::_extract_case_number` /
+# `src/data/ingest.py::_extract_case_number` -- this module keeps its own
+# copy rather than importing a same-package private helper across an
+# unrelated module boundary (the established per-module duplication
+# rationale documented in `src/queue/worker.py`'s module docstring).
+_CASE_NUMBER_RE = re.compile(r"Case No\.\s*<span[^>]*>([^<]+)</span>")
+
+
+def _extract_case_number(html: str) -> str:
+    match = _CASE_NUMBER_RE.search(html)
+    return match.group(1).strip() if match else ""
+
+
+# D-22: exactly `contract.CRM_LOAD_BEARING_FIELDS`, split into the two
+# levels the field lives at -- never the fuller field set
+# `tools/live_preflight.py::_field_presence` reports.
+_CASE_LEVEL_FIELDS: tuple[str, ...] = ("case_number", "filing_date")
+_PARTY_LEVEL_FIELDS: tuple[str, ...] = ("name", "role", "address")
+
+
+def _crm_field_presence(case: object) -> dict[str, bool]:
+    """Field presence over exactly `contract.CRM_LOAD_BEARING_FIELDS`,
+    preserving the any-party rule (10-06's live-proven fix, also carried by
+    `tools/live_preflight.py::_field_presence`): a party-level field counts
+    as present when ANY parsed party carries it, never just the first.
+    """
+    presence: dict[str, bool] = {
+        name: bool(getattr(case, name, None)) for name in _CASE_LEVEL_FIELDS
+    }
+    parties = getattr(case, "parties", None) or []
+    for name in _PARTY_LEVEL_FIELDS:
+        presence[name] = any(bool(getattr(party, name, None)) for party in parties)
+    return presence
+
+
+def check_pinned_details(
+    source,
+    case_ids,
+    *,
+    parse_fn: Callable[[str, dict], object] = parse_case_detail,
+    validate_fn: Callable[[str, dict], object] = validate,
+    limit: int | None = None,
+) -> dict:
+    """D-01/CNRY-01's pinned-detail check: fetch each pinned CaseID's detail
+    page through `source`, confirm structural anchors via `validate_fn`
+    (the anchor half, D-01), run the unmodified parser via `parse_fn`
+    (CNRY-01: the existing parser, imported and called, never
+    reimplemented), and compute presence over
+    `contract.CRM_LOAD_BEARING_FIELDS` using the any-party rule.
+
+    Iterates `case_ids` in the order given (the pinned file's own order --
+    never re-sorted), honouring `limit` when set. Per case, narrow
+    exception handling only:
+
+    - a member of `_INCONCLUSIVE_ERRORS` (raised by `source.fetch_detail`)
+      records the case as `unchecked`, with the error's own `error_code` as
+      the reason -- D-04's "could not check" signal, distinct from both
+      clean and drift, and never counted toward `checked`;
+    - `ParserDriftError` (structural anchors absent) records the case as
+      `anchor_absent` -- drift on its own, regardless of every other case's
+      health, and counts toward `checked` (the page WAS fetched and
+      inspected; what was found was drift, not "could not check");
+    - `IncompleteCaseError` (structure present, but no party carries any
+      role -- a rare total parse failure the fallback also could not
+      recover) records the case as checked with every CRM load-bearing
+      field marked absent, since no `ValidatedCase` exists to read a
+      partial presence from.
+
+    The `validate_fn` probe call is made with a minimal `{"case_id": ...}`
+    raw dict carrying no parsed parties -- it can only prove anchor
+    presence, not field presence, so its own `IncompleteCaseError` branch
+    (guaranteed by the empty parties this probe passes) is not a real
+    signal and is deliberately swallowed; the meaningful field-presence
+    determination comes from `parse_fn` below, over the real parsed
+    parties. Never a bare `except Exception`.
+    """
+    ids = list(case_ids)
+    if limit is not None:
+        ids = ids[:limit]
+
+    checked = 0
+    unchecked = 0
+    anchor_absent: list[str] = []
+    absent_by_field: dict[str, list[str]] = {}
+    fallback_only: list[str] = []
+    per_case: list[dict] = []
+    start = time.monotonic()
+
+    for case_id in ids:
+        try:
+            html = source.fetch_detail(case_id)
+        except _INCONCLUSIVE_ERRORS as exc:
+            unchecked += 1
+            per_case.append(
+                {
+                    "case_id": case_id,
+                    "status": "unchecked",
+                    "reason": exc.error_code,
+                    "absent_fields": [],
+                }
+            )
+            continue
+
+        # The anchor half of the verdict (D-01): see this function's
+        # docstring for why IncompleteCaseError from this specific probe
+        # call is expected and swallowed.
+        try:
+            validate_fn(html, {"case_id": case_id})
+        except ParserDriftError as exc:
+            checked += 1
+            anchor_absent.append(case_id)
+            per_case.append(
+                {
+                    "case_id": case_id,
+                    "status": "anchor_absent",
+                    "reason": str(exc),
+                    "absent_fields": list(contract.CRM_LOAD_BEARING_FIELDS),
+                }
+            )
+            continue
+        except IncompleteCaseError:
+            pass
+
+        fallback_before = metrics.snapshot()["fallback_hits"]
+        case_info = {"case_id": case_id, "case_number": _extract_case_number(html)}
+        try:
+            case = parse_fn(html, case_info)
+        except _DRIFT_ERRORS as exc:
+            # Defensive: `ParserDriftError` should never recur here (the
+            # probe above already confirmed the anchors are present, and
+            # `validate()` re-parses the same html deterministically), but
+            # is still handled by type rather than assumed impossible.
+            checked += 1
+            if isinstance(exc, ParserDriftError):
+                anchor_absent.append(case_id)
+                per_case.append(
+                    {
+                        "case_id": case_id,
+                        "status": "anchor_absent",
+                        "reason": str(exc),
+                        "absent_fields": list(contract.CRM_LOAD_BEARING_FIELDS),
+                    }
+                )
+            else:
+                absent = list(contract.CRM_LOAD_BEARING_FIELDS)
+                for field_name in absent:
+                    absent_by_field.setdefault(field_name, []).append(case_id)
+                per_case.append(
+                    {
+                        "case_id": case_id,
+                        "status": "checked",
+                        "reason": str(exc),
+                        "absent_fields": absent,
+                    }
+                )
+            continue
+
+        checked += 1
+        presence = _crm_field_presence(case)
+        case_absent = [
+            name for name in contract.CRM_LOAD_BEARING_FIELDS if not presence.get(name, False)
+        ]
+        for field_name in case_absent:
+            absent_by_field.setdefault(field_name, []).append(case_id)
+        if metrics.snapshot()["fallback_hits"] > fallback_before:
+            fallback_only.append(case_id)
+        per_case.append(
+            {
+                "case_id": case_id,
+                "status": "checked",
+                "reason": "",
+                "absent_fields": case_absent,
+            }
+        )
+
+    # CRM_LOAD_BEARING_FIELDS order (Edge, CNRY-04) -- never insertion order.
+    ordered_absent_by_field = {
+        name: absent_by_field[name]
+        for name in contract.CRM_LOAD_BEARING_FIELDS
+        if name in absent_by_field
+    }
+
+    return {
+        "name": "pinned_details",
+        "pinned": len(ids),
+        "checked": checked,
+        "unchecked": unchecked,
+        "anchor_absent": anchor_absent,
+        "absent_by_field": ordered_absent_by_field,
+        "fallback_only": fallback_only,
+        "per_case": per_case,
+        "duration_s": round(time.monotonic() - start, 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# D-04 -- the three-state verdict.
+# ---------------------------------------------------------------------------
+
+
+def decide_verdict(search_result: dict, details_result: dict) -> tuple[int, dict]:
+    """Turn `check_search_form`'s and `check_pinned_details`' results into
+    exactly one of D-04's three states, applying this precedence exactly:
+
+    1. **Inconclusive** (`EXIT_INCONCLUSIVE`) when the search-form result is
+       unsettled, OR when `details_result["checked"] == 0`. Nothing was
+       successfully observed, so there is nothing to call clean and
+       nothing to alert on.
+    2. **Drift** (`EXIT_DRIFT`) when any of: the search-form result has a
+       non-empty `failed_fields`; `anchor_absent` is non-empty; or any
+       field's absent-case list length equals `checked` (a load-bearing
+       field absent across the whole checked set -- D-01's severity rule).
+    3. **Clean** (`EXIT_CLEAN`) otherwise.
+
+    The boundary is exact and tested on both sides: absent-count equal to
+    `checked` is drift; absent-count one below `checked` is clean and
+    still recorded in the verdict.
+
+    When `checked < pinned`, `verdict["evidence"]` reads `"partial"`
+    (`"full"` otherwise) -- an equal-but-thin verdict (few cases checked)
+    is visible rather than implied; the unchecked count and per-case
+    reasons are always readable via `verdict["pinned_details"]`.
+
+    Both check results are always present in the returned verdict dict,
+    in a fixed key order, even when one of them short-circuited the
+    decision -- the structural guard against the canary silently
+    degrading to a search-page-only check.
+    """
+    checked = details_result.get("checked", 0)
+    pinned = details_result.get("pinned", 0)
+
+    if not search_result.get("settled", False):
+        verdict = "inconclusive"
+        exit_code = EXIT_INCONCLUSIVE
+        reason = "search_form result unsettled: " + str(search_result.get("reason", ""))
+    elif checked == 0:
+        verdict = "inconclusive"
+        exit_code = EXIT_INCONCLUSIVE
+        reason = "pinned_details checked zero cases"
+    elif search_result.get("failed_fields"):
+        verdict = "drift"
+        exit_code = EXIT_DRIFT
+        reason = f"search_form failed fields: {search_result['failed_fields']}"
+    elif details_result.get("anchor_absent"):
+        verdict = "drift"
+        exit_code = EXIT_DRIFT
+        reason = f"structural anchors absent on: {details_result['anchor_absent']}"
+    else:
+        whole_set_absent = [
+            name
+            for name in contract.CRM_LOAD_BEARING_FIELDS
+            if len(details_result.get("absent_by_field", {}).get(name, [])) == checked
+        ]
+        if whole_set_absent:
+            verdict = "drift"
+            exit_code = EXIT_DRIFT
+            reason = (
+                "load-bearing field(s) absent across the whole checked set: "
+                f"{whole_set_absent}"
+            )
+        else:
+            verdict = "clean"
+            exit_code = EXIT_CLEAN
+            reason = "checked clean"
+
+    result: dict = {
+        "verdict": verdict,
+        "exit_code": exit_code,
+        "reason": reason,
+        "evidence": "partial" if checked < pinned else "full",
+        "run_at": _now_iso(),
+        "search_form": search_result,
+        "pinned_details": details_result,
+    }
+    return exit_code, result
