@@ -88,10 +88,12 @@ specific narrow exception type or tuple, never a bare `except Exception`.
 2. What each exit code means. `0` (`EXIT_CLEAN`): every check settled and
    no drift signal was found. `2` (`EXIT_DRIFT`): drift confirmed -- the
    alert XADD onto `webhooks:deliver` fires on this code. `3`
-   (`EXIT_INCONCLUSIVE`): could not check -- no VPN, the portal is down, or the
-   session-authorization stub fired -- and this deliberately does NOT
-   alert. `1` is deliberately never used: it is what an uncaught traceback
-   or an argparse usage error already produces, and reusing it for
+   (`EXIT_INCONCLUSIVE`): could not check -- no VPN, the portal is down, the
+   session-authorization stub fired, or (11-12 live finding) the shared
+   Redis token bucket itself is unreachable in a LIVE run -- and this
+   deliberately does NOT alert. `1` is deliberately never used: it is what
+   an uncaught traceback or an argparse usage error already produces, and
+   reusing it for
    anything this module decides on purpose would make a crash
    indistinguishable from a confirmed drift.
 
@@ -949,12 +951,59 @@ def main(argv: list[str] | None = None) -> int:
         # alongside the CaseIDs (D-02): CaseDetail.aspx authorizes only
         # cases in a session's most-recently-rendered search result.
         source.set_warmup_range(*pins.warmup_date_range)
-        search_result = check_search_form(
-            source,
-            date_from=pins.warmup_date_range[0],
-            date_to=pins.warmup_date_range[1],
-        )
-        details_result = check_pinned_details(source, pins.case_ids, limit=args.limit)
+        try:
+            search_result = check_search_form(
+                source,
+                date_from=pins.warmup_date_range[0],
+                date_to=pins.warmup_date_range[1],
+            )
+            details_result = check_pinned_details(source, pins.case_ids, limit=args.limit)
+        except redis.RedisError as exc:
+            # 11-12 live finding: a LIVE run's very first Odyssey request
+            # goes through `self._throttle.acquire(...)` before either
+            # check function's own `_INCONCLUSIVE_ERRORS` handling ever
+            # gets a chance to run (`RedisTokenBucket.acquire` ->
+            # `self._script(...)`, `src/throttle/redis_bucket.py`) -- an
+            # unreachable Redis used to propagate all the way out of
+            # `main()` as a raw `redis.exceptions.ConnectionError`
+            # traceback with a Python-default exit code, instead of D-04's
+            # three-state contract. A run that cannot reach its own shared
+            # token bucket is precisely "could not check": settle it the
+            # same way `check_search_form`'s own `_INCONCLUSIVE_ERRORS`
+            # branch does -- an unsettled `search_result` naming the
+            # failure, never a raised exception -- so `decide_verdict`'s
+            # existing precedence (unsettled search_form -> inconclusive)
+            # routes this to EXIT_INCONCLUSIVE with no new decision logic.
+            # This also means the `EXIT_DRIFT`-gated alert branch below
+            # structurally cannot fire for this path (D-13/T-11-28 stays
+            # intact), and it is never reported as clean or drift (D-04).
+            # `redis.RedisError` is the narrow base every redis-py
+            # connection/timeout/response error subclasses -- never a bare
+            # `except Exception`.
+            _log(
+                "live run inconclusive: could not reach the shared Redis "
+                f"token bucket ({type(exc).__name__}: {exc}) -- the drift "
+                "check never ran"
+            )
+            search_result = {
+                "name": "search_form",
+                "settled": False,
+                "reason": f"[redis_unreachable] {type(exc).__name__}: {exc}",
+                "fields": {},
+                "failed_fields": [],
+                "duration_s": 0.0,
+            }
+            details_result = {
+                "name": "pinned_details",
+                "pinned": len(pins.case_ids),
+                "checked": 0,
+                "unchecked": 0,
+                "anchor_absent": [],
+                "absent_by_field": {},
+                "fallback_only": [],
+                "per_case": [],
+                "duration_s": 0.0,
+            }
 
     exit_code, verdict = decide_verdict(search_result, details_result)
 

@@ -1251,3 +1251,134 @@ def test_build_redis_client_redis_url_overrides_redis_port_default(monkeypatch):
     assert kwargs["db"] == 2
 
 
+# ---------------------------------------------------------------------------
+# 11-12 live finding: a LIVE run (no --detail-fixture) that cannot reach
+# Redis at all used to crash with a raw traceback instead of settling
+# EXIT_INCONCLUSIVE (D-04's three-state contract).
+# ---------------------------------------------------------------------------
+
+
+class _RaisingThrottle:
+    """Stand-in for `RedisTokenBucket` whose `acquire` always raises --
+    mirrors exactly where the live traceback originates in production:
+    `RedisTokenBucket.acquire` -> `self._script(...)` ->
+    `redis.exceptions.ConnectionError` (see `src/throttle/redis_bucket.py`),
+    reached through `source.fetch_search`/`source.fetch_detail` before this
+    module's own `_INCONCLUSIVE_ERRORS` handling ever gets a chance to run.
+    """
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def acquire(self, host_key: str) -> None:
+        raise self._exc
+
+
+def test_main_live_redis_unreachable_exits_inconclusive_not_a_traceback(tmp_path, monkeypatch):
+    """The 11-12 live finding: an unreachable Redis in LIVE mode (no
+    `--detail-fixture`) used to propagate `redis.exceptions.ConnectionError`
+    all the way out of `main()` as a raw traceback with a Python-default
+    exit code -- instead of the canary's own three-state contract. A run
+    that cannot reach its own token bucket is precisely "could not check"
+    (D-04): it must exit 3, not crash.
+
+    Regression proof: reverting the `check_search_form`/`check_pinned_details`
+    call site in `main()` to omit the `redis.RedisError` catch reproduces
+    exactly the reported traceback --
+
+        redis.exceptions.ConnectionError: Error 10061 connecting to
+        localhost:6379. Connect call failed ...
+
+    -- propagating uncaught out of `main()`, verified against pre-fix code
+    before this test was written.
+    """
+    pins_path = _write_pins_file(tmp_path, ["1000001"])
+    conn_error = redis.exceptions.ConnectionError(
+        "Error 10061 connecting to localhost:6379. Connect call failed"
+    )
+    fake_source = _MainFakeSource(search_error=conn_error, detail_error=conn_error)
+    _patch_main_builders(monkeypatch, fake_source)
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+
+    assert exit_code == EXIT_INCONCLUSIVE
+
+
+def test_main_live_redis_unreachable_verdict_names_redis_not_clean_or_drift(
+    tmp_path, monkeypatch, capsys
+):
+    pins_path = _write_pins_file(tmp_path, ["1000001"])
+    conn_error = redis.exceptions.ConnectionError("Error 10061 connecting to localhost:6379")
+    fake_source = _MainFakeSource(search_error=conn_error, detail_error=conn_error)
+    _patch_main_builders(monkeypatch, fake_source)
+
+    main(["--pins", str(pins_path), "--json-only"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["verdict"] == "inconclusive"
+    assert payload["exit_code"] == EXIT_INCONCLUSIVE
+    assert "redis" in payload["reason"].lower() or "connectionerror" in payload["reason"].lower()
+    assert payload["verdict"] != "clean"
+    assert payload["verdict"] != "drift"
+
+
+def test_main_live_redis_unreachable_publishes_zero_alerts(tmp_path, monkeypatch):
+    """D-13/T-11-28 must not regress: inconclusive never alerts. The Redis
+    client used for the (failed) throttle build is the same fake below, so
+    this also proves no XADD is attempted against it.
+    """
+    pins_path = _write_pins_file(tmp_path, ["1000001"])
+    conn_error = redis.exceptions.ConnectionError("Error 10061 connecting to localhost:6379")
+    fake_source = _MainFakeSource(search_error=conn_error, detail_error=conn_error)
+    fake_redis = _FakeAlertRedis()
+    _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis)
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+
+    assert exit_code == EXIT_INCONCLUSIVE
+    assert fake_redis.xadd_calls == []
+
+
+def test_main_live_redis_unreachable_from_throttle_acquire_directly(tmp_path, monkeypatch):
+    """End-to-end shape of the reported bug, closest to the real call path:
+    a real `RedisTokenBucket`-shaped object whose `acquire` raises
+    `redis.exceptions.ConnectionError` -- exactly where
+    `src/throttle/redis_bucket.py::acquire`'s own `self._script(...)` call
+    raises against an unreachable Redis -- reached through `source`'s
+    `fetch_search`, not injected directly into `check_search_form`.
+    """
+    pins_path = _write_pins_file(tmp_path, ["1000001"])
+
+    class _ThrottledSource:
+        def __init__(self, throttle) -> None:
+            self._throttle = throttle
+            self.warmup_range: tuple[str, str] | None = None
+
+        def set_warmup_range(self, date_from: str, date_to: str) -> None:
+            self.warmup_range = (date_from, date_to)
+
+        def fetch_search(self, date_from: str, date_to: str) -> str:
+            self._throttle.acquire("odyssey")
+            return ""  # pragma: no cover -- acquire always raises above
+
+        def search_form_html(self) -> str | None:
+            return None  # pragma: no cover
+
+        def fetch_detail(self, case_id: str) -> str:
+            self._throttle.acquire("odyssey")
+            return ""  # pragma: no cover
+
+    throttle = _RaisingThrottle(
+        redis.exceptions.ConnectionError("Error 10061 connecting to localhost:6380")
+    )
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", lambda: object())
+    monkeypatch.setattr(parse_drift_canary, "build_odyssey_throttle", lambda redis_client: throttle)
+    monkeypatch.setattr(
+        parse_drift_canary, "build_canary_source", lambda thr: _ThrottledSource(thr)
+    )
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+
+    assert exit_code == EXIT_INCONCLUSIVE
+
+
