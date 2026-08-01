@@ -54,6 +54,25 @@ const RUNNING_JOB = {
   completeness: null,
 };
 
+// D-24: a finalized job carrying a populated completeness object, used for
+// the DOM-order assertion below -- placement is the locked part of D-24.
+const TERMINAL_JOB = {
+  job_id: 42,
+  status: "done",
+  submitted_at: "2026-07-21T00:00:00Z",
+  reported_count: 10,
+  degraded: false,
+  counts: { pending: 0, claimed: 0, done: 10, failed: 0 },
+  completeness: {
+    cases: 10,
+    case_number: 1,
+    filing_date: 1,
+    name: 0.9,
+    role: 1,
+    address: 0.7,
+  },
+};
+
 describe("JobDetail", () => {
   beforeEach(() => {
     vi.mocked(useAuth).mockReset();
@@ -140,5 +159,53 @@ describe("JobDetail", () => {
     renderJobDetail("42");
 
     expect(await screen.findByText("Couldn't load job.")).toBeInTheDocument();
+  });
+
+  // D-24/CNRY-06: the completeness panel's locked position and its
+  // three-state behavior, driven entirely by job.completeness -- no new
+  // query, no new hook.
+  it("renders the Field Completeness panel between the counts list and the failed-item drawer, in DOM order (D-24)", async () => {
+    vi.mocked(getJob).mockResolvedValue(TERMINAL_JOB);
+
+    const { container } = renderJobDetail("42");
+
+    await screen.findByText("Job #42");
+    const countsList = container.querySelector("dl");
+    const panelHeading = screen.getByText("Field Completeness");
+    const drawer = screen.getByTestId("failed-item-drawer");
+
+    expect(countsList).not.toBeNull();
+    expect(countsList!.compareDocumentPosition(panelHeading)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(panelHeading.compareDocumentPosition(drawer)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it("shows the completeness panel's pending state for a still-running job whose completeness is null", async () => {
+    vi.mocked(getJob).mockResolvedValue(RUNNING_JOB);
+
+    renderJobDetail("42");
+
+    await screen.findByText("Job #42");
+    expect(screen.getByText("Completeness pending")).toBeInTheDocument();
+  });
+
+  it("does not mount the completeness panel while the job query is loading", () => {
+    vi.mocked(getJob).mockReturnValue(new Promise(() => {})); // never resolves
+
+    renderJobDetail("42");
+
+    expect(screen.queryByText("Field Completeness")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("failed-item-drawer")).not.toBeInTheDocument();
+  });
+
+  it("does not mount the completeness panel when the job query errors", async () => {
+    vi.mocked(getJob).mockRejectedValue(new Error("network down"));
+
+    renderJobDetail("42");
+
+    await screen.findByText("Couldn't load job.");
+    expect(screen.queryByText("Field Completeness")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("failed-item-drawer")).not.toBeInTheDocument();
   });
 });

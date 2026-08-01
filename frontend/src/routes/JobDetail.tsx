@@ -24,6 +24,7 @@ import { useAuth } from "../hooks/useAuth";
 import { useJobEvents } from "../hooks/useJobEvents";
 import { getJob } from "../api/jobs";
 import { FailedItemDrawer } from "../components/FailedItemDrawer";
+import { FieldCompletenessPanel } from "../components/FieldCompletenessPanel";
 import { StatusBadge } from "../components/StatusBadge";
 import { InlineError } from "../components/InlineError";
 import { Button } from "../components/ui/button";
@@ -103,6 +104,8 @@ export default function JobDetail() {
           <dd className="text-zinc-900">{job.counts.failed}</dd>
         </div>
       </dl>
+
+      <FieldCompletenessPanel completeness={job.completeness} />
 
       <div>
         <FailedItemDrawer jobId={job.job_id} role={role} />
