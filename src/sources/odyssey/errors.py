@@ -18,15 +18,31 @@ log record (see `src/common/logging.py`), instead of silently disappearing.
        `name="DateFiledOnAfter"` appearing in what should have been a detail
        page (a detail request that got the search form back) — raise
        `AuthExpiredError`.
-    3. Otherwise return `None`. Parser-drift is deliberately NOT raised here:
+    3. Otherwise, if the response body carries BOTH `_SESSION_UNAUTHORIZED_MARKERS`
+       (Phase 11 D-07/D-08) — the portal's generic "Public Access Error"
+       system page — raise `SessionUnauthorizedError`. This is the
+       session-authorization stub: the session is authenticated (no
+       Login.aspx bounce) but the requested CaseID never appeared in this
+       session's most-recently-rendered search result, so the page carries
+       no structural anchor and, before this fix, silently fell through to
+       step 4 and masqueraded as parser drift. Deliberately checked after
+       step 2, not before: an auth-expired bounce wins over a stub page
+       whenever both could apply, because a bounced page also lacks the
+       structural anchor and re-authentication is the correct response to
+       that page regardless.
+    4. Otherwise return `None`. Parser-drift is deliberately NOT raised here:
        it is the residual state — "authenticated, page returned, structure
-       absent" — and it is the completeness guard (Plan 04) that raises
-       `ParserDriftError` once it inspects the page for structural anchors
+       absent, not the session-authorization stub" — and it is the
+       completeness guard (Plan 04) that raises `ParserDriftError` once it
+       inspects the page for structural anchors
        (`th.ssTableHeader[id^='PIr0']`). A page can satisfy both an
        auth-expired marker and an absent structural anchor at once (e.g. a
        login-bounce page has no PIr0 table either); the fixed check order
        above resolves that tie to auth-expired, never parser-drift, because
        step 2 runs — and can raise — before parser-drift is ever considered.
+       Likewise, the session-authorization stub resolves to
+       `SessionUnauthorizedError` at step 3, never parser-drift, because
+       step 3 runs — and can raise — before step 4's residual is reached.
 
 This portal returns HTTP 200 for nearly everything, including expired-session
 bounces (RESEARCH.md, PROJECT.md, and the first-party spikes all confirm
@@ -62,6 +78,28 @@ class AuthExpiredError(OdysseyError):
     """The session bounced to the login page, or a detail request got the search form back."""
 
     error_code = "auth-expired"
+
+
+class SessionUnauthorizedError(OdysseyError):
+    """The portal returned its generic "Public Access Error" system page
+    instead of a case detail page.
+
+    The session is authenticated — no `Login.aspx` bounce, no expired-marker
+    signal — but this CaseID is not in the session's most-recently-rendered
+    search result, so `CaseDetail.aspx` refuses to serve it. The page carries
+    no structural anchor, so before Phase 11 (D-07/D-08) this condition
+    silently fell through `classify_response` undetected and masqueraded as
+    `ParserDriftError` once it reached the completeness guard.
+
+    Deliberately NOT a subclass of `AuthExpiredError`: re-minting a session
+    cannot fix an authorization-scope problem — the case still will not be
+    in the fresh session's rendered results — so treating this as
+    auth-expired would let `_with_reauth_retry` fire a re-auth/retry cycle
+    that burns requests against a public county server for a case it can
+    never authorize this way.
+    """
+
+    error_code = "session-unauthorized"
 
 
 class BlockedError(OdysseyError):
@@ -106,6 +144,17 @@ class UnmatchedFixtureError(OdysseyError):
 
 _AUTH_EXPIRED_MARKERS = ("Login.aspx", 'name="DateFiledOnAfter"')
 
+# Phase 11 D-07/D-08: the real ~2,843-byte stub Odyssey's CaseDetail.aspx
+# serves for a case not authorized by this session's most-recently-rendered
+# search result (10-07 retry root cause, 10-FRICTION-LOG.md). Both markers
+# are generic system-message copy from that page, not PII, reproduced
+# verbatim in `tests/test_odyssey_session.py::PUBLIC_ACCESS_ERROR_HTML`,
+# which is their provenance. BOTH must be present before classifying: a
+# real case page that merely mentions the generic phrase in free text (e.g.
+# a case note quoting an error a party received elsewhere) must not be
+# forced into this bucket by page content alone (T-11-13).
+_SESSION_UNAUTHORIZED_MARKERS = ("Public Access Error", "Mode ISAPI")
+
 
 def classify_response(
     html: str,
@@ -114,13 +163,20 @@ def classify_response(
 ) -> None:
     """Classify a fetch outcome per D-27's fixed check order (see module docstring).
 
-    Raises `BlockedError` or `AuthExpiredError` on a positive signal; returns
-    `None` when neither fires. A `None` return does NOT mean "success" — it
-    means this classifier found no auth/transport signal. Parser-drift, the
-    residual third state, is raised later by the completeness guard.
+    Raises `BlockedError`, `AuthExpiredError`, or `SessionUnauthorizedError`
+    on a positive signal; returns `None` when none fires. A `None` return
+    does NOT mean "success" — it means this classifier found no auth/
+    transport/authorization signal. Parser-drift, the residual fourth state,
+    is raised later by the completeness guard.
     """
     if exc is not None:
         raise BlockedError(str(exc), case_id=case_id)
     if any(marker in html for marker in _AUTH_EXPIRED_MARKERS):
         raise AuthExpiredError("session bounced to login/search form", case_id=case_id)
+    if all(marker in html for marker in _SESSION_UNAUTHORIZED_MARKERS):
+        raise SessionUnauthorizedError(
+            "portal returned the public-access error page; case not "
+            "authorized by the current search result",
+            case_id=case_id,
+        )
     return None

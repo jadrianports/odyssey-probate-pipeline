@@ -246,6 +246,12 @@ class HttpxOdysseySource:
                 if "Login.aspx" in html:
                     raise AuthExpiredError("session bounced to login page", case_id=case_id)
             else:
+                # This is the one call site the detail-fetch path routes
+                # through (`expect_search_form=False`), upstream of every
+                # `parse_case_detail` call — Phase 11 D-08's
+                # session-authorization stub check (`classify_response`'s
+                # third branch) lands here automatically, before any parse.
+                # No new detection code needed in this module.
                 classify_response(html, transport_exc, case_id=case_id)
         except OdysseyError as err:
             log_failure(self._logger, err, url=url)
@@ -423,6 +429,14 @@ class HttpxOdysseySource:
         that hand-rolled retry loops miss jitter and retry non-idempotent
         operations by accident; every fetch this wraps (search, detail) is
         an idempotent GET/read POST.
+
+        `SessionUnauthorizedError` (Phase 11 D-07/D-08) deliberately does
+        NOT subclass `AuthExpiredError`, so `retry_if_exception_type` below
+        does not match it and it is never retried here: re-minting a
+        session cannot authorize a case that never appeared in this
+        session's rendered search results, so a retry would only burn a
+        second request against the portal for a failure a fresh session
+        cannot fix.
         """
         retrying = Retrying(
             retry=retry_if_exception_type(AuthExpiredError),
