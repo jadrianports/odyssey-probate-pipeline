@@ -100,12 +100,20 @@ specific narrow exception type or tuple, never a bare `except Exception`.
 5. What to do when no alert destination is configured. The drift verdict
    still stands on its own: the exit code and the stdout JSON are a
    complete signal for an attended run, and nothing about D-04's
-   three-state contract depends on an alert firing. The run logs a WARN
-   to stderr naming the missing configuration, so the gap is visible
-   rather than inferred. (A later plan wires the actual alert XADD and
-   will extend this paragraph with the exact environment-variable name
-   and log wording once that call site exists; this paragraph is accurate
-   for the pre-alert state described here and names nothing as a TODO.)
+   three-state contract depends on an alert firing. When `WEBHOOK_URL` is
+   unset, a drift run still performs the `XADD` onto `webhooks:deliver` --
+   the stream is the durable buffer, never the destination -- and logs one
+   WARN to stderr naming `WEBHOOK_URL` and stating that the drift verdict
+   stands regardless. Configuring `WEBHOOK_URL` later and restarting the
+   webhook consumer is enough to deliver every event already queued on the
+   stream; nothing about this canary run needs to be repeated. Silence on
+   this failure path is never the report -- if the alert genuinely could
+   not be queued (no Redis reachable at all, or a live `redis.RedisError`
+   mid-publish), that too is a named WARN, never a swallowed exception and
+   never a change to the exit code (D-14). There is deliberately no
+   deduplication anywhere in this path (D-13): every failing run alerts,
+   with no fingerprint or transition state that could suppress a genuine
+   alert.
 
 6. The inconclusive trap, stated explicitly. A string of exit-`3` runs is
    NOT a string of clean runs -- it is a string of runs that proved
@@ -138,6 +146,7 @@ if str(_REPO_ROOT) not in sys.path:
 import redis  # noqa: E402
 from bs4 import BeautifulSoup  # noqa: E402
 
+from src.realtime.publisher import build_drift_alert_payload, xadd_webhook_event  # noqa: E402
 from src.sources.odyssey import contract, metrics  # noqa: E402
 from src.sources.odyssey.errors import (  # noqa: E402
     AuthExpiredError,
@@ -701,6 +710,71 @@ def _log(msg: str) -> None:
     print(f"[canary] {msg}", file=sys.stderr, flush=True)
 
 
+def _publish_drift_alert(redis_client, verdict: dict) -> None:
+    """D-09's whole alert: build `build_drift_alert_payload(verdict)` and
+    `XADD` it onto `webhooks:deliver` via `xadd_webhook_event`. The canary
+    opens no HTTP connection, computes no signature and implements no
+    retry -- the existing `webhook-delivery` consumer
+    (`src/webhook/consumer.py`) owns delivery, fresh-per-attempt signing,
+    dual-secret rotation, bounded retry and PEL recovery, unchanged.
+
+    D-13: called only from `main()`'s drift branch, with no deduplication,
+    no fingerprint or TTL state and no clean-to-drift transition tracking
+    anywhere in this function either. Every failing run alerts -- the canary
+    is operator-invoked and scheduled canary infrastructure is out of scope
+    (REQUIREMENTS.md), so an alert storm is unreachable, and a suppression
+    mechanism's failure mode -- swallowing a genuine alert -- is the worse
+    trade.
+
+    D-14: the drift verdict never depends on this call succeeding, and
+    exactly one WARN is logged per attempt, never a raised exception past
+    `main`:
+
+    - `redis_client` is `None` (offline `--detail-fixture` mode has no
+      Redis at all): the alert cannot even be attempted. WARN that it was
+      not published because the run was offline.
+    - The `XADD` itself raises `redis.RedisError` (Redis reachable but the
+      publish failed): WARN naming the error, same "not published" family.
+      Only `redis.RedisError` is caught by name here -- never a bare
+      `except Exception` -- so an unrelated bug is never mistaken for a
+      delivery hiccup.
+    - The `XADD` succeeds but `WEBHOOK_URL` is unset: the event is durably
+      queued regardless -- the stream is the buffer, never the destination
+      -- and `WEBHOOK_URL` is read here purely to decide whether to WARN,
+      never to gate the `XADD`. WARN naming `WEBHOOK_URL` and stating the
+      queued event is still delivered once a destination is configured and
+      the consumer restarts; this canary run never needs to be repeated.
+      This is deliberately NOT `consume_webhooks`' "unset is a quiet no-op"
+      semantic (`src/webhook/consumer.py` D-21): that is a success-path
+      no-op on the delivery side, and importing it onto this failure path
+      would make silence the report, which is exactly what D-14 forbids.
+    """
+    if redis_client is None:
+        _log(
+            "drift alert not published: no Redis client available "
+            "(offline --detail-fixture run) -- the drift verdict stands"
+        )
+        return
+
+    payload = build_drift_alert_payload(verdict)
+    try:
+        xadd_webhook_event(redis_client, payload)
+    except redis.RedisError as exc:
+        _log(
+            f"drift alert not published: XADD failed ({type(exc).__name__}) "
+            "-- the drift verdict stands, exit code unchanged"
+        )
+        return
+
+    if not os.environ.get("WEBHOOK_URL"):
+        _log(
+            "drift alert queued on webhooks:deliver but WEBHOOK_URL is unset "
+            "-- no destination configured yet; the queued event is still "
+            "delivered once WEBHOOK_URL is set and the webhook consumer "
+            "restarts. The drift verdict stands regardless."
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     """The canary's operator surface -- see this module's own docstring,
     the "Operator runbook." heading, for the full procedure.
@@ -769,6 +843,10 @@ def main(argv: list[str] | None = None) -> int:
             "failed_fields": [],
         }
         details_result = check_pinned_details(fixture_source, [pseudo_case_id])
+        # Offline mode never builds a Redis client (test_main_detail_fixture_
+        # never_constructs_redis_client) -- `_publish_drift_alert` reads this
+        # `None` as its own "cannot even attempt the XADD" signal (D-14).
+        redis_client = None
     else:
         redis_client = build_redis_client()
         throttle = build_odyssey_throttle(redis_client)
@@ -789,6 +867,14 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(verdict))
     if not args.json_only:
         write_canary_md({"## Parse-drift canary": _render_verdict_body(verdict)})
+
+    # D-13, recorded here as well as in `_publish_drift_alert`'s own
+    # docstring: every failing run alerts, deliberately with no
+    # deduplication, no fingerprint/TTL state and no clean-to-drift
+    # transition tracking anywhere in this call site. `--no-alert` computes
+    # and reports the verdict exactly as above and suppresses only this call.
+    if exit_code == EXIT_DRIFT and not args.no_alert:
+        _publish_drift_alert(redis_client, verdict)
 
     return exit_code
 

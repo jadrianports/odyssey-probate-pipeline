@@ -16,6 +16,7 @@ import json
 import re
 
 import pytest
+import redis
 
 import tools.parse_drift_canary as parse_drift_canary
 from src.sources.odyssey import contract
@@ -750,6 +751,32 @@ def test_render_verdict_body_is_ascii():
     body.encode("ascii")
 
 
+class _FakeAlertRedis:
+    """Fake Redis client recording `XADD` calls onto `webhooks:deliver` --
+    enough for `xadd_webhook_event`'s call site, never a real connection.
+    `raise_on_xadd`, when set, is raised instead of recording -- drives the
+    `redis.RedisError`-downgraded-to-WARN branch of `_publish_drift_alert`.
+    """
+
+    def __init__(self, *, raise_on_xadd: Exception | None = None) -> None:
+        self.xadd_calls: list[tuple[str, dict]] = []
+        self._raise_on_xadd = raise_on_xadd
+
+    def xadd(self, stream: str, fields: dict) -> str:
+        if self._raise_on_xadd is not None:
+            raise self._raise_on_xadd
+        self.xadd_calls.append((stream, fields))
+        return f"{len(self.xadd_calls)}-0"
+
+
+def _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis) -> None:
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", lambda: fake_redis)
+    monkeypatch.setattr(
+        parse_drift_canary, "build_odyssey_throttle", lambda redis_client: object()
+    )
+    monkeypatch.setattr(parse_drift_canary, "build_canary_source", lambda throttle: fake_source)
+
+
 def test_main_calls_write_canary_md_with_rendered_verdict_section(monkeypatch):
     captured_calls: list = []
     monkeypatch.setattr(
@@ -764,3 +791,210 @@ def test_main_calls_write_canary_md_with_rendered_verdict_section(monkeypatch):
     sections = captured_calls[0]
     assert "## Parse-drift canary" in sections
     assert "Verdict: clean" in sections["## Parse-drift canary"]
+
+
+# ---------------------------------------------------------------------------
+# The drift alert call site (11-09-PLAN.md Task 2, D-09/D-13/D-14):
+# _publish_drift_alert wired into main() -- drift only, no dedup, loud when
+# unconfigured.
+# ---------------------------------------------------------------------------
+
+
+def test_drift_verdict_performs_one_alert_xadd_onto_webhooks_deliver(tmp_path, monkeypatch):
+    pins_path = _write_pins_file(tmp_path, ["9990001"])
+    fake_source = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
+    )
+    fake_redis = _FakeAlertRedis()
+    _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis)
+    monkeypatch.setenv("WEBHOOK_URL", "https://example.test/hook")
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+
+    assert exit_code == EXIT_DRIFT
+    assert len(fake_redis.xadd_calls) == 1
+    stream, fields = fake_redis.xadd_calls[0]
+    assert stream == "webhooks:deliver"
+    assert fields["event"] == "drift"
+
+
+def test_clean_verdict_performs_zero_alert_xadds(tmp_path, monkeypatch):
+    pins_path = _write_pins_file(tmp_path, ["1000001"])
+    fake_source = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={"1000001": _HEALTHY_DETAIL_HTML},
+    )
+    fake_redis = _FakeAlertRedis()
+    _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis)
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+
+    assert exit_code == EXIT_CLEAN
+    assert fake_redis.xadd_calls == []
+
+
+def test_inconclusive_verdict_performs_zero_alert_xadds(tmp_path, monkeypatch):
+    pins_path = _write_pins_file(tmp_path, ["1000001"])
+    fake_source = _MainFakeSource(
+        search_error=SessionUnauthorizedError("stub", case_id=None),
+        detail_error=SessionUnauthorizedError("stub", case_id=None),
+    )
+    fake_redis = _FakeAlertRedis()
+    _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis)
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+
+    assert exit_code == EXIT_INCONCLUSIVE
+    assert fake_redis.xadd_calls == []
+
+
+def test_two_consecutive_drift_runs_alert_twice_no_dedup(tmp_path, monkeypatch):
+    """D-13, as a test rather than only a comment: no fingerprint, no
+    transition state -- the second identical drift run alerts exactly as
+    loudly as the first."""
+    pins_path = _write_pins_file(tmp_path, ["9990001"])
+    fake_redis = _FakeAlertRedis()
+
+    for _ in range(2):
+        fake_source = _MainFakeSource(
+            search_html=_NODESELECT_HTML,
+            detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
+        )
+        _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis)
+        exit_code = main(["--pins", str(pins_path), "--json-only"])
+        assert exit_code == EXIT_DRIFT
+
+    assert len(fake_redis.xadd_calls) == 2
+
+
+def test_drift_alert_with_webhook_url_unset_still_xadds_and_warns_once(
+    tmp_path, monkeypatch, capsys
+):
+    pins_path = _write_pins_file(tmp_path, ["9990001"])
+    fake_source = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
+    )
+    fake_redis = _FakeAlertRedis()
+    _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis)
+    monkeypatch.delenv("WEBHOOK_URL", raising=False)
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+
+    assert exit_code == EXIT_DRIFT
+    assert payload["verdict"] == "drift"
+    assert len(fake_redis.xadd_calls) == 1
+    warn_lines = [line for line in captured.err.splitlines() if "WEBHOOK_URL" in line]
+    assert len(warn_lines) == 1
+
+
+def test_no_alert_flag_suppresses_alert_xadd_exit_code_and_json_unchanged(
+    tmp_path, monkeypatch, capsys
+):
+    pins_path = _write_pins_file(tmp_path, ["9990001"])
+
+    fake_source_a = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
+    )
+    fake_redis_a = _FakeAlertRedis()
+    _patch_main_builders_with_redis(monkeypatch, fake_source_a, fake_redis_a)
+    exit_code_with_alert = main(["--pins", str(pins_path), "--json-only"])
+    payload_with_alert = json.loads(capsys.readouterr().out)
+
+    fake_source_b = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
+    )
+    fake_redis_b = _FakeAlertRedis()
+    _patch_main_builders_with_redis(monkeypatch, fake_source_b, fake_redis_b)
+    exit_code_no_alert = main(["--pins", str(pins_path), "--json-only", "--no-alert"])
+    payload_no_alert = json.loads(capsys.readouterr().out)
+
+    # `duration_s` is timing-sensitive (wall-clock, not part of the verdict
+    # decision) -- every other field must match exactly, `--no-alert` only
+    # ever suppresses the XADD call, never anything in the printed JSON.
+    def _stable(payload: dict) -> dict:
+        search_result = {k: v for k, v in payload["search_form"].items() if k != "duration_s"}
+        details_result = {
+            k: v for k, v in payload["pinned_details"].items() if k != "duration_s"
+        }
+        return {
+            "exit_code": payload["exit_code"],
+            "evidence": payload["evidence"],
+            "search_form": search_result,
+            "pinned_details": details_result,
+        }
+
+    assert exit_code_with_alert == exit_code_no_alert == EXIT_DRIFT
+    assert payload_with_alert["verdict"] == payload_no_alert["verdict"] == "drift"
+    assert _stable(payload_with_alert) == _stable(payload_no_alert)
+    assert len(fake_redis_a.xadd_calls) == 1
+    assert fake_redis_b.xadd_calls == []
+
+
+def test_drift_alert_xadd_failure_downgrades_to_warn_never_changes_exit_code(
+    tmp_path, monkeypatch, capsys
+):
+    pins_path = _write_pins_file(tmp_path, ["9990001"])
+    fake_source = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
+    )
+    fake_redis = _FakeAlertRedis(raise_on_xadd=redis.ConnectionError("dropped"))
+    _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis)
+    monkeypatch.setenv("WEBHOOK_URL", "https://example.test/hook")
+
+    exit_code = main(["--pins", str(pins_path), "--json-only"])
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_DRIFT
+    assert "not published" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_offline_detail_fixture_drift_alert_warns_no_redis_no_traceback(capsys):
+    exit_code = main(
+        [
+            "--detail-fixture",
+            str(SCENARIOS_DIR / "parser_drift_detail.html"),
+            "--json-only",
+        ]
+    )
+
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_DRIFT
+    assert "not published" in captured.err
+    assert "offline" in captured.err
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.requires_redis
+def test_drift_alert_xadd_round_trips_through_real_redis(tmp_path, monkeypatch, redis_client):
+    redis_client.delete("webhooks:deliver")
+    pins_path = _write_pins_file(tmp_path, ["9990001"])
+    fake_source = _MainFakeSource(
+        search_html=_NODESELECT_HTML,
+        detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
+    )
+    monkeypatch.setattr(parse_drift_canary, "build_redis_client", lambda: redis_client)
+    monkeypatch.setattr(
+        parse_drift_canary, "build_odyssey_throttle", lambda redis_client: object()
+    )
+    monkeypatch.setattr(parse_drift_canary, "build_canary_source", lambda throttle: fake_source)
+
+    try:
+        exit_code = main(["--pins", str(pins_path), "--json-only"])
+
+        assert exit_code == EXIT_DRIFT
+        entries = redis_client.xrange("webhooks:deliver")
+        assert len(entries) == 1
+        _msg_id, fields = entries[0]
+        assert fields["event"] == "drift"
+        assert json.loads(fields["affected_case_ids"])
+    finally:
+        redis_client.delete("webhooks:deliver")
