@@ -84,6 +84,29 @@ def _seed_job_run(db, job_id, engine="odyssey"):
     db.commit()
 
 
+def _seed_job_run_with_completeness(
+    db,
+    job_id,
+    *,
+    cases=None,
+    case_number=None,
+    filing_date=None,
+    name=None,
+    role=None,
+    address=None,
+    engine="odyssey",
+):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO job_runs (engine, started_at, finished_at, job_id, "
+            "completeness_cases, completeness_case_number, completeness_filing_date, "
+            "completeness_name, completeness_role, completeness_address) "
+            "VALUES (%s, now(), now(), %s, %s, %s, %s, %s, %s, %s)",
+            (engine, job_id, cases, case_number, filing_date, name, role, address),
+        )
+    db.commit()
+
+
 # -- POST /jobs (API-01) -----------------------------------------------------
 
 
@@ -160,6 +183,122 @@ def test_get_job_unknown_id_returns_404(api_client, db):
     response = api_client.get("/jobs/999999999", headers=_auth_headers(token))
 
     assert response.status_code == 404
+
+
+# -- GET /jobs/{id} completeness (D-24, 11-05-PLAN.md Task 2) ---------------
+
+
+def test_get_job_completeness_populated_object_in_field_order(api_client, db):
+    token = _admin_token()
+    job_id = _seed_job(db)
+    _seed_job_run_with_completeness(
+        db,
+        job_id,
+        cases=4,
+        case_number=1.0,
+        filing_date=0.75,
+        name=1.0,
+        role=1.0,
+        address=0.5,
+    )
+
+    response = api_client.get(f"/jobs/{job_id}", headers=_auth_headers(token))
+
+    assert response.status_code == 200
+    body = response.json()
+    completeness = body["completeness"]
+    assert completeness is not None
+    assert isinstance(completeness["cases"], int)
+    assert completeness["cases"] == 4
+    assert list(completeness.keys()) == [
+        "cases",
+        "case_number",
+        "filing_date",
+        "name",
+        "role",
+        "address",
+    ]
+    assert completeness == {
+        "cases": 4,
+        "case_number": 1.0,
+        "filing_date": 0.75,
+        "name": 1.0,
+        "role": 1.0,
+        "address": 0.5,
+    }
+
+
+def test_get_job_completeness_null_when_no_job_runs_row_yet(api_client, db):
+    token = _admin_token()
+    job_id = _seed_job(db)  # still running -- no job_runs row at all
+
+    response = api_client.get(f"/jobs/{job_id}", headers=_auth_headers(token))
+
+    assert response.status_code == 200
+    assert response.json()["completeness"] is None
+
+
+def test_get_job_completeness_null_when_job_runs_row_predates_migration(api_client, db):
+    token = _admin_token()
+    job_id = _seed_job(db)
+    _seed_job_run(db, job_id)  # pre-migration shape: NULL completeness_cases
+
+    response = api_client.get(f"/jobs/{job_id}", headers=_auth_headers(token))
+
+    assert response.status_code == 200
+    assert response.json()["completeness"] is None
+
+
+def test_get_job_completeness_zero_cases_distinguishable_from_all_zero_ratios(api_client, db):
+    """UAT-SPEC backstop: cases=0/ratios=null (nothing measured) must be
+    JSON-distinguishable from cases=N/ratios=0.0 (measured, all absent)."""
+    token = _admin_token()
+
+    zero_case_job = _seed_job(db, source="odyssey-zero-cases")
+    _seed_job_run_with_completeness(db, zero_case_job, cases=0)
+
+    zero_ratio_job = _seed_job(db, source="odyssey-zero-ratios")
+    _seed_job_run_with_completeness(
+        db,
+        zero_ratio_job,
+        cases=2,
+        case_number=1.0,
+        filing_date=0.0,
+        name=0.0,
+        role=0.0,
+        address=0.0,
+    )
+
+    zero_case_response = api_client.get(f"/jobs/{zero_case_job}", headers=_auth_headers(token))
+    zero_ratio_response = api_client.get(f"/jobs/{zero_ratio_job}", headers=_auth_headers(token))
+
+    zero_case_completeness = zero_case_response.json()["completeness"]
+    zero_ratio_completeness = zero_ratio_response.json()["completeness"]
+
+    assert zero_case_completeness["cases"] == 0
+    assert zero_case_completeness["case_number"] is None
+    assert zero_case_completeness["filing_date"] is None
+    assert zero_case_completeness["name"] is None
+    assert zero_case_completeness["role"] is None
+    assert zero_case_completeness["address"] is None
+
+    assert zero_ratio_completeness["cases"] == 2
+    assert zero_ratio_completeness["case_number"] == 1.0
+    assert zero_ratio_completeness["filing_date"] == 0.0
+    assert zero_ratio_completeness["name"] == 0.0
+    assert zero_ratio_completeness["role"] == 0.0
+    assert zero_ratio_completeness["address"] == 0.0
+
+    assert zero_case_completeness != zero_ratio_completeness
+
+
+def test_get_job_completeness_route_still_requires_authentication(api_client, db):
+    job_id = _seed_job(db)
+    _seed_job_run_with_completeness(db, job_id, cases=1, case_number=1.0)
+
+    response = api_client.get(f"/jobs/{job_id}")
+
+    assert response.status_code == 401
 
 
 # -- GET /jobs (API-02, D-27 run history) ------------------------------------

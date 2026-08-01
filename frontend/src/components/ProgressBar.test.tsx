@@ -50,6 +50,7 @@ describe("ProgressBar", () => {
       reported_count: null,
       degraded: null,
       counts: { pending: 0, claimed: 0, done: 0, failed: 0 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 0, claimed: 0, done: 0, failed: 0, terminal: false },
@@ -73,6 +74,7 @@ describe("ProgressBar", () => {
       reported_count: 100,
       degraded: null,
       counts: { pending: 0, claimed: 0, done: 0, failed: 0 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 20, claimed: 30, done: 40, failed: 10, terminal: false },
@@ -97,6 +99,7 @@ describe("ProgressBar", () => {
       reported_count: 10,
       degraded: null,
       counts: { pending: 10, claimed: 0, done: 0, failed: 0 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 0, claimed: 0, done: 10, failed: 0, terminal: true },
@@ -119,6 +122,7 @@ describe("ProgressBar", () => {
       reported_count: 0,
       degraded: null,
       counts: { pending: 0, claimed: 0, done: 0, failed: 0 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: false, giveUp: false });
 
@@ -135,6 +139,7 @@ describe("ProgressBar", () => {
       reported_count: 100,
       degraded: null,
       counts: { pending: 0, claimed: 0, done: 0, failed: 0 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 10, claimed: 0, done: 20, failed: 0, terminal: false },
@@ -163,6 +168,7 @@ describe("ProgressBar", () => {
       reported_count: 5,
       degraded: null,
       counts: { pending: 5, claimed: 0, done: 0, failed: 0 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({ snapshot: null, reconnecting: false, giveUp: false });
 
@@ -185,6 +191,7 @@ describe("ProgressBar", () => {
       reported_count: 100,
       degraded: null,
       counts: { pending: 20, claimed: 30, done: 40, failed: 10 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 20, claimed: 30, done: 40, failed: 10, terminal: false },
@@ -207,6 +214,7 @@ describe("ProgressBar", () => {
       reported_count: 100,
       degraded: null,
       counts: { pending: 20, claimed: 30, done: 40, failed: 10 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 20, claimed: 30, done: 40, failed: 10, terminal: false },
@@ -229,6 +237,7 @@ describe("ProgressBar", () => {
       reported_count: 100,
       degraded: null,
       counts: { pending: 20, claimed: 30, done: 40, failed: 10 },
+      completeness: null,
     });
     vi.mocked(useJobEvents).mockReturnValue({
       snapshot: { pending: 20, claimed: 30, done: 40, failed: 10, terminal: false },

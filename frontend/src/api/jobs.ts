@@ -34,6 +34,19 @@ export interface JobCounts {
   failed: number;
 }
 
+// D-24: mirrors src/api/jobs.py::get_job's `completeness` object. Values are
+// 0-1 fractions matching RunHistoryItem.parse_failure_rate's existing wire
+// convention. Display formatting (null renders an em dash, never "0%") is
+// locked by 11-UI-SPEC.md.
+export interface JobCompleteness {
+  cases: number;
+  case_number: number | null;
+  filing_date: number | null;
+  name: number | null;
+  role: number | null;
+  address: number | null;
+}
+
 export interface Job {
   job_id: number;
   status: string;
@@ -41,6 +54,10 @@ export interface Job {
   reported_count: number | null;
   degraded: boolean | null;
   counts: JobCounts;
+  // Nullable-until-finalized, same precedent as reported_count/degraded
+  // above -- null covers both "still running" and "pre-migration job_runs
+  // row"; the panel treats both as a single "Completeness pending" state.
+  completeness: JobCompleteness | null;
 }
 
 export function getJob(jobId: number): Promise<Job> {

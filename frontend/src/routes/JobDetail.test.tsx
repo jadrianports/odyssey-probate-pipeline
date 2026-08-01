@@ -51,6 +51,7 @@ const RUNNING_JOB = {
   reported_count: 10,
   degraded: null,
   counts: { pending: 5, claimed: 2, done: 3, failed: 0 },
+  completeness: null,
 };
 
 describe("JobDetail", () => {

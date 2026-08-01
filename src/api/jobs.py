@@ -30,6 +30,7 @@ from src.data.refresh import refresh_crm_export
 from src.queue.claims import requeue_item
 from src.queue.dispatch import dispatch
 from src.queue.finalize import count_by_status
+from src.sources.odyssey.contract import CRM_LOAD_BEARING_FIELDS
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -44,9 +45,21 @@ class JobCreate(BaseModel):
     overlap_days: int = 0
 
 
-_JOB_LOOKUP_SQL = (
-    "SELECT status, submitted_at, reported_count, degraded FROM jobs WHERE id = %(job_id)s"
-)
+# D-24: the panel reads the completeness columns through this existing
+# route rather than a new endpoint -- this LEFT JOIN is the concrete change
+# that claim requires, since the route had no `job_runs` visibility at all
+# before. Mirrors _RUN_HISTORY_SQL's join shape one route over rather than
+# inventing a second idiom. `%(job_id)s` stays a bound parameter.
+_JOB_LOOKUP_SQL = """
+SELECT
+    j.status, j.submitted_at, j.reported_count, j.degraded,
+    jr.completeness_cases, jr.completeness_case_number,
+    jr.completeness_filing_date, jr.completeness_name,
+    jr.completeness_role, jr.completeness_address
+FROM jobs j
+LEFT JOIN job_runs jr ON jr.job_id = j.id
+WHERE j.id = %(job_id)s
+"""
 
 _RUN_HISTORY_SQL = """
 SELECT
@@ -99,14 +112,37 @@ def create_job(
 
 @router.get("/jobs/{job_id}", dependencies=[Depends(get_current_user)])
 def get_job(job_id: int, pool=Depends(get_pool)):
-    """Live job status + counts -- the same snapshot SSE emits (API-02, D-27)."""
+    """Live job status + counts -- the same snapshot SSE emits (API-02, D-27).
+
+    `completeness` (D-24) is `None` whenever the denominator is NULL --
+    covering both "no `job_runs` row yet" (the LEFT JOIN yields NULLs for a
+    still-running job) and "pre-migration row" -- and otherwise an object
+    carrying the integer denominator plus the five ratios in
+    `CRM_LOAD_BEARING_FIELDS` order. A job finalized with zero done cases
+    returns `cases: 0` with all five ratios `None`, distinguishable from a
+    run that measured 0% on every field.
+    """
     with pool.connection() as conn:
         row = conn.execute(_JOB_LOOKUP_SQL, {"job_id": job_id}).fetchone()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
 
-    job_status, submitted_at, reported_count, degraded = row
+    (
+        job_status,
+        submitted_at,
+        reported_count,
+        degraded,
+        completeness_cases,
+        *completeness_ratios,
+    ) = row
     counts = count_by_status(pool, job_id)
+
+    completeness = None
+    if completeness_cases is not None:
+        completeness = {"cases": completeness_cases}
+        for field, ratio in zip(CRM_LOAD_BEARING_FIELDS, completeness_ratios):
+            completeness[field] = float(ratio) if ratio is not None else None
+
     return {
         "job_id": job_id,
         "status": job_status,
@@ -114,6 +150,7 @@ def get_job(job_id: int, pool=Depends(get_pool)):
         "reported_count": reported_count,
         "degraded": degraded,
         "counts": counts,
+        "completeness": completeness,
     }
 
 
