@@ -56,7 +56,8 @@ def test_all_migrations_applied_and_recorded(db):
     """The session-start run (pg_pool fixture) applied every migration file
     on disk -- proven by exactly those rows in `schema_migrations`. Phase 3
     Plan 01 adds 0005/0006/0007 to the original four; Phase 4 Plan 01 adds
-    0008 (users table, D-01) (DATA-02 apply-once).
+    0008 (users table, D-01); Phase 11 Plan 04 adds 0009 (`job_runs`
+    completeness snapshot columns, D-21) (DATA-02 apply-once).
     """
     with db.cursor() as cur:
         cur.execute("SELECT filename FROM schema_migrations ORDER BY filename")
@@ -70,6 +71,7 @@ def test_all_migrations_applied_and_recorded(db):
         "0006_create_work_items.sql",
         "0007_alter_job_runs.sql",
         "0008_create_users.sql",
+        "0009_alter_job_runs_completeness.sql",
     ]
 
 

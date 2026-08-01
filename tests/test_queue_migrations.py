@@ -144,6 +144,36 @@ def test_job_runs_gained_job_link_and_snapshot_columns(db):
     assert fk is not None
 
 
+def test_job_runs_gained_completeness_columns(db):
+    """0009 adds six nullable completeness-snapshot columns (D-21): one INT
+    denominator plus five NUMERIC(6,4) ratios whose suffixes match
+    `CRM_LOAD_BEARING_FIELDS` in order. All six are nullable with no column
+    default -- a DEFAULT of 0 would collapse "never measured" into
+    "measured as absent" (the prohibition this plan's must_haves name).
+    """
+    with db.cursor() as cur:
+        column_types = _column_types(cur, "job_runs")
+        cur.execute(
+            "SELECT column_name, is_nullable, column_default FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'job_runs' "
+            "AND column_name LIKE 'completeness_%' ORDER BY column_name"
+        )
+        rows = cur.fetchall()
+    assert column_types["completeness_cases"] == "integer"
+    for name in (
+        "completeness_case_number",
+        "completeness_filing_date",
+        "completeness_name",
+        "completeness_role",
+        "completeness_address",
+    ):
+        assert column_types[name] == "numeric"
+    assert len(rows) == 6
+    for _column_name, is_nullable, column_default in rows:
+        assert is_nullable == "YES"
+        assert column_default is None
+
+
 def test_migrations_0005_0006_0007_are_idempotent(pg_pool):
     """Re-running the migration runner against an already-migrated DB
     applies nothing -- proves 0005/0006/0007 don't error on a second apply.
