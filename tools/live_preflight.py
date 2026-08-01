@@ -58,6 +58,7 @@ from src.common.logging import get_logger  # noqa: E402
 from src.queue.consumer import extract_case_ids  # noqa: E402
 from src.sources.mcad.enricher import McadEnricher, McadRequestError, McadResponseError  # noqa: E402
 from src.sources.mcad.token import McadTokenAccessor, McadTokenError  # noqa: E402
+from src.sources.odyssey.contract import CRM_LOAD_BEARING_FIELDS  # noqa: E402
 from src.sources.odyssey.errors import (  # noqa: E402
     AuthExpiredError,
     BlockedError,
@@ -374,16 +375,16 @@ def _render_mcad_concurrency_body(data: dict) -> str:
 # D-02/D-03 -- dry-run gate (stages 2-4) with severity classification
 # --------------------------------------------------------------------------
 
-# D-03: the exact fields the CRM CSV depends on. `case_number`/`filing_date`
-# are read straight off the parsed `ValidatedCase`
+# D-03/D-22: the exact fields the CRM CSV depends on. `case_number`/
+# `filing_date` are read straight off the parsed `ValidatedCase`
 # (`src/validation/completeness.py`); `name`/`role`/`address` are read off
 # its first `Party` -- these are that module's own field spellings, never
 # guessed. Drift in any of these produces a worthless CRM deliverable and
 # aborts the dry-run; drift anywhere else (`case_type`, `case_status`,
 # `gender`, `dod`, `attorney`, `attorney_phone`) is merely interesting and
 # is logged to the friction log while the run proceeds (D-03's severity
-# rule).
-CRM_LOAD_BEARING_FIELDS: tuple[str, ...] = ("case_number", "filing_date", "name", "role", "address")
+# rule). Promoted into `src/sources/odyssey/contract.py` (D-22) so the live
+# canary and this preflight tool share one definition; imported above.
 
 # Same header regex as `src/data/ingest.py::_extract_case_number` /
 # `src/queue/worker.py::_extract_case_number` -- this module keeps its own

@@ -54,7 +54,7 @@ from bs4 import BeautifulSoup
 from bs4.element import Tag
 
 from src.common.logging import get_logger, log_failure
-from src.sources.odyssey import metrics
+from src.sources.odyssey import contract, metrics
 from src.sources.odyssey.errors import IncompleteCaseError, ParserDriftError
 from src.validation.completeness import Party, ValidatedCase, validate
 
@@ -107,7 +107,8 @@ def _extract_case_metadata(soup: BeautifulSoup) -> dict[str, str]:
     """
     filing_date = ""
     case_type = ""
-    for label_cell in soup.select("th.ssTableHeaderLabel"):
+    # D-18: resolved by identity from the shared contract module.
+    for label_cell in soup.select(contract.LABEL_ANCHOR_SELECTOR):
         label_text = label_cell.get_text(strip=True)
         next_td = label_cell.find_next_sibling("td")
         if next_td is None:
@@ -222,7 +223,8 @@ def _extract_parties(soup: BeautifulSoup) -> list[Party]:
     a party with `name=""`, matching the legacy's own handling at `:587`).
     """
     parties: list[Party] = []
-    for role_header in soup.select("th.ssTableHeader[id^='PIr0']"):
+    # D-18: resolved by identity from the shared contract module.
+    for role_header in soup.select(contract.ROLE_ANCHOR_SELECTOR):
         role_id = role_header.get("id") or ""
         role_text = role_header.get_text(strip=True)
         name_id = role_id.replace("PIr0", "PIr1", 1)
@@ -245,6 +247,9 @@ def _extract_parties_fallback(soup: BeautifulSoup) -> list[Party]:
     """
     parties: list[Party] = []
     current_role = ""
+    # Deliberately NOT the contract's `ROLE_ANCHOR_SELECTOR`: this fallback
+    # exists to recover pages where the strict `id^='PIr0'` convention has
+    # already broken, so it scans every `th.ssTableHeader` regardless of id.
     for header in soup.select("th.ssTableHeader"):
         text = header.get_text(strip=True)
         if text in _KNOWN_ROLE_LABELS:

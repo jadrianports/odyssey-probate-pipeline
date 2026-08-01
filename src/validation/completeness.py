@@ -43,10 +43,14 @@ from dataclasses import dataclass, field
 
 from bs4 import BeautifulSoup
 
+from src.sources.odyssey import contract
 from src.sources.odyssey.errors import IncompleteCaseError, ParserDriftError
 
-_ROLE_ANCHOR_SELECTOR = "th.ssTableHeader[id^='PIr0']"
-_LABEL_ANCHOR_SELECTOR = "th.ssTableHeaderLabel"
+# D-18: resolved by identity from the one selector contract module, not a
+# re-typed local literal -- see `src/sources/odyssey/contract.py`'s
+# docstring for why this module is one of exactly two runtime consumers.
+_ROLE_ANCHOR_SELECTOR = contract.ROLE_ANCHOR_SELECTOR
+_LABEL_ANCHOR_SELECTOR = contract.LABEL_ANCHOR_SELECTOR
 
 
 @dataclass(frozen=True)
