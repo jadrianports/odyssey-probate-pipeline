@@ -480,10 +480,119 @@ def decide_verdict(search_result: dict, details_result: dict) -> tuple[int, dict
 
 
 # ---------------------------------------------------------------------------
-# CLI (Task 1: argparse, dependency construction, warm-up wiring, exit code.
-# `write_canary_md`/`_render_verdict_body`, referenced below, are Task 2's
-# deliverable -- both are only reached when `--json-only` is absent, so this
-# module imports and runs cleanly on its own before Task 2 lands them.)
+# D-06 -- the git-excluded merge-by-heading markdown result file (Task 2).
+# ---------------------------------------------------------------------------
+
+# A git-excluded working artifact (D-06/D-21) -- never committed. `.planning/`
+# is already excluded wholesale via `.git/info/exclude`, so no new exclude
+# entry is needed. Phase 12 lifts reviewed findings into its own committed
+# report; this file itself never becomes evidence. Mirrors
+# `tools/live_preflight.py::PREFLIGHT_MD`'s construction and comment exactly.
+CANARY_MD = (
+    _REPO_ROOT
+    / ".planning"
+    / "phases"
+    / "11-parse-drift-canary-completeness-signal"
+    / "11-CANARY.md"
+)
+
+
+def _split_sections(md_text: str) -> dict[str, str]:
+    """Split a canary markdown document into `{heading: body}` by its
+    `## ` headings, in file order. Copied from
+    `tools/live_preflight.py::_split_sections` verbatim -- same shape, only
+    this module's own default path differs.
+    """
+    sections: dict[str, str] = {}
+    current: str | None = None
+    buf: list[str] = []
+    for line in md_text.splitlines():
+        if line.startswith("## "):
+            if current is not None:
+                sections[current] = "\n".join(buf).strip() + "\n"
+            current = line[3:].strip()
+            buf = []
+        elif current is not None:
+            buf.append(line)
+    if current is not None:
+        sections[current] = "\n".join(buf).strip() + "\n"
+    return sections
+
+
+def write_canary_md(new_sections: dict[str, str], path: Path = CANARY_MD) -> None:
+    """Merge `new_sections` into `path` (default `CANARY_MD`) by heading.
+
+    A heading this invocation did not touch survives untouched, and two
+    runs over identical input produce a byte-identical, diffable file
+    (headings re-emitted sorted -- Edge, CNRY-01 ordering) -- mirrors
+    `tools/live_preflight.py::write_preflight_md`.
+    """
+    existing: dict[str, str] = {}
+    if path.exists():
+        existing = _split_sections(path.read_text(encoding="utf-8"))
+
+    body_by_heading = dict(existing)
+    body_by_heading.update(new_sections)
+
+    lines = [
+        "# Phase 11: Parse-Drift Canary -- Run History",
+        "",
+        "Merged across invocations by heading (D-06): an earlier run's findings",
+        "survive a later, narrower invocation untouched. Counts, durations,",
+        "status codes, exit codes, field names and CaseIDs only -- never a",
+        "name, address, case caption, or attorney phone number (Phase 10 D-21,",
+        "applied verbatim).",
+        "",
+    ]
+    for heading in sorted(body_by_heading):
+        lines.append(f"## {heading}")
+        lines.append("")
+        lines.append(body_by_heading[heading].rstrip())
+        lines.append("")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    _log(f"wrote {path}")
+
+
+def _render_verdict_body(verdict: dict) -> str:
+    """Render one markdown section body from a `decide_verdict` result.
+
+    Counts, durations, status/exit codes, field names and CaseIDs only
+    (D-06/D-21) -- never a parsed value, never an HTML excerpt. An excerpt
+    from a real case page is exactly where a caption or a party name leaks
+    (D-10's rejected alternative, restated here for the same reason).
+    """
+    search_result = verdict.get("search_form", {})
+    details_result = verdict.get("pinned_details", {})
+    failed_fields = search_result.get("failed_fields") or []
+    absent_by_field = details_result.get("absent_by_field", {})
+
+    lines = [f"Run at: {verdict.get('run_at', '')}", ""]
+    lines.append(f"Verdict: {verdict.get('verdict')}")
+    lines.append(f"Exit code: {verdict.get('exit_code')}")
+    lines.append(f"Evidence: {verdict.get('evidence')}")
+    lines.append(f"Reason: {verdict.get('reason', '')}")
+    lines.append("")
+    lines.append(f"Search-form settled: {search_result.get('settled')}")
+    if search_result.get("skipped"):
+        lines.append(f"Search-form skipped: {search_result['skipped']}")
+    lines.append(f"Search-form failed fields: {failed_fields if failed_fields else 'none'}")
+    lines.append(f"Search-form duration (s): {search_result.get('duration_s', 'n/a')}")
+    lines.append("")
+    lines.append(f"Pinned: {details_result.get('pinned', 0)}")
+    lines.append(f"Checked: {details_result.get('checked', 0)}")
+    lines.append(f"Unchecked: {details_result.get('unchecked', 0)}")
+    lines.append(f"Pinned-details duration (s): {details_result.get('duration_s', 'n/a')}")
+    lines.append(f"Anchor-absent CaseIDs: {details_result.get('anchor_absent', [])}")
+    lines.append("")
+    lines.append("Absent-CaseID list per load-bearing field (CRM_LOAD_BEARING_FIELDS order):")
+    for name in contract.CRM_LOAD_BEARING_FIELDS:
+        lines.append(f"- {name}: {absent_by_field.get(name, [])}")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI (Task 1: argparse, dependency construction, warm-up wiring, exit code)
 # ---------------------------------------------------------------------------
 
 
