@@ -155,6 +155,16 @@ Note the 300-second window above is the **verifier's** (consumer-side) constant 
 2. Consumers switch to the new secret at their own pace: either secret verifies while the window is open.
 3. Once every consumer has switched, unset `WEBHOOK_SECRET_PREVIOUS` to close the window — deliveries go back to a single `v1=` entry.
 
+## Parse-drift canary
+
+`tools/parse_drift_canary.py` fetches a pinned CaseID set through the shared token bucket, runs the existing parser unchanged, and exits `0` / `2` / `3` for clean / drift / inconclusive — never conflating "could not reach the portal" with "checked and clean". Run it offline, with no VPN and no Redis, against a committed fixture:
+
+```bash
+python tools/parse_drift_canary.py --detail-fixture tests/fixtures/scenarios/parser_drift_detail.html --json-only
+```
+
+The full operator runbook — what each exit code means, how to confirm a drift verdict is real, how to fix and re-verify, and the inconclusive trap — lives in `tools/parse_drift_canary.py`'s own module docstring, right next to the code it describes.
+
 ## Development and tests
 
 Full gate (what CI runs):

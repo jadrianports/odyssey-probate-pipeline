@@ -1,4 +1,4 @@
-"""Parse-drift canary -- decision core (D-01, D-04, D-05, CNRY-01/02).
+"""Parse-drift canary (D-01, D-04, D-05, D-06, D-11, CNRY-01/02).
 
 A VPN-gated, operator-invoked CLI that fetches a pinned CaseID set through
 the shared rate limiter, runs the existing parser unchanged, and exits
@@ -13,14 +13,15 @@ draws on the same global, per-host-key `RedisTokenBucket` the harvest uses
 harvest share one politeness budget, never a tool-local rate limiter
 (T-11-08).
 
-**This plan (11-06) builds the canary's decision core only**: the
-search-form assertion (D-05), the pinned-detail check that reuses the
-parser and completeness guard unchanged (D-01, CNRY-01), and the
-three-state verdict function (D-04). The CLI surface, the git-excluded
-output file, and the alert XADD are transport around this core, built in a
-later plan -- this module deliberately carries no `main()`, no `argparse`,
-and no Operator runbook section yet (plan 11-08 owns the runbook, once the
-CLI surface it documents exists).
+**Decision core (plan 11-06)**: the search-form assertion (D-05), the
+pinned-detail check that reuses the parser and completeness guard
+unchanged (D-01, CNRY-01), and the three-state verdict function (D-04).
+**Operator surface (plan 11-08, this section)**: `main()`'s argparse CLI,
+the offline `--detail-fixture` path, and the git-excluded merge-by-heading
+`write_canary_md` result file (D-06). The alert XADD onto
+`webhooks:deliver` is wired in a later plan (D-09) -- `--no-alert` is
+already accepted and threaded so that change touches only the alert call
+site, not this CLI's shape.
 
 Sits alongside `tools/live_preflight.py` as its direct structural sibling:
 same `sys.path` bootstrap, same shared-throttle builder shape, same
@@ -32,6 +33,87 @@ must catch.
 to `src/` only) -- this module follows the no-bare-`except Exception`
 discipline by convention anyway: every `except` clause below names a
 specific narrow exception type or tuple, never a bare `except Exception`.
+
+**Operator runbook.**
+
+1. How to run it. With VPN egress up and Redis reachable, the bare
+   invocation runs a full live check:
+
+       python tools/parse_drift_canary.py
+
+   This loads the committed `tools/canary_pins.json`, sets the source's
+   warm-up range from that same file, runs both checks against the real
+   portal, prints the JSON verdict to stdout, and merges the result into
+   `.planning/phases/11-parse-drift-canary-completeness-signal/11-CANARY.md`
+   (D-06). To induce drift on demand with no VPN and no Redis at all --
+   the forced-drift walkthrough D-16 depends on -- point `--detail-fixture`
+   at a committed HTML file instead:
+
+       python tools/parse_drift_canary.py --detail-fixture tests/fixtures/scenarios/parser_drift_detail.html --json-only
+
+   `--limit N` caps how many pinned detail pages a live run fetches
+   (default: all pinned). `--pins PATH` loads an alternate pins file
+   instead of the committed default -- useful for testing against a
+   different CaseID set without editing the committed one. `--no-alert`
+   computes and reports the verdict but suppresses the outbound drift
+   alert (the alert call site itself is wired in a later plan; this flag
+   is accepted and threaded now so that change touches only the alert
+   call site). `--json-only` prints the JSON verdict and skips the
+   markdown write, for scripted invocations that only want the
+   machine-readable result.
+
+2. What each exit code means. `0` (`EXIT_CLEAN`): every check settled and
+   no drift signal was found. `2` (`EXIT_DRIFT`): drift confirmed -- a
+   later plan's alert XADD fires on this code. `3` (`EXIT_INCONCLUSIVE`):
+   could not check -- no VPN, the portal is down, or the
+   session-authorization stub fired -- and this deliberately does NOT
+   alert. `1` is deliberately never used: it is what an uncaught traceback
+   or an argparse usage error already produces, and reusing it for
+   anything this module decides on purpose would make a crash
+   indistinguishable from a confirmed drift.
+
+3. How to confirm a drift verdict is real. Read the stdout JSON's
+   `pinned_details.absent_by_field` and `search_form.failed_fields` --
+   they name exactly which load-bearing fields or search-form fields
+   failed, and on which CaseIDs. Open one of the named CaseIDs in a
+   browser over the VPN
+   (`https://odyssey.mctx.org/County/CaseDetail.aspx?CaseID=<id>`) and
+   look for the named structure by eye. Re-run with `--limit 1` against
+   that one CaseID to isolate it. Then check whether
+   `tests/test_selector_contract.py` also fails offline, with no VPN
+   involved at all: if it does, the selector really changed and every
+   consumer sees the same failure -- a genuine portal change. If it does
+   not, the live page is showing a transient condition (a one-off blank
+   field, a slow render) rather than a structural break.
+
+4. How to fix and re-verify. Update the selector in the one contract
+   module, `src/sources/odyssey/contract.py` -- never in a second,
+   independently-typed copy inside `parser.py` or `completeness.py`, which
+   would silently reintroduce the exact duplication Phase 11's D-17/D-18
+   removed. Run the contract test against the whole committed fixture
+   corpus (`pytest tests/test_selector_contract.py -q`) before touching
+   anything else. Re-run this canary and expect exit `0`. If the contract
+   test passes but the canary still reports drift, the fixtures
+   themselves are stale relative to the live portal -- that mismatch is
+   itself the finding, not a bug in either check.
+
+5. What to do when no alert destination is configured. The drift verdict
+   still stands on its own: the exit code and the stdout JSON are a
+   complete signal for an attended run, and nothing about D-04's
+   three-state contract depends on an alert firing. The run logs a WARN
+   to stderr naming the missing configuration, so the gap is visible
+   rather than inferred. (A later plan wires the actual alert XADD and
+   will extend this paragraph with the exact environment-variable name
+   and log wording once that call site exists; this paragraph is accurate
+   for the pre-alert state described here and names nothing as a TODO.)
+
+6. The inconclusive trap, stated explicitly. A string of exit-`3` runs is
+   NOT a string of clean runs -- it is a string of runs that proved
+   nothing. If the canary has been inconclusive repeatedly, the first
+   thing to check is the warm-up date range in `tools/canary_pins.json`:
+   `CaseDetail.aspx` authorizes only cases in a session's
+   most-recently-rendered search result, so a stale or too-narrow range
+   is the most likely cause, not portal drift.
 """
 
 from __future__ import annotations
