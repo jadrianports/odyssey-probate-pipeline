@@ -8,15 +8,32 @@ stringified fields (D-19); `build_webhook_payload`'s counts equal
 `count_by_status()` for a finalized job -- the same function every SSE
 snapshot and `GET /jobs/{id}` read (D-23/D-27), so the webhook agrees with
 both by construction.
+
+11-09-PLAN.md Task 1 adds `build_drift_alert_payload` coverage (D-09/D-10):
+the flat eight-key structural drift shape, its list-field JSON wire-shape
+round-tripping through the exact `str()` coercion `xadd_webhook_event`
+applies, a no-container-types guard, and a real-fixture content test proving
+no parsed party name or address ever reaches the payload.
 """
 
 from __future__ import annotations
+
+import json
+from dataclasses import replace
 
 import pytest
 import redis
 
 from src.queue.finalize import count_by_status, maybe_finalize
-from src.realtime.publisher import build_webhook_payload, publish_progress, xadd_webhook_event
+from src.realtime.publisher import (
+    build_drift_alert_payload,
+    build_webhook_payload,
+    publish_progress,
+    xadd_webhook_event,
+)
+from src.sources.odyssey.parser import parse_case_detail
+from tests.conftest import HAPPY_PATH_DIR
+from tools.parse_drift_canary import check_pinned_details, decide_verdict
 
 
 class _RecordingRedis:
@@ -137,3 +154,173 @@ def test_build_webhook_payload_degraded_status(db, pg_pool):
 
     assert payload["status"] == "degraded"
     assert payload["counts"] == count_by_status(pg_pool, job_id)
+
+
+# ---------------------------------------------------------------------------
+# build_drift_alert_payload (11-09-PLAN.md Task 1, D-09/D-10)
+# ---------------------------------------------------------------------------
+
+
+class _FakeDetailSource:
+    """Fake source for `check_pinned_details`: returns the same fixed HTML
+    body for every CaseID -- enough to drive a real `decide_verdict` result
+    with no network."""
+
+    def __init__(self, html: str) -> None:
+        self._html = html
+
+    def fetch_detail(self, case_id: str) -> str:
+        return self._html
+
+
+def _drift_verdict_from_case(html: str, case_id: str, case) -> dict:
+    details = check_pinned_details(
+        _FakeDetailSource(html), [case_id], parse_fn=lambda _html, _case_info: case
+    )
+    search_result = {"settled": True, "failed_fields": []}
+    return decide_verdict(search_result, details)[1]
+
+
+def test_build_drift_alert_payload_returns_exactly_the_eight_keys():
+    verdict = {
+        "run_at": "2026-08-01T00:00:00Z",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {
+            "pinned": 5,
+            "checked": 5,
+            "anchor_absent": [],
+            "absent_by_field": {"address": ["1", "2"]},
+        },
+    }
+
+    payload = build_drift_alert_payload(verdict)
+
+    assert sorted(payload) == [
+        "absent_fields",
+        "affected_case_ids",
+        "affected_count",
+        "event",
+        "exit_code",
+        "failed_checks",
+        "pinned_count",
+        "run_at",
+    ]
+    assert payload["event"] == "drift"
+    assert json.loads(payload["affected_case_ids"]) == ["1", "2"]
+    assert json.loads(payload["absent_fields"]) == ["address"]
+    assert payload["affected_count"] == 2
+    assert payload["pinned_count"] == 5
+
+
+def test_build_drift_alert_payload_affected_case_ids_include_anchor_absent():
+    verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {"pinned": 1, "checked": 1, "anchor_absent": ["9"], "absent_by_field": {}},
+    }
+
+    payload = build_drift_alert_payload(verdict)
+
+    assert payload["event"] == "drift"
+    assert json.loads(payload["affected_case_ids"]) == ["9"]
+    assert payload["affected_count"] == 1
+
+
+def test_build_drift_alert_payload_no_value_is_a_container_type():
+    verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": ["SortBy"]},
+        "pinned_details": {"pinned": 1, "checked": 1, "anchor_absent": ["9"], "absent_by_field": {}},
+    }
+
+    payload = build_drift_alert_payload(verdict)
+
+    assert not any(isinstance(v, (list, tuple, dict, set)) for v in payload.values())
+
+
+def test_build_drift_alert_payload_affected_count_never_exceeds_pinned_count():
+    verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {
+            "pinned": 5,
+            "checked": 2,
+            "anchor_absent": ["a1"],
+            "absent_by_field": {"address": ["a1", "a2"]},
+        },
+    }
+
+    payload = build_drift_alert_payload(verdict)
+
+    assert payload["affected_count"] <= payload["pinned_count"]
+
+
+def test_build_drift_alert_payload_list_fields_round_trip_through_xadd_coercion():
+    """Applies the exact `{k: str(v)}` coercion `xadd_webhook_event` performs,
+    then `json.loads`es each list-shaped field back -- proving the wire
+    shape survives the real stringify step, not just this test's own
+    assumption about it."""
+    verdict = {
+        "run_at": "2026-08-01T00:00:00Z",
+        "exit_code": 2,
+        "search_form": {"failed_fields": ["SortBy", "__VIEWSTATE"]},
+        "pinned_details": {
+            "pinned": 3,
+            "checked": 3,
+            "anchor_absent": ["c1"],
+            "absent_by_field": {"address": ["c2"], "role": ["c1", "c3"]},
+        },
+    }
+    original = build_drift_alert_payload(verdict)
+
+    wire = {k: str(v) for k, v in original.items()}
+
+    assert json.loads(wire["affected_case_ids"]) == json.loads(original["affected_case_ids"])
+    assert json.loads(wire["absent_fields"]) == json.loads(original["absent_fields"])
+    assert json.loads(wire["failed_checks"]) == json.loads(original["failed_checks"])
+    assert json.loads(wire["failed_checks"]) == ["SortBy", "__VIEWSTATE"]
+
+
+def test_build_drift_alert_payload_is_a_pure_function_of_the_verdict():
+    """No connection, no environment read, no query -- calling it twice with
+    an equal verdict dict produces an equal payload."""
+    verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {"pinned": 1, "checked": 1, "anchor_absent": ["9"], "absent_by_field": {}},
+    }
+
+    assert build_drift_alert_payload(verdict) == build_drift_alert_payload(dict(verdict))
+
+
+def test_build_drift_alert_payload_never_leaks_a_real_party_name_or_address():
+    """Content test (D-10) built from a REAL parsed happy-path fixture --
+    negative evidence, not inspection: extracts a real party name and
+    address, strips every party's address to force drift on this exact
+    fixture (D-01's whole-set-absent-field severity rule, `checked == 1`),
+    then asserts neither the real name nor the real address string appears
+    in any payload value."""
+    html = (HAPPY_PATH_DIR / "detail_007673af80c1.html").read_text(encoding="utf-8")
+    case = parse_case_detail(html, {"case_id": "1000001", "case_number": "24-12345-P1"})
+    name_party = next(p for p in case.parties if p.name)
+    address_party = next(p for p in case.parties if p.address)
+
+    stripped_case = replace(
+        case, parties=[replace(p, address=None) for p in case.parties]
+    )
+
+    verdict = _drift_verdict_from_case(html, "1000001", stripped_case)
+    assert verdict["verdict"] == "drift"
+    assert verdict["pinned_details"]["absent_by_field"]["address"] == ["1000001"]
+
+    payload = build_drift_alert_payload(verdict)
+
+    for value in payload.values():
+        rendered = str(value)
+        assert name_party.name not in rendered
+        assert address_party.address not in rendered
