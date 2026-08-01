@@ -96,7 +96,7 @@ This pulls the official image pinned to `n8nio/n8n:1.123.67` (never `latest`, so
 
 A committed, importable workflow lives at [`n8n/odyssey-completion-webhook.json`](n8n/odyssey-completion-webhook.json). It now runs the full **scheduled-and-signed loop** on one canvas, two triggers:
 
-- **Webhook branch** — verifies the `X-Odyssey-Signature` header in raw-body mode (a Code node computing the HMAC over the exact signed bytes, never a reparsed/re-serialized body) and surfaces the run summary.
+- **Webhook branch** — verifies the `X-Odyssey-Signature` header in raw-body mode (a Code node computing the HMAC over the exact signed bytes, never a reparsed/re-serialized body), then routes by event type to either the run summary or the drift alert (see "Verifying webhook signatures" below).
 - **Schedule branch** — a daily Schedule Trigger mints a bearer token via `POST /token` (the seeded `admin` account) and calls `POST /jobs` with a rolling 7-day-overlap date window, exercising the same completion webhook the Webhook branch verifies.
 
 To wire it up:
@@ -116,7 +116,7 @@ CI stays default-profile-only — no n8n container runs in the CI gate. The loop
 
 Every completion webhook carries an `X-Odyssey-Signature` header shaped like `t=<unix-seconds>,v1=<hex-hmac-sha256>`. During a secret rotation window (see below) a second `v1=` entry appears, signed with the previous secret, so a consumer holding either secret verifies.
 
-The recipe below is stdlib-only Python (`hmac`/`hashlib`/`time`, zero dependencies) and is byte-for-byte the same logic `src/webhook/signing.py::verify()` implements — this repo's own unit tests (`tests/test_webhook_signing.py`) assert against the exact same worked test vector shown here, so docs and code provably agree:
+The recipe below is stdlib-only Python (`hmac`/`hashlib`/`time`, zero dependencies) and is byte-for-byte the same logic `src/webhook/signing.py::verify()` implements -- this repo's own unit tests (`tests/test_webhook_signing.py`) assert against the exact same worked test vector shown here, so docs and code provably agree:
 
 ```python
 import hmac
@@ -136,7 +136,7 @@ def verify_webhook(header: str, raw_body: bytes, secret: str) -> bool:
     return any(hmac.compare_digest(expected, candidate) for candidate in candidates)
 ```
 
-Worked test vector (also this repo's own `tests/test_webhook_signing.py` fixture — `_sign` in `src/webhook/signing.py` computes the same digest):
+Worked test vector (also this repo's own `tests/test_webhook_signing.py` fixture -- `_sign` in `src/webhook/signing.py` computes the same digest):
 
 ```
 secret    = "whsec_test_dead_beef"
@@ -145,15 +145,36 @@ body      = b'{"job_id":"1","status":"completed"}'
 header    = "t=1700000000,v1=153212d7e318a8fb48650ac8242de7c358575bf03dec86e1837b3e3b8f044c43"
 ```
 
-The digest above is what `hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()` produces for this exact secret/timestamp/body — copy-paste it into a REPL to confirm. Calling `verify_webhook(header, body, secret)` verbatim against this fixed, deliberately-old `timestamp` will correctly return `False` today: it is well outside the 300-second replay window, which is the point — a genuine, real-time delivery signs with `int(time.time())` at send time and lands well inside the window.
+The digest above is what `hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()` produces for this exact secret/timestamp/body -- copy-paste it into a REPL to confirm. Calling `verify_webhook(header, body, secret)` verbatim against this fixed, deliberately-old `timestamp` will correctly return `False` today: it is well outside the 300-second replay window, which is the point -- a genuine, real-time delivery signs with `int(time.time())` at send time and lands well inside the window.
 
-Note the 300-second window above is the **verifier's** (consumer-side) constant — adjust it to taste; the sender does not enforce it.
+Note the 300-second window above is the **verifier's** (consumer-side) constant -- adjust it to taste; the sender does not enforce it.
 
 ### Rotating the webhook secret
 
-1. Move the current value into `WEBHOOK_SECRET_PREVIOUS` and set the new value in `WEBHOOK_SECRET`. The sender now dual-signs every delivery — the header carries two `v1=` entries, current secret first.
+1. Move the current value into `WEBHOOK_SECRET_PREVIOUS` and set the new value in `WEBHOOK_SECRET`. The sender now dual-signs every delivery -- the header carries two `v1=` entries, current secret first.
 2. Consumers switch to the new secret at their own pace: either secret verifies while the window is open.
-3. Once every consumer has switched, unset `WEBHOOK_SECRET_PREVIOUS` to close the window — deliveries go back to a single `v1=` entry.
+3. Once every consumer has switched, unset `WEBHOOK_SECRET_PREVIOUS` to close the window -- deliveries go back to a single `v1=` entry.
+
+### Two payload families, one verification recipe
+
+Two event types now ride this same signed mechanism: the completion event shown above, and a drift alert from the parse-drift canary (below). Verification is byte-identical for both -- same `X-Odyssey-Signature` header, same signing over the same exact bytes, same 300-second replay window. The event type is a routing value read only *after* verification succeeds; it is never a factor in the signature check itself.
+
+The drift alert's payload, produced by `build_drift_alert_payload()` (`src/realtime/publisher.py`):
+
+| Field | Wire type | Meaning |
+| --- | --- | --- |
+| `event` | string, literal `"drift"` | the discriminator the n8n canvas switches on |
+| `run_at` | string (ISO 8601) | when the canary run that raised the alert started |
+| `exit_code` | string (int) | the canary's own exit code (`2` = drift) |
+| `failed_checks` | string (JSON array) | named search-form fields that failed presence |
+| `absent_fields` | string (JSON array) | load-bearing fields absent across the pinned set |
+| `affected_count` | string (int) | number of distinct CaseIDs implicated |
+| `pinned_count` | string (int) | size of the pinned CaseID set the run checked |
+| `affected_case_ids` | string (JSON array) | the implicated CaseIDs themselves |
+
+Redis Streams are flat string-to-string, so every field above arrives as a string regardless of its logical type -- the same wire behavior the completion payload's `counts` and `reported_vs_collected` fields already have. The three list-valued fields (`failed_checks`, `absent_fields`, `affected_case_ids`) are additionally JSON-encoded arrays: parse each with `json.loads` (or `JSON.parse` in the n8n canvas) before indexing into it. A comma-joined string was considered and rejected for this shape -- it cannot unambiguously distinguish an empty list from a single-element one.
+
+The completion payload above is unchanged and carries no `event` field at all, so a consumer that treats "not the drift literal" as completion is correct today and stays forward-compatible if a third event type is ever added.
 
 ## Parse-drift canary
 
