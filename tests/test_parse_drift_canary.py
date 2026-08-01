@@ -1197,3 +1197,57 @@ def test_drift_alert_xadd_round_trips_through_real_redis(tmp_path, monkeypatch, 
         assert json.loads(fields["affected_case_ids"])
     finally:
         redis_client.delete("webhooks:deliver")
+
+
+# ---------------------------------------------------------------------------
+# 11-12 live-finding fixes: the runbook's documented bare invocation must
+# actually reach this project's published Redis port, and a live run that
+# cannot reach Redis at all must settle inconclusive (D-04), never crash.
+# ---------------------------------------------------------------------------
+
+
+def test_build_redis_client_defaults_to_the_project_published_host_port(monkeypatch):
+    """`docker-compose.yml` publishes Redis on host port 6380
+    (`"${REDIS_PORT:-6380}:6379"`), not the container-internal 6379 the old
+    hardcoded default used -- that mismatch is exactly what made the
+    runbook's documented bare invocation crash against this project's own
+    stack. No env vars set at all must resolve to the published port.
+    """
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_PORT", raising=False)
+
+    client = parse_drift_canary.build_redis_client()
+
+    kwargs = client.connection_pool.connection_kwargs
+    assert kwargs["host"] == "localhost"
+    assert kwargs["port"] == 6380
+    assert kwargs["db"] == 0
+
+
+def test_build_redis_client_honors_redis_port_env_var(monkeypatch):
+    """Reads the SAME `REDIS_PORT` `docker-compose.yml`/`.env.example`
+    already define as the one source of truth for the published port,
+    rather than a second, independently-drifting hardcoded number.
+    """
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setenv("REDIS_PORT", "16380")
+
+    client = parse_drift_canary.build_redis_client()
+
+    assert client.connection_pool.connection_kwargs["port"] == 16380
+
+
+def test_build_redis_client_redis_url_overrides_redis_port_default(monkeypatch):
+    """`REDIS_URL`, when set, still wins outright -- the escape hatch for a
+    fully nonstandard host/db/auth setup.
+    """
+    monkeypatch.setenv("REDIS_PORT", "16380")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6381/2")
+
+    client = parse_drift_canary.build_redis_client()
+
+    kwargs = client.connection_pool.connection_kwargs
+    assert kwargs["port"] == 6381
+    assert kwargs["db"] == 2
+
+

@@ -184,6 +184,8 @@ The completion payload above is unchanged and carries no `event` field at all, s
 python tools/parse_drift_canary.py --detail-fixture tests/fixtures/scenarios/parser_drift_detail.html --json-only
 ```
 
+With VPN egress up, the bare `python tools/parse_drift_canary.py` runs a full live check against the real portal. It is a host-run tool, so it reaches Redis on the demo stack's *published* port, not the container-internal one: it defaults to `redis://localhost:${REDIS_PORT}/0`, reading the same `REDIS_PORT` (default `6380`) this repo's own `docker-compose.yml` and `.env.example` already define — no `REDIS_URL=` prefix needed against a bare `docker compose up`. If the shared token bucket is unreachable (Redis down, wrong port), the live run exits `3` (inconclusive) with a named reason rather than a traceback — a run that can't check is never reported as clean or drift.
+
 The full operator runbook — what each exit code means, how to confirm a drift verdict is real, how to fix and re-verify, and the inconclusive trap — lives in `tools/parse_drift_canary.py`'s own module docstring, right next to the code it describes.
 
 ## Development and tests

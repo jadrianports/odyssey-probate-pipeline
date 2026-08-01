@@ -41,6 +41,19 @@ specific narrow exception type or tuple, never a bare `except Exception`.
 
        python tools/parse_drift_canary.py
 
+   This is a HOST-run tool, so it reaches Redis on this project's
+   published host port, not the container-internal one: `build_redis_client`
+   defaults to `redis://localhost:${REDIS_PORT}/0`, reading the same
+   `REDIS_PORT` (default `6380`) `docker-compose.yml` and `.env.example`
+   already define -- so the bare invocation above works unmodified against
+   a bare `docker compose up`, no `REDIS_URL=` prefix needed (11-12 live
+   finding: the old hardcoded `redis://localhost:6379/0` default was
+   container-internal-shaped but evaluated on the host, and crashed the
+   documented invocation against this project's own stack, whose published
+   port is 6380). Set `REDIS_URL` explicitly to override the whole URL
+   (host, db index, auth) for a nonstandard setup; it always wins over the
+   `REDIS_PORT`-derived default.
+
    This loads the committed `tools/canary_pins.json`, sets the source's
    warm-up range from that same file, runs both checks against the real
    portal, prints the JSON verdict to stdout, and merges the result into
@@ -220,13 +233,30 @@ def _now_iso() -> str:
 
 
 def build_redis_client():
-    """Build the one Redis client the canary's throttle shares -- identical
-    construction to `tools/live_preflight.py::build_redis_client` and
-    `src/queue/worker.py`'s own, so the canary, the harvest, and preflight
-    all agree on the same connection shape and the same underlying Redis
-    keys.
+    """Build the one Redis client the canary's throttle shares.
+
+    **11-12 live-finding fix.** This is a HOST-run operator tool, not a
+    compose service -- it reaches Redis through the published host port
+    (`docker-compose.yml`'s `redis:` service: `"${REDIS_PORT:-6380}:6379"`),
+    never the container-internal `redis:6379` every compose service's own
+    `REDIS_URL` resolves to. The old default here (`redis://localhost:6379/0`)
+    was container-internal-shaped but evaluated on the host, so the runbook's
+    own documented bare invocation (`python tools/parse_drift_canary.py`)
+    crashed with a raw `redis.exceptions.ConnectionError` against this
+    project's own compose stack -- the published port is 6380, not 6379.
+
+    Fixed by reading the SAME `REDIS_PORT` variable `docker-compose.yml` and
+    `.env.example` already define as this project's one source of truth for
+    the host port (default `6380`), rather than hardcoding a second,
+    independently-drifting port number here. `REDIS_URL`, if set, still wins
+    outright -- the full-URL escape hatch for a nonstandard host/db/auth
+    setup -- exactly like `tools/live_preflight.py::build_redis_client`,
+    which shares this same shape but is out of scope for this fix (it is not
+    named in the runbook this fix addresses).
     """
-    url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    port = os.environ.get("REDIS_PORT", "6380")
+    default_url = f"redis://localhost:{port}/0"
+    url = os.environ.get("REDIS_URL", default_url)
     return redis.Redis.from_url(url, decode_responses=True)
 
 
