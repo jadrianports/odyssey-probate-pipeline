@@ -34,11 +34,14 @@ from tools.parse_drift_canary import (
     EXIT_CLEAN,
     EXIT_DRIFT,
     EXIT_INCONCLUSIVE,
+    _render_verdict_body,
+    _split_sections,
     build_odyssey_throttle,
     check_pinned_details,
     check_search_form,
     decide_verdict,
     main,
+    write_canary_md,
 )
 
 _NODESELECT_HTML = (HAPPY_PATH_DIR / "nodeselect_99d9802a977f.html").read_text(encoding="utf-8")
@@ -667,3 +670,97 @@ def test_main_json_only_suppresses_canary_md_write(monkeypatch):
     )
 
     assert write_calls == []
+
+
+def test_main_without_json_only_calls_write_canary_md(monkeypatch):
+    write_calls: list = []
+    monkeypatch.setattr(
+        parse_drift_canary,
+        "write_canary_md",
+        lambda *a, **k: write_calls.append((a, k)),
+        raising=False,
+    )
+
+    main(["--detail-fixture", str(HAPPY_PATH_DIR / "detail_007673af80c1.html")])
+
+    assert len(write_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# write_canary_md / _split_sections / _render_verdict_body (11-08 Task 2:
+# the merge-by-heading markdown result file)
+# ---------------------------------------------------------------------------
+
+
+def test_write_canary_md_creates_file_with_new_sections(tmp_path):
+    target = tmp_path / "11-CANARY.md"
+
+    write_canary_md({"Heading A": "Body A.\n"}, path=target)
+
+    assert target.exists()
+    sections = _split_sections(target.read_text(encoding="utf-8"))
+    assert sections["Heading A"].strip() == "Body A."
+
+
+def test_write_canary_md_overwrites_matching_heading_preserves_others(tmp_path):
+    target = tmp_path / "11-CANARY.md"
+    write_canary_md({"Heading A": "Original A.\n", "Heading B": "Original B.\n"}, path=target)
+
+    write_canary_md({"Heading A": "Updated A.\n"}, path=target)
+
+    sections = _split_sections(target.read_text(encoding="utf-8"))
+    assert sections["Heading A"].strip() == "Updated A."
+    assert sections["Heading B"].strip() == "Original B."
+
+
+def test_write_canary_md_orders_sections_by_heading(tmp_path):
+    target = tmp_path / "11-CANARY.md"
+
+    write_canary_md({"Zeta": "z body\n", "Alpha": "a body\n"}, path=target)
+
+    written = target.read_text(encoding="utf-8")
+    assert written.index("## Alpha") < written.index("## Zeta")
+
+
+def test_render_verdict_body_never_leaks_real_party_name_or_address():
+    case_info = {"case_id": "1000001", "case_number": "24-12345-P1"}
+    case = parse_case_detail(_HEALTHY_DETAIL_HTML, case_info)
+    name_party = next(p for p in case.parties if p.name)
+    address_party = next((p for p in case.parties if p.address), None)
+    assert name_party.name
+
+    source = _DetailSource(detail_by_case_id={"1000001": _HEALTHY_DETAIL_HTML})
+    details = check_pinned_details(source, ["1000001"])
+    _, verdict = decide_verdict(_clean_search_result(), details)
+
+    body = _render_verdict_body(verdict)
+
+    assert name_party.name not in body
+    if address_party is not None:
+        assert address_party.address not in body
+
+
+def test_render_verdict_body_is_ascii():
+    source = _DetailSource(detail_by_case_id={"1000001": _HEALTHY_DETAIL_HTML})
+    details = check_pinned_details(source, ["1000001"])
+    _, verdict = decide_verdict(_clean_search_result(), details)
+
+    body = _render_verdict_body(verdict)
+
+    body.encode("ascii")
+
+
+def test_main_calls_write_canary_md_with_rendered_verdict_section(monkeypatch):
+    captured_calls: list = []
+    monkeypatch.setattr(
+        parse_drift_canary,
+        "write_canary_md",
+        lambda new_sections: captured_calls.append(new_sections),
+    )
+
+    main(["--detail-fixture", str(HAPPY_PATH_DIR / "detail_007673af80c1.html")])
+
+    assert len(captured_calls) == 1
+    sections = captured_calls[0]
+    assert "## Parse-drift canary" in sections
+    assert "Verdict: clean" in sections["## Parse-drift canary"]
