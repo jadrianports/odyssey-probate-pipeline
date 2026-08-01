@@ -24,6 +24,7 @@ from src.sources.odyssey.errors import (
     AuthExpiredError,
     BlockedError,
     OdysseyError,
+    ParserDriftError,
     SessionUnauthorizedError,
 )
 from src.sources.odyssey.parser import parse_case_detail
@@ -48,6 +49,12 @@ from tools.parse_drift_canary import (
 _NODESELECT_HTML = (HAPPY_PATH_DIR / "nodeselect_99d9802a977f.html").read_text(encoding="utf-8")
 _HEALTHY_DETAIL_HTML = (HAPPY_PATH_DIR / "detail_007673af80c1.html").read_text(encoding="utf-8")
 _DRIFT_DETAIL_HTML = (SCENARIOS_DIR / "parser_drift_detail.html").read_text(encoding="utf-8")
+# A real captured search RESULTS page (the response to the search POST
+# itself) -- carries none of `contract.SEARCH_FORM_REQUIRED_FIELDS`, by
+# design (`tests/test_selector_contract.py`'s module docstring). Used only
+# to prove `check_search_form` reads `search_form_html()`, never
+# `fetch_search`'s own return value (11-12 regression).
+_SEARCH_RESULTS_HTML = (HAPPY_PATH_DIR / "search_7206fb53b956.html").read_text(encoding="utf-8")
 
 
 class _FakeRedisClient:
@@ -61,20 +68,38 @@ class _FakeRedisClient:
 
 
 class _SearchOnlySource:
-    """Fake source for `check_search_form`: `fetch_search` returns a fixed
-    HTML body or raises a configured error. Records call count.
+    """Fake source for `check_search_form`: `fetch_search` returns
+    `results_html` (or raises a configured error), and the separate
+    `search_form_html()` method returns `form_html` -- mirroring the real
+    `HttpxOdysseySource`'s split (11-12 fix): these are deliberately two
+    different pages, never the same string, so a fake that fused them back
+    into one (the pre-fix shape of this class) could no longer paper over
+    `check_search_form` reading the wrong one. Records call counts for
+    both.
     """
 
-    def __init__(self, *, html: str = "", error: Exception | None = None) -> None:
-        self._html = html
+    def __init__(
+        self,
+        *,
+        results_html: str = "",
+        form_html: str = "",
+        error: Exception | None = None,
+    ) -> None:
+        self._results_html = results_html
+        self._form_html = form_html
         self._error = error
         self.calls = 0
+        self.search_form_html_calls = 0
 
     def fetch_search(self, date_from: str, date_to: str) -> str:
         self.calls += 1
         if self._error is not None:
             raise self._error
-        return self._html
+        return self._results_html
+
+    def search_form_html(self) -> str | None:
+        self.search_form_html_calls += 1
+        return self._form_html or None
 
 
 class _DetailSource:
@@ -158,7 +183,7 @@ def test_exit_codes_are_distinct_integers_excluding_one():
 
 
 def test_check_search_form_healthy_page_reports_every_field_ok():
-    source = _SearchOnlySource(html=_NODESELECT_HTML)
+    source = _SearchOnlySource(form_html=_NODESELECT_HTML)
 
     result = check_search_form(source, date_from="06/01/2026", date_to="06/02/2026")
 
@@ -167,6 +192,35 @@ def test_check_search_form_healthy_page_reports_every_field_ok():
     for name in contract.SEARCH_FORM_REQUIRED_FIELDS:
         assert result["fields"][name] == "ok"
     assert source.calls == 1
+    assert source.search_form_html_calls == 1
+
+
+def test_check_search_form_asserts_the_form_page_not_the_results_page():
+    """Regression (11-12 live finding): `check_search_form` must assert
+    the search-form contract against `source.search_form_html()` -- the
+    node-select FORM page -- never against `fetch_search`'s own return
+    value, the search RESULTS page. `_SEARCH_RESULTS_HTML` is a real
+    captured results page and structurally carries none of
+    `SEARCH_FORM_REQUIRED_FIELDS` at all
+    (`tests/test_selector_contract.py`'s module docstring). Pre-fix code
+    parsed `fetch_search`'s return value directly, so feeding it
+    `_SEARCH_RESULTS_HTML` there while `_NODESELECT_HTML` sits behind the
+    separate `search_form_html()` seam reproduces the exact permanent
+    false-positive drift the 11-12 live canary run hit: every required
+    field, including `__VIEWSTATE`/`__EVENTVALIDATION`, would report
+    absent even though the portal and the session are both healthy.
+    """
+    source = _SearchOnlySource(results_html=_SEARCH_RESULTS_HTML, form_html=_NODESELECT_HTML)
+
+    result = check_search_form(source, date_from="06/01/2026", date_to="06/02/2026")
+
+    assert result["settled"] is True
+    assert result["failed_fields"] == [], (
+        "check_search_form must read search_form_html(), not fetch_search's "
+        "results-page return value -- see this test's own docstring"
+    )
+    for name in contract.SEARCH_FORM_REQUIRED_FIELDS:
+        assert result["fields"][name] == "ok"
 
 
 def test_check_search_form_reports_sortby_wrong_kind():
@@ -178,7 +232,7 @@ def test_check_search_form_reports_sortby_wrong_kind():
         flags=re.DOTALL,
     )
     assert count == 1, "expected to find exactly one SortBy <select> to mutate"
-    source = _SearchOnlySource(html=mutated)
+    source = _SearchOnlySource(form_html=mutated)
 
     result = check_search_form(source, date_from="06/01/2026", date_to="06/02/2026")
 
@@ -195,7 +249,7 @@ def test_check_search_form_reports_absent_field():
         count=1,
     )
     assert count == 1, "expected to find exactly one __EVENTVALIDATION input to remove"
-    source = _SearchOnlySource(html=mutated)
+    source = _SearchOnlySource(form_html=mutated)
 
     result = check_search_form(source, date_from="06/01/2026", date_to="06/02/2026")
 
@@ -222,6 +276,30 @@ def test_check_search_form_inconclusive_errors_never_raise_and_name_the_code(err
     assert error.error_code in result["reason"]
     assert result["fields"] == {}
     assert result["failed_fields"] == []
+
+
+def test_check_search_form_node_select_drift_is_settled_not_inconclusive():
+    """`ParserDriftError` from `fetch_search`'s own `_select_node()` step
+    (the node-select response never lands on the Date Filed search form at
+    all) is a structural break that WAS inspected, not an inability to
+    check -- deliberately NOT bucketed with `_INCONCLUSIVE_ERRORS`. It must
+    settle as drift, with every required field marked failed, so
+    `decide_verdict` counts it toward `EXIT_DRIFT` rather than silently
+    downgrading a genuine structural break to inconclusive (D-04/D-05, see
+    `check_search_form`'s own docstring for the full disposition
+    rationale)."""
+    source = _SearchOnlySource(
+        error=ParserDriftError("node-select POST did not land on the Date Filed search form")
+    )
+
+    result = check_search_form(source, date_from="06/01/2026", date_to="06/02/2026")
+
+    assert result["settled"] is True
+    assert result["failed_fields"] == list(contract.SEARCH_FORM_REQUIRED_FIELDS)
+    assert "Date Filed search form" in result["reason"]
+
+    exit_code, _verdict = decide_verdict(result, {"checked": 1, "pinned": 1})
+    assert exit_code == EXIT_DRIFT
 
 
 def test_build_odyssey_throttle_wires_the_shipped_constants():
@@ -444,22 +522,34 @@ def test_cases_preserve_pinned_file_order_in_absent_by_field():
 
 class _MainFakeSource:
     """Fake source for `main()`'s non-offline path. Records call order
-    across `set_warmup_range`/`fetch_search`/`fetch_detail` so a test can
-    assert `set_warmup_range` fires before the first detail fetch (D-02).
-    `search_error`/`detail_error`, when set, are raised instead of
-    returning HTML -- used to drive the inconclusive path with no real
-    Redis/network.
+    across `set_warmup_range`/`fetch_search`/`search_form_html`/
+    `fetch_detail` so a test can assert `set_warmup_range` fires before the
+    first detail fetch (D-02). `search_error`/`detail_error`, when set, are
+    raised instead of returning HTML -- used to drive the inconclusive
+    path with no real Redis/network.
+
+    `search_results_html` is what `fetch_search` itself returns (the
+    search RESULTS page in the real transport) and `search_form_html` is
+    what the separate `search_form_html()` method returns (the node-select
+    FORM page) -- mirroring `HttpxOdysseySource`'s real split (11-12 fix).
+    These are deliberately two different pages, never the same string: a
+    fake that fused them back into one -- the pre-fix shape of this class,
+    which handed `_NODESELECT_HTML` back from `fetch_search` itself -- is
+    exactly what let the 11-12 live false-positive slip past every offline
+    test.
     """
 
     def __init__(
         self,
         *,
-        search_html: str = "",
+        search_results_html: str = "",
+        search_form_html: str = "",
         search_error: Exception | None = None,
         detail_by_case_id: dict[str, str] | None = None,
         detail_error: Exception | None = None,
     ) -> None:
-        self._search_html = search_html
+        self._search_results_html = search_results_html
+        self._search_form_html = search_form_html
         self._search_error = search_error
         self._detail_by_case_id = detail_by_case_id or {}
         self._detail_error = detail_error
@@ -474,7 +564,11 @@ class _MainFakeSource:
         self.calls.append("fetch_search")
         if self._search_error is not None:
             raise self._search_error
-        return self._search_html
+        return self._search_results_html
+
+    def search_form_html(self) -> str | None:
+        self.calls.append("search_form_html")
+        return self._search_form_html or None
 
     def fetch_detail(self, case_id: str) -> str:
         self.calls.append(f"fetch_detail:{case_id}")
@@ -600,7 +694,7 @@ def test_main_detail_fixture_never_constructs_redis_client(monkeypatch):
 def test_main_non_offline_sets_warmup_range_before_first_detail_fetch(tmp_path, monkeypatch):
     pins_path = _write_pins_file(tmp_path, ["1000001", "1000002"])
     fake_source = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={"1000001": _HEALTHY_DETAIL_HTML, "1000002": _HEALTHY_DETAIL_HTML},
     )
     _patch_main_builders(monkeypatch, fake_source)
@@ -620,7 +714,7 @@ def test_main_limit_caps_pinned_detail_fetch_count(tmp_path, monkeypatch, capsys
     case_ids = ["1000001", "1000002", "1000003"]
     pins_path = _write_pins_file(tmp_path, case_ids)
     fake_source = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={cid: _HEALTHY_DETAIL_HTML for cid in case_ids},
     )
     _patch_main_builders(monkeypatch, fake_source)
@@ -810,7 +904,7 @@ def test_main_calls_write_canary_md_with_rendered_verdict_section(monkeypatch):
 def test_drift_verdict_performs_one_alert_xadd_onto_webhooks_deliver(tmp_path, monkeypatch):
     pins_path = _write_pins_file(tmp_path, ["9990001"])
     fake_source = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
     )
     fake_redis = _FakeAlertRedis()
@@ -829,7 +923,7 @@ def test_drift_verdict_performs_one_alert_xadd_onto_webhooks_deliver(tmp_path, m
 def test_clean_verdict_performs_zero_alert_xadds(tmp_path, monkeypatch):
     pins_path = _write_pins_file(tmp_path, ["1000001"])
     fake_source = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={"1000001": _HEALTHY_DETAIL_HTML},
     )
     fake_redis = _FakeAlertRedis()
@@ -865,7 +959,7 @@ def test_two_consecutive_drift_runs_alert_twice_no_dedup(tmp_path, monkeypatch):
 
     for _ in range(2):
         fake_source = _MainFakeSource(
-            search_html=_NODESELECT_HTML,
+            search_form_html=_NODESELECT_HTML,
             detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
         )
         _patch_main_builders_with_redis(monkeypatch, fake_source, fake_redis)
@@ -880,7 +974,7 @@ def test_drift_alert_with_webhook_url_unset_still_xadds_and_warns_once(
 ):
     pins_path = _write_pins_file(tmp_path, ["9990001"])
     fake_source = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
     )
     fake_redis = _FakeAlertRedis()
@@ -904,7 +998,7 @@ def test_no_alert_flag_suppresses_alert_xadd_exit_code_and_json_unchanged(
     pins_path = _write_pins_file(tmp_path, ["9990001"])
 
     fake_source_a = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
     )
     fake_redis_a = _FakeAlertRedis()
@@ -913,7 +1007,7 @@ def test_no_alert_flag_suppresses_alert_xadd_exit_code_and_json_unchanged(
     payload_with_alert = json.loads(capsys.readouterr().out)
 
     fake_source_b = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
     )
     fake_redis_b = _FakeAlertRedis()
@@ -948,7 +1042,7 @@ def test_drift_alert_xadd_failure_downgrades_to_warn_never_changes_exit_code(
 ):
     pins_path = _write_pins_file(tmp_path, ["9990001"])
     fake_source = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
     )
     fake_redis = _FakeAlertRedis(raise_on_xadd=redis.ConnectionError("dropped"))
@@ -1083,7 +1177,7 @@ def test_drift_alert_xadd_round_trips_through_real_redis(tmp_path, monkeypatch, 
     redis_client.delete("webhooks:deliver")
     pins_path = _write_pins_file(tmp_path, ["9990001"])
     fake_source = _MainFakeSource(
-        search_html=_NODESELECT_HTML,
+        search_form_html=_NODESELECT_HTML,
         detail_by_case_id={"9990001": _DRIFT_DETAIL_HTML},
     )
     monkeypatch.setattr(parse_drift_canary, "build_redis_client", lambda: redis_client)

@@ -257,14 +257,28 @@ def build_canary_source(throttle):
 
 def check_search_form(source, *, date_from: str, date_to: str) -> dict:
     """Issue the Date-Filed search over `date_from`..`date_to` through
-    `source`'s own method -- the same fetch the warm-up needs regardless,
-    so this costs zero extra live requests (D-05) -- and assert
+    `source.fetch_search` -- the same fetch the warm-up needs regardless,
+    so this costs zero extra live requests (D-05) -- then assert
     `contract.check_search_form_fields`'s field-name/element-kind contract
-    against the fetched page.
+    against `source.search_form_html()`, the node-select FORM page
+    `fetch_search`'s own `_select_node()` step populates as a side effect.
 
-    The `SortBy` kind assertion is made against this fetched page, never
-    against a POST body this module constructs: `SortBy` is never set
-    explicitly in the search POST
+    **11-12 live-finding fix.** This function used to parse
+    `fetch_search`'s own return value -- the search RESULTS page -- which
+    structurally carries none of `contract.SEARCH_FORM_REQUIRED_FIELDS` at
+    all (`tests/test_selector_contract.py`'s module docstring documents
+    this distinction from the fixture corpus). That produced a permanent
+    false-positive drift verdict on every live run: all eight required
+    fields, including `__VIEWSTATE`/`__EVENTVALIDATION`, reported absent
+    regardless of portal health. `fetch_search` is still called first,
+    unchanged -- it is what performs the session warm-up regardless of
+    this check, and `_select_node()` (one of its steps) is what populates
+    the page `search_form_html()` reads back -- so the fix costs zero
+    additional live requests, exactly as before.
+
+    The `SortBy` kind assertion is made against this fetched form page,
+    never against a POST body this module constructs: `SortBy` is never
+    set explicitly in the search POST
     (`src/sources/odyssey/httpx_source.py::_fetch_search_once`) -- it
     survives only because `serialize_form` echoes the node-select page's
     own `<select name="SortBy">` option, so a constructed-body assertion
@@ -272,13 +286,26 @@ def check_search_form(source, *, date_from: str, date_to: str) -> dict:
 
     Never raises on `_INCONCLUSIVE_ERRORS` -- returns an unsettled result
     naming the error code instead, matching `tools/live_preflight.py`'s
-    `settled`/`reason` convention. The function accepts `source` as a
-    parameter and constructs nothing internally, so a test substitutes a
-    fake with no monkeypatching.
+    `settled`/`reason` convention.
+
+    `ParserDriftError` from `fetch_search` (raised by its own
+    `_select_node()` step when the node-select response never lands on the
+    Date Filed search form at all) is deliberately NOT bucketed with
+    `_INCONCLUSIVE_ERRORS`: a node-select response is available and was
+    inspected, and it failed a structural check -- this is D-05's own kind
+    of drift, not an inability to check. It is therefore reported as a
+    *settled* drift result, with every `SEARCH_FORM_REQUIRED_FIELDS` name
+    marked failed (none of them could even be looked for on a page this
+    broken), so `decide_verdict` counts it toward `EXIT_DRIFT` exactly as a
+    field-level failure would, rather than silently downgrading a genuine
+    structural break to "could not check."
+
+    The function accepts `source` as a parameter and constructs nothing
+    internally, so a test substitutes a fake with no monkeypatching.
     """
     start = time.monotonic()
     try:
-        html = source.fetch_search(date_from, date_to)
+        source.fetch_search(date_from, date_to)
     except _INCONCLUSIVE_ERRORS as exc:
         return {
             "name": "search_form",
@@ -288,8 +315,23 @@ def check_search_form(source, *, date_from: str, date_to: str) -> dict:
             "failed_fields": [],
             "duration_s": round(time.monotonic() - start, 3),
         }
+    except ParserDriftError as exc:
+        return {
+            "name": "search_form",
+            "settled": True,
+            "reason": str(exc),
+            "fields": {},
+            "failed_fields": list(contract.SEARCH_FORM_REQUIRED_FIELDS),
+            "duration_s": round(time.monotonic() - start, 3),
+        }
 
-    soup = BeautifulSoup(html, "lxml")
+    form_html = source.search_form_html()
+    # Guaranteed non-None: `fetch_search` returned normally, so its own
+    # `_select_node()` step already populated the form page this reads --
+    # or would have raised `ParserDriftError`, caught above, trying to.
+    assert form_html is not None
+
+    soup = BeautifulSoup(form_html, "lxml")
     statuses = contract.check_search_form_fields(soup)
     failed_fields = [
         name for name in contract.SEARCH_FORM_REQUIRED_FIELDS if statuses.get(name) != "ok"

@@ -477,6 +477,38 @@ class HttpxOdysseySource:
         if self._node_soup is None:
             self._select_node()
 
+    def search_form_html(self) -> str | None:
+        """Return the node-select response HTML -- the Date-Filed search
+        FORM page (`SearchBy`, `SearchType`, `SortBy`, the `__VIEWSTATE`/
+        `__EVENTVALIDATION` hidden-field echo, ...) captured by
+        `_select_node()` -- never issuing a request of its own.
+
+        This is deliberately NOT the same page `fetch_search` returns.
+        `fetch_search` returns the search RESULTS page (the response to the
+        search POST itself), which structurally carries none of the
+        search-form field names at all
+        (`tests/test_selector_contract.py`'s module docstring documents
+        this from the fixture corpus by inspection). Before the 11-12 live
+        fix, `tools/parse_drift_canary.py::check_search_form` asserted
+        the search-form contract against `fetch_search`'s own return
+        value, which is the exact page that never carries those fields --
+        a permanent false-positive drift signal on every live run. This
+        method is the corrected seam: `check_search_form` calls
+        `fetch_search` first (still needed regardless, for the session
+        warm-up side effect — `_select_node()` is one of its steps), then
+        reads this method afterward, so asserting the contract costs zero
+        extra live requests.
+
+        `None` only if no node has ever been selected in this session yet
+        (i.e. before the first `fetch_search`/`collect_all_pages` call).
+        Every real caller invokes this after a successful `fetch_search`,
+        at which point `_select_node()` has either populated
+        `self._node_soup` or already raised `ParserDriftError` trying —
+        `fetch_search` would have propagated that error, so a caller past
+        a successful `fetch_search` call is guaranteed a non-`None` result.
+        """
+        return str(self._node_soup) if self._node_soup is not None else None
+
     # -- search (TRAN-03) ---------------------------------------------------
 
     def fetch_search(self, date_from: str, date_to: str) -> str:
