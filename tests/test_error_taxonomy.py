@@ -22,11 +22,13 @@ from src.sources.odyssey.errors import (
     IncompleteCaseError,
     OdysseyError,
     ParserDriftError,
+    SessionUnauthorizedError,
     UnmatchedFixtureError,
     classify_response,
 )
 from src.sources.odyssey.parser import parse_case_detail
 from tests.conftest import load_fixture
+from tests.test_odyssey_session import PUBLIC_ACCESS_ERROR_HTML
 
 WELL_FORMED_CASE_HTML = """
 <html><body>
@@ -74,9 +76,41 @@ def test_classify_response_well_formed_page_returns_none():
     assert classify_response(html=WELL_FORMED_CASE_HTML, exc=None) is None
 
 
+# -- Phase 11 D-07/D-08: the session-authorization stub gets its own typed --
+# -- error, checked between the auth-expired-marker check and the residual --
+# -- None return (classify_response's third of four fixed-order steps). --
+
+
+def test_public_access_stub_classifies_as_session_unauthorized():
+    with pytest.raises(SessionUnauthorizedError) as exc_info:
+        classify_response(html=PUBLIC_ACCESS_ERROR_HTML, exc=None, case_id="12345")
+    err = exc_info.value
+    assert err.error_code == "session-unauthorized"
+    assert err.case_id == "12345"
+
+
+def test_auth_expired_marker_wins_over_stub_markers():
+    body = LOGIN_BOUNCE_HTML.replace(
+        "</body>", "Public Access Error - Mode ISAPI</body>"
+    )
+    with pytest.raises(AuthExpiredError):
+        classify_response(html=body, exc=None)
+
+
+def test_single_stub_marker_is_not_enough():
+    body = "<html><body>Public Access Error - no corroborating token here</body></html>"
+    assert classify_response(html=body, exc=None) is None
+
+
+def test_transport_exception_still_wins_over_stub_body():
+    exc = httpx.TimeoutException("timed out")
+    with pytest.raises(BlockedError):
+        classify_response(html=PUBLIC_ACCESS_ERROR_HTML, exc=exc)
+
+
 @pytest.mark.parametrize(
     "error_cls",
-    [AuthExpiredError, BlockedError, ParserDriftError, IncompleteCaseError],
+    [AuthExpiredError, BlockedError, ParserDriftError, IncompleteCaseError, SessionUnauthorizedError],
 )
 def test_every_typed_error_carries_case_id_and_renders_it(error_cls):
     err = error_cls("boom", case_id="12345")

@@ -238,21 +238,33 @@ def test_warmup_search_reruns_after_reauth_resets_the_session():
     assert len(search_posts) == 2
 
 
-def test_public_access_error_stub_masquerades_as_parser_drift_if_it_ever_reaches_the_parser():
-    """Regression pin for the 10-07 retry root cause (10-FRICTION-LOG.md).
+def test_public_access_error_stub_classifies_as_session_unauthorized_not_parser_drift():
+    """Regression pin for the 10-07 retry root cause (10-FRICTION-LOG.md),
+    updated for Phase 11 D-07/D-08.
 
-    `classify_response` finds no signal at all in the stub -- neither
-    `BlockedError` nor `AuthExpiredError` -- which is exactly why it
-    previously fell through undetected all the way to the parser, where it
-    reads as `ParserDriftError` (no `PIr0`-id structural anchors), burning
-    the item with no retry budget (`src/queue/worker.py` D-09). The user's
-    scope for 10-07 explicitly declines to reclassify this error code; this
-    test exists so the shape of the failure is pinned and cannot silently
-    regress once the warm-up fix above is in place.
+    Before this fix, `classify_response` found no signal at all in the stub
+    -- neither `BlockedError` nor `AuthExpiredError` -- so it fell through
+    undetected all the way to the parser, where it read as
+    `ParserDriftError` (no `PIr0`-id structural anchors), burning the item
+    with no retry budget (`src/queue/worker.py` D-09). `classify_response`
+    now recognizes the stub's two markers together
+    (`_SESSION_UNAUTHORIZED_MARKERS`) and raises `SessionUnauthorizedError`
+    at the transport classification seam, before any parse -- the stub no
+    longer reaches the parser at all in the real `fetch_detail` path (see
+    `test_detail_fetch_on_public_access_stub_does_not_reauth` below for that
+    proof against the actual transport method).
+
+    The second half below is a narrower, purely hypothetical pin: IF
+    `parse_case_detail` were ever called directly on this HTML, bypassing
+    `classify_response` entirely, it would still raise `ParserDriftError`
+    -- the parser itself is byte-unchanged by this plan (D-08's
+    auditable-by-diff claim); only the transport-layer classification
+    changed.
     """
-    from src.sources.odyssey.errors import classify_response
+    from src.sources.odyssey.errors import SessionUnauthorizedError, classify_response
 
-    assert classify_response(PUBLIC_ACCESS_ERROR_HTML, None, case_id="12345") is None
+    with pytest.raises(SessionUnauthorizedError):
+        classify_response(PUBLIC_ACCESS_ERROR_HTML, None, case_id="12345")
 
     from src.sources.odyssey.parser import parse_case_detail
 
@@ -260,6 +272,53 @@ def test_public_access_error_stub_masquerades_as_parser_drift_if_it_ever_reaches
         parse_case_detail(
             PUBLIC_ACCESS_ERROR_HTML, {"case_id": "12345", "case_number": "26-1-P"}
         )
+
+
+def _handler_case_never_authorized(call_log):
+    """A session that searches successfully (warm-up satisfied) but whose
+    target CaseID never appeared in a rendered result -- every detail GET
+    still gets the stub, regardless of warm-up state. Mirrors D-02's
+    documented failure mode: a search happening is not sufficient, only a
+    search whose rendered results contain the target case authorizes it."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_log.append((request.method, str(request.url), request.content))
+        body = request.content.decode() if request.content else ""
+        if request.method == "GET" and str(request.url).startswith(SEARCH):
+            return httpx.Response(200, text=SESSION_LANDING_HTML, headers=_SESSION_COOKIES)
+        if request.method == "POST" and "NodeID" in body and "SearchBy" not in body:
+            return httpx.Response(200, text=NODE_SELECT_HTML)
+        if request.method == "POST" and "SearchBy" in body:
+            return httpx.Response(200, text=SEARCH_RESULTS_HTML)
+        if request.method == "GET" and "CaseDetail.aspx" in str(request.url):
+            return httpx.Response(200, text=PUBLIC_ACCESS_ERROR_HTML)
+        return httpx.Response(404, text="unexpected mock request")
+
+    return handler
+
+
+def test_detail_fetch_on_public_access_stub_does_not_reauth():
+    """D-08 proven against the real transport method, not just
+    `classify_response` in isolation: a detail fetch that receives the stub
+    body raises `SessionUnauthorizedError` out of `HttpxOdysseySource`, and
+    the re-auth retry does not fire -- the underlying request function is
+    invoked exactly once. Confirms T-11-14's DoS mitigation: an
+    unauthorized-case response cannot drive a re-auth/retry loop that burns
+    requests against a public county server.
+    """
+    from src.sources.odyssey.errors import SessionUnauthorizedError
+
+    calls: list = []
+    source = HttpxOdysseySource(
+        transport=httpx.MockTransport(_handler_case_never_authorized(calls))
+    )
+    source.set_warmup_range("06/01/2026", "06/30/2026")
+
+    with pytest.raises(SessionUnauthorizedError):
+        source.fetch_detail("999999")
+
+    detail_requests = [c for c in calls if c[0] == "GET" and "CaseDetail.aspx" in c[1]]
+    assert len(detail_requests) == 1
 
 
 def test_two_instances_have_two_distinct_clients_and_cookie_jars():
@@ -327,15 +386,23 @@ def test_disposable_fallback_date_does_not_authorize_an_arbitrary_case():
     """Pins the second-pass root cause: without `set_warmup_range`,
     `_ensure_warmed_up`'s fallback search (`WARMUP_SEARCH_DATE`, zero
     matching rows) does NOT authorize `_WARMUP_TARGET_CASE_ID` -- exactly
-    what the live reproduction against the real portal showed."""
+    what the live reproduction against the real portal showed.
+
+    Updated for Phase 11 D-07/D-08: the stub this unauthorized fetch gets
+    back now raises `SessionUnauthorizedError` out of `fetch_detail` rather
+    than being returned as ordinary HTML -- the transport layer classifies
+    it before the caller ever sees the body.
+    """
+    from src.sources.odyssey.errors import SessionUnauthorizedError
+
     calls: list = []
     source = HttpxOdysseySource(
         transport=httpx.MockTransport(
             _handler_authorizing_only_cases_actually_in_search_results(calls)
         )
     )
-    html = source.fetch_detail(_WARMUP_TARGET_CASE_ID)
-    assert html == PUBLIC_ACCESS_ERROR_HTML
+    with pytest.raises(SessionUnauthorizedError):
+        source.fetch_detail(_WARMUP_TARGET_CASE_ID)
 
 
 def test_set_warmup_range_authorizes_the_target_case_via_collect_all_pages():
