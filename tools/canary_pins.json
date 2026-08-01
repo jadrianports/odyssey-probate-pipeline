@@ -1,0 +1,18 @@
+{
+  "note": "The canary's single pinned-set source (D-02). The case_ids and warmup_date_range below are one fact, not two: CaseDetail.aspx authorizes only cases in a session's most-recently-rendered search result, so a pinned CaseID is only fetchable if the warm-up search that seeds the session also rendered it. warmup_date_range was derived read-only from the harvested cases.filing_date rows already in Postgres -- zero live requests, no re-harvest, no truncate. Content is structural only per Phase 10 D-20/D-21: CaseIDs, counts, dates and property names, never a party name, address, case caption, attorney name, or phone number.",
+  "derived_from": "Phase 10 harvest (Postgres cases + parties tables, cases=212 parties=479, filed entirely within 06/01/2026-06/30/2026), read-only SELECT via src/data/pool.py -- no system psql, zero live HTTP requests",
+  "derived_at": "2026-08-01T08:46:11Z",
+  "warmup_date_range": ["06/01/2026", "06/02/2026"],
+  "warmup_row_count": 13,
+  "case_ids": ["2876791", "2877184"],
+  "properties": {
+    "confidential_address": null,
+    "absent_address": "2876791",
+    "three_or_more_parties": "2876791",
+    "parsed_dod": "2876791",
+    "non_decedent_case_type": "2877184"
+  },
+  "known_gaps": [
+    "confidential_address: no party in the entire Phase 10 harvest (212 cases / 479 parties, all filed within 06/01/2026-06/30/2026) has is_confidential=true or address equal to the committed confidential literal -- verified by a read-only SELECT across the FULL harvest, not just the warm-up range, so no wider in-range date window could have surfaced one either. The corpus's one known confidential-address case (CaseID 2836386, recorded in tests/fixtures/benchmark_caseids.json) was captured by a live search outside this harvest's June 2026 date range and is out of scope for a read-only Phase-10-harvest derivation (D-02)."
+  ]
+}
