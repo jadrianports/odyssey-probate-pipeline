@@ -159,6 +159,73 @@ def test_finding_for_suspected_real_name_does_not_carry_the_value():
                 assert "TABITHA" not in value
 
 
+# --- Attorney-name scan surface (CR-01 fix) -------------------------------------------
+#
+# Regression coverage for the gap `scan_text_flags_real_shaped_corpus` above did not
+# actually prove: REAL_SHAPED_CORPUS plants both a real-shaped decedent name AND a
+# real-shaped attorney name in the same fixture, so a non-empty `findings` assertion
+# passes via `_scan_names` alone, whether or not the attorney name is ever
+# independently flagged. These isolate the attorney field -- a pooled (synthetic)
+# decedent name alongside a real-shaped attorney name -- so only `_scan_attorney_names`
+# can be the source of the finding.
+
+REAL_SHAPED_ATTORNEY_ONLY_CORPUS = NAME_CELL_TEMPLATE.format(
+    name="ASHWORTH, AUGUSTINE",  # pooled: must not itself trip _scan_names
+    # In fake_date_for's own synthetic output range (1990-2029): must not itself
+    # trip _scan_dates, so only the attorney field can be the finding's source.
+    gender_dod="Female DOD: 07/28/2001",
+    attorney="Bartholomew Q. Fitzgerald III\n  Retained\n936-555-0142(W)",
+    address="906 SILVERLEAF WAY, NEW CALDER, TX 77316",  # pooled street
+)
+
+
+def test_scan_text_flags_real_shaped_attorney_name_in_isolation():
+    """Proves the new attorney scan surface itself, not a coincidental hit from
+    `_scan_names`/`_scan_addresses` on an unrelated field in the same fixture."""
+    findings = scan_text(REAL_SHAPED_ATTORNEY_ONLY_CORPUS, source="<t>")
+    assert any(f.pattern == "attorney-name" for f in findings), (
+        "expected the isolated real-shaped attorney name to trip "
+        "_scan_attorney_names -- got no attorney-name finding"
+    )
+    # And confirm no OTHER surface is what tripped it -- name/address are both
+    # pooled in this fixture, so only attorney-name should ever fire here.
+    assert [f.pattern for f in findings] == ["attorney-name"]
+
+
+def test_scan_text_flags_real_shaped_attorney_name_does_not_carry_the_value():
+    findings = scan_text(REAL_SHAPED_ATTORNEY_ONLY_CORPUS, source="<t>")
+    attorney_findings = [f for f in findings if f.pattern == "attorney-name"]
+    assert attorney_findings
+    for finding in attorney_findings:
+        for value in vars(finding).values():
+            if isinstance(value, str):
+                assert "Bartholomew" not in value
+                assert "Fitzgerald" not in value
+
+
+def test_scan_text_does_not_flag_attorney_phone_extension_marker_after_a_pooled_name():
+    """A real, multi-node attorney cell's trailing '(W)'/'(H)' extension marker --
+    left deliberately untouched by anonymizer.py::_queue_attorney once the name
+    node has already been found -- must not be misread as a second, unpooled
+    'name' by the scanner mirroring that same heuristic."""
+    html = (
+        '<table><tr>'
+        '<th class="ssTableHeader" id="PIr01">Applicant</th>'
+        '<th class="ssTableHeader" id="PIr11">ASHWORTH, AUGUSTINE</th>'
+        '<td></td><td></td>'
+        '<td><b>KIERAN FAIRFAX</b><br/>  <i>Retained</i><br/>555-0108(W)</td>'
+        '</tr><tr><td>906 SILVERLEAF WAY, NEW CALDER, TX 77316</td></tr></table>'
+    )
+    findings = scan_text(html, source="<t>")
+    assert [f for f in findings if f.pattern == "attorney-name"] == []
+
+
+def test_scan_text_passes_synthetic_attorney_after_anonymization():
+    out = anonymize_html(REAL_SHAPED_ATTORNEY_ONLY_CORPUS)
+    findings = scan_text(out, source="<t>")
+    assert [f for f in findings if f.pattern == "attorney-name"] == []
+
+
 def test_scan_path_walks_html_files_and_is_deterministic(tmp_path: Path):
     (tmp_path / "a.html").write_text(REAL_SHAPED_CORPUS, encoding="utf-8")
     (tmp_path / "b.html").write_text(_synthetic_corpus(), encoding="utf-8")

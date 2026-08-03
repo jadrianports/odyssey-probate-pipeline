@@ -44,7 +44,7 @@ def test_three_party_case_metadata_and_field_values():
     assert case.case_type == "Probate - Dependent Administration"
 
     applicant, decedent, other = case.parties
-    assert applicant.attorney == "Al T. Attorney"
+    assert applicant.attorney == "Kieran Fairfax"
     assert applicant.attorney_phone == "936-555-0100"
     assert applicant.address == "1420 WHISPERING PINE LN, PORT ASHDOWN TX 77301"
 

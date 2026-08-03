@@ -67,6 +67,12 @@ _DATE_LABEL_RE = re.compile(r"(?:DOD|DOB):\s*(\d{2}/\d{2}/\d{4})")
 
 _AKA_SPLIT_RE = re.compile(r"\s+[Aa]lso\s+[Kk]nown\s+[Aa]s\b")
 
+# Attorney-cell text nodes that are pure boilerplate, never a name -- mirrors
+# anonymizer.py::_queue_attorney's own `_ATTORNEY_LABEL_ONLY` exactly, so this
+# scanner's "what counts as a name node" heuristic matches the redaction it is
+# independently re-checking.
+_ATTORNEY_LABEL_ONLY = frozenset({"Retained", "Attorney", "Attorneys"})
+
 # The case-caption heading ("Estate of: <decedent name>") -- a name-bearing surface
 # OUTSIDE the th.ssTableHeader[id^='PIr1'] role-header rows _scan_names below walks.
 # Measured (Plan 07's live capture): present, and unscrubbed before anonymizer.py's
@@ -158,6 +164,7 @@ def scan_text(text: str, source: str = "<text>") -> list[Finding]:
     findings: list[Finding] = []
     findings.extend(_scan_phones(text, source))
     findings.extend(_scan_names(text, source))
+    findings.extend(_scan_attorney_names(text, source))
     findings.extend(_scan_case_caption(text, source))
     findings.extend(_scan_search_result_style(text, source))
     findings.extend(_scan_addresses(text, source))
@@ -391,6 +398,65 @@ def _scan_names(text: str, source: str) -> list[Finding]:
                 span=(start, end),
             )
         )
+    return findings
+
+
+def _scan_attorney_names(text: str, source: str) -> list[Finding]:
+    """Mirror anonymizer.py::_queue_attorney's own selection heuristic: for
+    every PIr0-role-header row whose sibling cells look attorney-shaped
+    (a phone number, or "Retained"/"Attorney" boilerplate), check the first
+    non-boilerplate, non-phone-only, non-DOD/DOB text node against the
+    synthetic-name allowlist -- the independent check `_queue_attorney`'s own
+    redaction currently has no counterpart for.
+
+    Tracks a `named` flag exactly like `_queue_attorney` does: only the FIRST
+    eligible node in a matched cell is ever treated as the attorney's name.
+    Without this, a later node's phone-stripped remainder (e.g. the bare
+    `"(W)"`/`"(H)"` extension marker `_queue_attorney` deliberately leaves
+    untouched once a name has already been found) would be misread as a
+    second, unpooled "name" and produce a false positive on every real
+    multi-node attorney cell.
+    """
+    findings = []
+    soup = BeautifulSoup(text, "lxml")
+    pool_words = _name_pool_words()
+    for role_header in soup.select("th.ssTableHeader[id^='PIr0']"):
+        parent_row = role_header.find_parent("tr")
+        if parent_row is None:
+            continue
+        for cell in parent_row.find_all("td"):
+            cell_text = cell.get_text()
+            stripped_cell = cell_text.strip()
+            if not (
+                _PHONE_CANDIDATE_RE.search(stripped_cell)
+                or "Retained" in stripped_cell
+                or "Attorney" in stripped_cell
+            ):
+                continue
+            named = False
+            for node in cell.find_all(string=True):
+                node_stripped = str(node).strip()
+                if not node_stripped:
+                    continue
+                remainder = _PHONE_CANDIDATE_RE.sub("", node_stripped).strip()
+                if not remainder or remainder in _ATTORNEY_LABEL_ONLY:
+                    continue
+                if _DATE_LABEL_RE.search(node_stripped):
+                    continue
+                if named:
+                    continue
+                named = True
+                if _name_is_synthetic(remainder, pool_words):
+                    continue
+                start, end = _locate_span(text, node_stripped)
+                findings.append(
+                    Finding(
+                        file=source,
+                        line=_line_number(text, start),
+                        pattern="attorney-name",
+                        span=(start, end),
+                    )
+                )
     return findings
 
 
