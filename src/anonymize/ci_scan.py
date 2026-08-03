@@ -21,10 +21,20 @@ known-real-shaped corpus (must fail) and the anonymizer's own synthetic output (
 pass) -- see tests/test_pii_scan.py. A scan tuned only against real data risks
 false-positive CI failures on the anonymizer's own pool that eventually get suppressed,
 quietly defeating the point.
+
+**Five scanned surfaces, one shared predicate.** `_scan_names`/`_scan_case_caption`/
+`_scan_search_result_style`/`_scan_addresses` anchor on HTML markup -- a `<th>` id, a
+caption regex, a search-results table, a role-header sibling row. `_scan_csv` (D-09)
+anchors on a CSV header COLUMN instead, parsed from the text's own first line, because
+a committed CRM CSV carries no `<th>` at all for the HTML-anchored checks to key off
+of. Same positive-allowlist question either way (`_name_is_synthetic`/
+`_address_is_synthetic`): is every component of this value a known synthetic pool
+entry? Only the structural anchor differs.
 """
 
 from __future__ import annotations
 
+import csv
 import re
 import sys
 from dataclasses import dataclass
@@ -33,7 +43,16 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 from src.anonymize import pools
+from src.export.csv_writer import HEADERS
 
+# Kept as this module's own separate literal rather than importing the promoted
+# public `CONFIDENTIAL_MARKER` from `src.anonymize.anonymizer` -- this scanner is
+# the second, independent layer of the two-layer PII defence (anonymizer.py is
+# layer 1, the row/HTML substitution; this module is layer 2, the post-write
+# scan). Coupling the scanner's copy to the anonymizer's would let a single edit
+# silently move both layers at once, which is exactly the failure mode having two
+# independent layers exists to prevent (mirrors the comment already recorded next
+# to `CONFIDENTIAL_MARKER` in anonymizer.py).
 _CONFIDENTIAL_MARKER = "** Confidential Address **"
 
 # Matches a 10-digit (area-code) or 7-digit (local) phone shape -- the legacy attorney-
@@ -130,6 +149,7 @@ def scan_text(text: str, source: str = "<text>") -> list[Finding]:
     findings.extend(_scan_search_result_style(text, source))
     findings.extend(_scan_addresses(text, source))
     findings.extend(_scan_dates(text, source))
+    findings.extend(_scan_csv(text, source))
     return findings
 
 
@@ -140,7 +160,11 @@ def scan_text(text: str, source: str = "<text>") -> list[Finding]:
 # is covered too. Before this widening, pointing scan_path at benchmarks/
 # silently scanned zero files and exited 0 -- a clean scan that never actually
 # read anything.
-SCANNED_GLOBS: tuple[str, ...] = ("*.html", "*.json", "*.md", "*.txt")
+#
+# `*.csv` (D-09, this plan) covers the committed anonymized-harvest CSV
+# (EVID-03) -- see `_scan_csv` below for why the HTML-anchored checks above
+# cannot see a CSV's content at all.
+SCANNED_GLOBS: tuple[str, ...] = ("*.html", "*.json", "*.md", "*.txt", "*.csv")
 
 
 class ScanDecodeError(ValueError):
@@ -484,6 +508,122 @@ def _scan_addresses(text: str, source: str) -> list[Finding]:
                 )
             )
             break
+    return findings
+
+
+# The CSV check's structural anchor (D-09): HEADERS column names, replacing the
+# `<th>` selector the HTML scanners above use. Two explicit groups, named by their
+# exact HEADERS string, so the scanned surface is inspectable here rather than
+# buried inside `_scan_csv`'s body -- both decedent name columns, both relation
+# name columns, and every property/mailing/relation STREET column. State and ZIP
+# columns are deliberately excluded from the address group: `_address_is_synthetic`
+# tests for a known pool STREET name and would false-positive on a bare state code
+# or ZIP, which carries no street-name substring to match against.
+_CSV_NAME_COLUMNS: tuple[str, ...] = (
+    "First Name",
+    "Last Name",
+    "Relation 1 First Name",
+    "Relation 1 Last Name",
+)
+_CSV_ADDRESS_COLUMNS: tuple[str, ...] = (
+    "Property Street",
+    "Mailing Street",
+    "Relation 1 Mailing Street",
+)
+
+
+def _csv_header_column_map(first_line: str) -> dict[str, int] | None:
+    """Return a `{column_name: index}` map if `first_line` is an exact match or a
+    permutation of `HEADERS`; otherwise `None`.
+
+    This is the content-sniff (RESEARCH.md Pitfall 2) that gates `_scan_csv` on the
+    text's own shape rather than on file extension -- `scan_text` stays the single,
+    unconditional dispatch point for every scanner, exactly like every other
+    function it calls. A markdown or JSON file whose body happens to contain a
+    comma-separated line resembling a CRM header is never misflagged, because only
+    the text's FIRST line is ever sniffed here.
+    """
+    try:
+        row = next(csv.reader([first_line]))
+    except StopIteration:
+        return None
+    if sorted(row) != sorted(HEADERS):
+        return None
+    return {name: index for index, name in enumerate(row)}
+
+
+def _scan_csv(text: str, source: str) -> list[Finding]:
+    """Column-anchored CSV check (D-09).
+
+    `_scan_names`/`_scan_addresses` above select on `th.ssTableHeader[...]` ids
+    that simply do not exist in CSV text, so they walk a committed CRM CSV and
+    return zero findings regardless of content -- a green scan that structurally
+    cannot fail. This function gives the scanner a genuine failure mode on that
+    artifact type: once the text's first line is confirmed (via
+    `_csv_header_column_map`) to be HEADERS or a permutation of it, every
+    remaining line is parsed as a CSV row and each name/address cell is asked the
+    module's one allowlist question (`_name_is_synthetic`/`_address_is_synthetic`)
+    -- never whether it matches a list of known real values.
+    """
+    findings: list[Finding] = []
+    lines = text.splitlines()
+    if not lines:
+        return findings
+
+    column_map = _csv_header_column_map(lines[0])
+    if column_map is None:
+        return findings
+
+    pool_words = _name_pool_words()
+    name_indexes = [
+        column_map[name] for name in _CSV_NAME_COLUMNS if name in column_map
+    ]
+    address_indexes = [
+        column_map[name] for name in _CSV_ADDRESS_COLUMNS if name in column_map
+    ]
+
+    for line_no, line in enumerate(lines[1:], start=2):
+        if not line.strip():
+            continue
+        try:
+            row = next(csv.reader([line]))
+        except StopIteration:
+            continue
+
+        for index in name_indexes:
+            if index >= len(row):
+                continue
+            value = row[index].strip()
+            if not value or _name_is_synthetic(value, pool_words):
+                continue
+            start, end = _locate_span(text, value)
+            findings.append(
+                Finding(
+                    file=source,
+                    line=line_no,
+                    pattern="csv-name",
+                    span=(start, end),
+                )
+            )
+
+        for index in address_indexes:
+            if index >= len(row):
+                continue
+            value = row[index].strip()
+            if not value or _CONFIDENTIAL_MARKER in value:
+                continue
+            if _address_is_synthetic(value):
+                continue
+            start, end = _locate_span(text, value)
+            findings.append(
+                Finding(
+                    file=source,
+                    line=line_no,
+                    pattern="csv-address",
+                    span=(start, end),
+                )
+            )
+
     return findings
 
 
