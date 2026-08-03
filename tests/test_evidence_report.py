@@ -24,6 +24,7 @@ from src.bench.evidence import (
     JobBreakdown,
     Ratio,
     _fmt_measured,
+    _total_duration_seconds,
     build_evidence_artifact_dict,
     build_evidence_result,
     render_markdown,
@@ -197,6 +198,34 @@ def test_single_job_selection_still_renders_the_breakdown_table():
     assert "## Per-Job Breakdown" in markdown
     assert "| 1 | 06/01/2026-06/02/2026 | 13 |" in markdown
     assert "**Total**" in markdown
+
+
+# ---------------------------------------------------------------------------
+# CR-02 regression: an empty `job_breakdowns` (an operator `--job-ids`
+# selection that matched zero `job_runs` rows) must render as `NotMeasured`,
+# never fall through `sum(())` to a literal `0`/`"0s"`.
+# ---------------------------------------------------------------------------
+
+
+def test_empty_job_breakdowns_total_duration_is_not_measured_not_zero():
+    total = _total_duration_seconds(())
+    assert isinstance(total, NotMeasured)
+    text = _fmt_measured(total, unit="s")
+    assert text != "0s"
+    assert text not in ("0", "0.0", "0.0000", "")
+
+
+def test_empty_job_breakdowns_headline_and_json_never_render_zero_duration():
+    result = _make_result(job_breakdowns=(), recorded_completeness={})
+
+    markdown = render_markdown(result, csv_preview_path=None, friction_log_text="none")
+    headline = markdown.split("## Headline Figures", 1)[1].split("## Field Completeness", 1)[0]
+    assert "Wall-clock duration" in headline
+    assert "0s" not in headline
+
+    artifact = build_evidence_artifact_dict(result, csv_preview_path=None)
+    assert artifact["total_duration_seconds"] != 0
+    assert artifact["total_duration_seconds"]["measured"] is False
 
 
 def test_csv_preview_absent_renders_explicit_marker_never_a_missing_section():

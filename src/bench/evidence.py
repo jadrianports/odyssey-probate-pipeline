@@ -766,7 +766,19 @@ def _total_duration_seconds(job_breakdowns: tuple["JobBreakdown", ...]) -> Measu
     """Sum of every selected job's own `duration_seconds` -- the report's
     wall-clock headline figure. A job whose `job_runs.duration_seconds` is
     NULL makes the total `NotMeasured`, naming which job(s) lack it, rather
-    than silently treating a missing duration as zero seconds."""
+    than silently treating a missing duration as zero seconds.
+
+    An EMPTY `job_breakdowns` (the operator-supplied `--job-ids` selection
+    matched zero `job_runs` rows) is its own `NotMeasured` case -- checked
+    FIRST, before the missing-duration check, because `sum(())` over an empty
+    tuple is a plain `0`, not a `NotMeasured`, and would otherwise silently
+    violate this module's own "never a literal 0" rule (see `_fmt_measured`'s
+    docstring) for the one figure not already routed through `Ratio`/
+    `NotMeasured`."""
+    if not job_breakdowns:
+        return NotMeasured(
+            "nothing to measure: no job_runs rows matched the selected job IDs"
+        )
     missing = [jb.job_id for jb in job_breakdowns if jb.duration_seconds is None]
     if missing:
         return NotMeasured(
