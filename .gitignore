@@ -6,6 +6,11 @@ database/
 exports/
 *.csv
 !tests/fixtures/**/*.csv
+# Suffix-scoped, not a directory-wide exception (D-11): only a file whose own
+# name declares it anonymized escapes the blanket *.csv ignore, so a raw
+# export accidentally dropped into benchmarks/ under time pressure stays
+# ignored by default -- the failure mode defaults to safe.
+!benchmarks/*-anonymized.csv
 
 # --- Secrets ---
 .env
