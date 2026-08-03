@@ -20,6 +20,7 @@ interpolated into SQL text (T-02-01).
 from __future__ import annotations
 
 import csv
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -183,7 +184,10 @@ def _build_row(row: tuple, date_pulled: str) -> list[str]:
 
 
 def build_rows(
-    pool: ConnectionPool, date_pulled: str, filters: dict | None = None
+    pool: ConnectionPool,
+    date_pulled: str,
+    filters: dict | None = None,
+    row_transform: Callable[[tuple], tuple] | None = None,
 ) -> list[list[str]]:
     """Return every CSV row (no header) for the current `crm_export` contents.
 
@@ -193,8 +197,21 @@ def build_rows(
     `filters` is optional and defaults to `None` -- every existing call site
     (including the DATA-08 golden test's call path) is unaffected, and
     `_build_row`'s per-row formatting is never touched by a filter (D-13).
+
+    `row_transform` is likewise optional and defaults to `None` (identity):
+    when given, it is applied to each raw 15-field tuple `_fetch_rows`
+    returns, immediately after the fetch and before `_build_row` unpacks it.
+    This is the single seam an anonymized export runs through (D-08) so that
+    artifact is genuine output of this exact byte-parity-locked path rather
+    than a parallel reimplementation -- `build_rows(pool, date_pulled)` with
+    no `row_transform` remains byte-identical to before this parameter
+    existed, exactly mirroring `filters`' own zero-impact-on-the-golden-path
+    guarantee above.
     """
-    return [_build_row(row, date_pulled) for row in _fetch_rows(pool, filters)]
+    rows = _fetch_rows(pool, filters)
+    if row_transform is not None:
+        rows = [row_transform(row) for row in rows]
+    return [_build_row(row, date_pulled) for row in rows]
 
 
 def export_crm_csv(

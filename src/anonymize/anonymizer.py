@@ -48,7 +48,16 @@ _PHONE_RE = re.compile(r"\d{3}[-.]?\d{3}[-.]?\d{4}")
 # (montgomery_probate_odyssey_mctx_org.py:638, :748).
 _DATE_LABEL_RE = re.compile(r"(?:DOD|DOB):\s*(\d{2}/\d{2}/\d{4})")
 
-_CONFIDENTIAL_MARKER = "** Confidential Address **"
+# Public (D-08's row-transform seam consumes this by identity rather than
+# typing a third copy of the literal). Deliberately NOT imported by
+# `src/anonymize/ci_scan.py`, which keeps its own separate copy of this same
+# literal on purpose: the scanner is the second, independent layer of the
+# two-layer PII defence (this module is layer 1, the row/HTML substitution;
+# `ci_scan.py` is layer 2, the post-write scan). Coupling the scanner's copy
+# to this one would let a single edit silently move both layers at once,
+# which is exactly the failure mode having two independent layers exists to
+# prevent.
+CONFIDENTIAL_MARKER = "** Confidential Address **"
 
 
 def anonymize_html(html: str) -> str:
@@ -212,9 +221,22 @@ def _pick_surname_matching_shape(real_surname: str) -> str:
     return pools.pick(candidates, real_surname)
 
 
-def _fake_address_for(real_address: str) -> str:
+def fake_address_for(real_address: str) -> str:
     """Deterministic synthetic street address, same rough shape as the legacy
-    single-line comma-joined address string."""
+    single-line comma-joined address string -- the public sibling of
+    `fake_name_for`/`fake_date_for` (D-08).
+
+    Same determinism property as its two siblings: SALT-seeded SHA-256 via
+    `pools.pick`, stable across every process and every run, so the same
+    real address maps to the same synthetic address in the committed HTML
+    fixtures and in any CSV row built from the same value. Returns the
+    empty string for an empty or whitespace-only `real_address`, matching
+    `fake_name_for`/`fake_date_for`/`pools.pick`'s own "empty input -> empty
+    output" convention -- an absent address is real data (D-16's
+    three-valued model), not something to synthesize a fake value for.
+    """
+    if not real_address or not real_address.strip():
+        return ""
     street = pools.pick(pools.STREETS, real_address)
     city = pools.pick(pools.CITIES, real_address + "|city")
     state = pools.pick(pools.STATES, real_address + "|state")
@@ -278,13 +300,13 @@ def _queue_address(tag, replacements: list[tuple[str, str]]) -> None:
     """
     for node in tag.find_all(string=True):
         stripped = str(node).strip()
-        if not stripped or _CONFIDENTIAL_MARKER in stripped:
+        if not stripped or CONFIDENTIAL_MARKER in stripped:
             # Empty/whitespace-only: a true absence is real data (D-16), leave
             # untouched. Confidential marker: a court redaction, not PII -- the
             # parser's confidential branch must still fire against the
             # anonymized fixture.
             continue
-        replacements.append((stripped, _fake_address_for(stripped)))
+        replacements.append((stripped, fake_address_for(stripped)))
 
 
 def _queue_dates(text: str, replacements: list[tuple[str, str]]) -> None:
