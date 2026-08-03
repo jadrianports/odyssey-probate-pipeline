@@ -356,3 +356,60 @@ def test_shape_preservation():
 
     no_comma_html = anonymize_html(NAME_CELL_TEMPLATE.format(name="MARY SMITH", address=""))
     assert "," not in _name_cell(no_comma_html)
+
+
+# --- WR-03: address-row structural assumption, positively verified -----------------
+
+
+def test_address_row_structural_assumption_holds_across_every_committed_fixture():
+    """WR-03 (12-REVIEW.md): `_queue_address` (this module) and
+    `ci_scan.py::_scan_addresses` both assume a party's address lives
+    entirely in the FIRST non-empty `<td>` of the single `<tr>` immediately
+    following its `PIr0` role-header row. The review flagged this as an
+    unverified structural assumption shared by both layers -- if it is ever
+    wrong for some page shape, both layers fail together silently rather
+    than the scanner catching what the anonymizer missed.
+
+    This positively verifies the assumption against every currently
+    committed HTML fixture (real captures under tests/fixtures/happy_path/,
+    plus every synthetic/scenario fixture) rather than relying on the
+    implicit "the scan just happens to pass" coverage of
+    `test_scan_path_over_committed_fixture_tree_yields_no_findings` -- this
+    test proves the STRUCTURAL assumption explicitly, so a newly captured
+    page shape that breaks it fails HERE with a clear message, not as an
+    unrelated PII-scan false-negative days or months later.
+
+    If this test ever fails: do not weaken it. Per WR-03's own Fix
+    guidance, extend both `_queue_address` and
+    `ci_scan.py::_scan_addresses` to walk every sibling row until a
+    non-address-shaped row is reached, and every cell in each such row,
+    rather than stopping at the first hit.
+    """
+    from bs4 import BeautifulSoup
+
+    fixtures = sorted((REPO_ROOT / "tests" / "fixtures").rglob("*.html"))
+    assert fixtures, "expected at least one committed HTML fixture to check"
+
+    violations = []
+    for fixture_path in fixtures:
+        soup = BeautifulSoup(fixture_path.read_text(encoding="utf-8"), "lxml")
+        for role_header in soup.select("th.ssTableHeader[id^='PIr0']"):
+            parent_row = role_header.find_parent("tr")
+            if parent_row is None:
+                continue
+            next_row = parent_row.find_next_sibling("tr")
+            if next_row is None:
+                continue
+            non_empty_cells = [
+                cell for cell in next_row.find_all("td") if cell.get_text().strip()
+            ]
+            if len(non_empty_cells) > 1:
+                violations.append(
+                    f"{fixture_path.relative_to(REPO_ROOT)}#{role_header.get('id')}: "
+                    f"{len(non_empty_cells)} non-empty cells in the address row"
+                )
+
+    assert violations == [], (
+        "the single-row/first-non-empty-cell address assumption no longer holds "
+        "for: " + "; ".join(violations)
+    )
