@@ -31,6 +31,12 @@ jobs:
   # never mask the leak. This scanner (src/anonymize/ci_scan.py) has already produced
   # one genuine false negative that was found and closed in a prior phase (the
   # search-results-page "Estate of:" caption surface), so its gate must be hard.
+  # D-05: this step only ever scanned tests/fixtures/ until Phase 12 -- benchmarks/
+  # sat completely unscanned across Phase 10 and Phase 11 even though *.md/*.json
+  # were already in SCANNED_GLOBS, because widening the glob alone never widened
+  # this argument list. tests/test_ci_pii_scan_coverage.py now pins the argument
+  # list structurally, so the next committed-artifact directory cannot be added
+  # without this step following it.
   pii-scan:
     runs-on: ubuntu-latest
     steps:
@@ -41,7 +47,7 @@ jobs:
           cache: "pip"
           cache-dependency-path: pyproject.toml
       - run: pip install -e .
-      - run: python -m src.anonymize.ci_scan tests/fixtures/
+      - run: python -m src.anonymize.ci_scan tests/fixtures/ benchmarks/
 
   # D-16/D-17: real Postgres and Redis service containers, mirroring
   # docker-compose.yml's image pins, so the ~27 infrastructure-marked test files
