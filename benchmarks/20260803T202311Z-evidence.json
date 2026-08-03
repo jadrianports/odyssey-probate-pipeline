@@ -1,0 +1,129 @@
+{
+  "leg": "evidence",
+  "run_date": "20260803T202311Z",
+  "job_ids": [
+    1,
+    2
+  ],
+  "harvest_commit": "b9c62fd0e772d9d407d60e2b674a31d4aa256a26",
+  "report_commit": "9ede8ddab42d97d19790d42d88f8e28d719acc6c",
+  "csv_preview_path": "benchmarks\\20260803T201139Z-anonymized.csv",
+  "job_breakdowns": [
+    {
+      "job_id": 1,
+      "date_from": "06/01/2026",
+      "date_to": "06/15/2026",
+      "engine": "httpx",
+      "started_at": "2026-07-27 23:01:19.139923+00:00",
+      "finished_at": "2026-07-27 23:02:24.576222+00:00",
+      "duration_seconds": 65.436,
+      "done": 108,
+      "failed": 0,
+      "retried": 0,
+      "requeued": 0
+    },
+    {
+      "job_id": 2,
+      "date_from": "06/16/2026",
+      "date_to": "06/30/2026",
+      "engine": "httpx",
+      "started_at": "2026-07-27 23:05:06.261427+00:00",
+      "finished_at": "2026-07-27 23:06:08.517234+00:00",
+      "duration_seconds": 62.256,
+      "done": 104,
+      "failed": 0,
+      "retried": 0,
+      "requeued": 0
+    }
+  ],
+  "total_duration_seconds": 127.69200000000001,
+  "probate_count": 147,
+  "total_cases": 212,
+  "enrichment_hit_rate": {
+    "measured": true,
+    "numerator": 61,
+    "denominator": 100,
+    "quotient": 0.61
+  },
+  "completeness_cases": 212,
+  "completeness_ratios": {
+    "case_number": {
+      "measured": true,
+      "numerator": 212,
+      "denominator": 212,
+      "quotient": 1.0
+    },
+    "filing_date": {
+      "measured": true,
+      "numerator": 212,
+      "denominator": 212,
+      "quotient": 1.0
+    },
+    "name": {
+      "measured": true,
+      "numerator": 212,
+      "denominator": 212,
+      "quotient": 1.0
+    },
+    "role": {
+      "measured": true,
+      "numerator": 212,
+      "denominator": 212,
+      "quotient": 1.0
+    },
+    "address": {
+      "measured": true,
+      "numerator": 208,
+      "denominator": 212,
+      "quotient": 0.9811320754716981
+    }
+  },
+  "recorded_completeness": {
+    "1": {
+      "completeness_cases": null,
+      "case_number": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      },
+      "filing_date": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      },
+      "name": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      },
+      "role": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      },
+      "address": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      }
+    },
+    "2": {
+      "completeness_cases": null,
+      "case_number": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      },
+      "filing_date": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      },
+      "name": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      },
+      "role": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      },
+      "address": {
+        "measured": false,
+        "reason": "never measured: the recorded job_runs completeness column is NULL (pre-migration-0009, or the job has not yet finalized)"
+      }
+    }
+  }
+}

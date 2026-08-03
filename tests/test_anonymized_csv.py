@@ -14,6 +14,10 @@ and no real person's data appears in this file.
 
 from __future__ import annotations
 
+import csv
+import json
+from pathlib import Path
+
 import pytest
 
 from src.anonymize import pools
@@ -384,3 +388,118 @@ def test_export_negative_evidence_real_name_and_address_absent_from_written_byte
     expected_last_cell = harden_cell(proper_case(expected_last, "last_name") or "")
     assert expected_first_cell in written_text
     assert expected_last_cell in written_text
+
+
+# --- D-12 cross-check: the two committed evidence artifacts witness each other ---
+#
+# D-12: "One test cross-checks the two committed artifacts against each
+# other: the CSV's header row byte-matches tests/fixtures/golden/
+# crm_export_golden.csv's, and the CSV's data-row count equals the case
+# count recorded in the committed report JSON." Neither half is redundant
+# with anything above -- Task 1's tests prove the row_transform machinery in
+# isolation; these prove the two REAL committed files (benchmarks/*-anonymized.csv
+# and benchmarks/*-evidence.json) still agree with each other and with the
+# byte-parity-locked golden header, so an edit to either file in isolation
+# fails CI rather than silently drifting out of sync.
+
+_BENCHMARKS_DIR = Path(__file__).parent.parent / "benchmarks"
+_GOLDEN_CSV_PATH = Path(__file__).parent / "fixtures" / "golden" / "crm_export_golden.csv"
+
+
+def _newest_evidence_json_path() -> Path:
+    """The newest benchmarks/*-evidence.json by sorted filename -- mirrors
+    tools/evidence_report.py::resolve_csv_preview_path's identical
+    sorted-glob "most recent run" convention for the CSV side, and
+    src/bench/report.py's own accumulate-not-overwrite filename discipline.
+    """
+    candidates = sorted(_BENCHMARKS_DIR.glob("*-evidence.json"))
+    assert candidates, (
+        "no benchmarks/*-evidence.json found -- the evidence report must be "
+        "generated and committed (12-06) before this D-12 cross-check can run"
+    )
+    return candidates[-1]
+
+
+def _load_evidence_json() -> dict:
+    return json.loads(_newest_evidence_json_path().read_text(encoding="utf-8"))
+
+
+def _resolve_csv_preview_path_from_json(evidence: dict) -> Path:
+    """D-07/D-12: the CSV path this test reads comes from the report JSON's
+    OWN recorded `csv_preview_path` field -- never a second glob -- so the
+    two committed artifacts are bound by the report's own claim about which
+    CSV it previewed. A missing field or a dangling path fails loudly rather
+    than silently skipping the cross-check."""
+    raw = evidence.get("csv_preview_path")
+    assert raw, (
+        "the committed evidence JSON has no 'csv_preview_path' field -- D-07/D-12 "
+        "require the report to record which CSV it previewed"
+    )
+    csv_path = Path(raw)
+    if not csv_path.is_absolute():
+        csv_path = Path(__file__).parent.parent / csv_path
+    assert csv_path.exists(), (
+        f"the CSV path recorded in the evidence JSON does not exist on disk: {csv_path}"
+    )
+    return csv_path
+
+
+def test_evidence_json_records_a_csv_preview_path_that_resolves_to_a_real_file():
+    """D-07/D-12: the report JSON must name the CSV it previewed, and that
+    path must resolve to a real file on disk."""
+    evidence = _load_evidence_json()
+    csv_path = _resolve_csv_preview_path_from_json(evidence)
+    assert csv_path.is_file()
+
+
+def test_committed_csv_header_byte_matches_golden_header():
+    """D-12: the committed anonymized CSV's header row must byte-match
+    tests/fixtures/golden/crm_export_golden.csv's header row -- the same
+    byte-parity-locked column contract DATA-08 already enforces on the real
+    export path, cross-checked here against this committed artifact too."""
+    evidence = _load_evidence_json()
+    csv_path = _resolve_csv_preview_path_from_json(evidence)
+
+    with open(csv_path, "rb") as f:
+        csv_first_line = f.readline().rstrip(b"\r\n")
+    with open(_GOLDEN_CSV_PATH, "rb") as f:
+        golden_first_line = f.readline().rstrip(b"\r\n")
+
+    assert csv_first_line == golden_first_line
+
+
+def test_committed_csv_data_row_count_equals_report_json_case_count():
+    """D-12: the committed CSV's data-row count -- parsed with csv.reader so
+    an embedded newline inside a quoted cell cannot miscount -- must equal
+    the case count the report JSON itself recorded. This is the artifact
+    cross-check D-12 exists for: evidence and report become each other's
+    witness, so neither can be edited in isolation without this test
+    noticing (proven by break-and-revert in 12-06-SUMMARY.md)."""
+    evidence = _load_evidence_json()
+    csv_path = _resolve_csv_preview_path_from_json(evidence)
+
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    data_row_count = len(rows) - 1  # every row minus the header row
+
+    total_cases = evidence.get("total_cases")
+    assert total_cases is not None, "the evidence JSON has no 'total_cases' field"
+    assert data_row_count == total_cases
+
+
+def test_committed_anonymized_csv_is_pure_ascii():
+    """The cp1252 Windows-console constraint (12-CONTEXT.md): every byte of
+    the committed anonymized CSV must be plain ASCII, so it reads
+    identically on a cp1252 console."""
+    evidence = _load_evidence_json()
+    csv_path = _resolve_csv_preview_path_from_json(evidence)
+    csv_path.read_bytes().decode("ascii")
+
+
+def test_committed_evidence_markdown_is_pure_ascii():
+    """The cp1252 Windows-console constraint (12-CONTEXT.md): every byte of
+    the committed evidence report markdown must be plain ASCII."""
+    json_path = _newest_evidence_json_path()
+    md_path = json_path.with_suffix(".md")
+    assert md_path.exists(), f"expected a sibling .md file next to {json_path}, found none"
+    md_path.read_bytes().decode("ascii")
