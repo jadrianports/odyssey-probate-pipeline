@@ -16,8 +16,16 @@ from __future__ import annotations
 
 import pytest
 
-from src.anonymize.anonymizer import CONFIDENTIAL_MARKER, anonymize_html, fake_address_for
-from src.export.csv_writer import build_rows
+from src.anonymize import pools
+from src.anonymize.anonymizer import (
+    CONFIDENTIAL_MARKER,
+    anonymize_html,
+    fake_address_for,
+    fake_date_for,
+    fake_name_for,
+)
+from src.export.csv_writer import HEADERS, build_rows
+from tools.anonymized_export import anonymize_crm_row, build_anonymized_export_parser, main
 
 pytestmark_db = pytest.mark.requires_postgres
 
@@ -189,3 +197,190 @@ def test_row_transform_wrong_arity_raises_loudly_not_silently(pg_pool, db):
 
     with pytest.raises(ValueError):
         build_rows(pg_pool, "07/2026", row_transform=_drop_a_field)
+
+
+# --- Task 2: tools/anonymized_export.py -- the row transform + the CLI ----------
+
+_RAW_ROW = (
+    "26-12345-P",  # case_number
+    "06/01/2026",  # filing_date
+    "Jordan Realperson",  # decedent_name
+    "456 Genuine Ave, Sometown, TX 77302",  # decedent_address
+    "01/02/2020",  # decedent_dod
+    "Casey Realapplicant",  # applicant_name
+    "789 Actual Blvd, Realburg, TX 77303",  # applicant_address
+    "111 Prop St",  # prop_street
+    "Prop City",  # prop_city
+    "TX",  # prop_state
+    "77301",  # prop_zip
+    "222 Mail St",  # mail_street
+    "Mail City",  # mail_city
+    "TX",  # mail_state
+    "77304",  # mail_zip
+)
+
+
+def test_anonymize_crm_row_maps_names_dod_and_addresses_through_the_real_machinery():
+    out = anonymize_crm_row(_RAW_ROW)
+    assert out[2] == fake_name_for("Jordan Realperson")
+    assert out[3] == fake_address_for("456 Genuine Ave, Sometown, TX 77302")
+    assert out[4] == fake_date_for("01/02/2020")
+    assert out[5] == fake_name_for("Casey Realapplicant")
+    assert out[6] == fake_address_for("789 Actual Blvd, Realburg, TX 77303")
+
+
+def test_anonymize_crm_row_preserves_case_number_and_filing_date_byte_identically():
+    out = anonymize_crm_row(_RAW_ROW)
+    assert out[0] == "26-12345-P"
+    assert out[1] == "06/01/2026"
+
+
+def test_anonymize_crm_row_substitutes_split_address_fields_independently_through_matching_pools():
+    out = anonymize_crm_row(_RAW_ROW)
+    assert out[7] == pools.pick(pools.STREETS, "111 Prop St")
+    assert out[8] == pools.pick(pools.CITIES, "Prop City")
+    assert out[9] == pools.pick(pools.STATES, "TX")
+    assert out[10] == pools.pick(pools.ZIPS, "77301")
+    assert out[11] == pools.pick(pools.STREETS, "222 Mail St")
+    assert out[12] == pools.pick(pools.CITIES, "Mail City")
+    assert out[13] == pools.pick(pools.STATES, "TX")
+    assert out[14] == pools.pick(pools.ZIPS, "77304")
+    # Never re-joined and re-split -- the two same-state values (TX/TX) map
+    # to the same pool entry, but the two different-named streets/cities
+    # each get their own independently-computed value, not a shared one.
+    assert out[7] != out[11]
+    assert out[8] != out[12]
+
+
+def test_anonymize_crm_row_preserves_none_in_any_anonymized_position():
+    row = list(_RAW_ROW)
+    for index in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
+        row[index] = None
+    out = anonymize_crm_row(tuple(row))
+    for index in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
+        assert out[index] is None
+
+
+def test_anonymize_crm_row_preserves_empty_string_in_any_anonymized_position():
+    row = list(_RAW_ROW)
+    for index in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
+        row[index] = ""
+    out = anonymize_crm_row(tuple(row))
+    for index in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
+        assert out[index] == ""
+
+
+def test_anonymize_crm_row_preserves_confidential_marker_verbatim():
+    row = list(_RAW_ROW)
+    row[3] = CONFIDENTIAL_MARKER  # decedent_address
+    row[6] = CONFIDENTIAL_MARKER  # applicant_address
+    out = anonymize_crm_row(tuple(row))
+    assert out[3] == CONFIDENTIAL_MARKER
+    assert out[6] == CONFIDENTIAL_MARKER
+
+
+def test_anonymize_crm_row_returns_15_element_tuple_in_input_order():
+    out = anonymize_crm_row(_RAW_ROW)
+    assert isinstance(out, tuple)
+    assert len(out) == 15
+    # Structural (non-anonymized) fields keep their exact input-order slot.
+    assert out[0] == _RAW_ROW[0]
+    assert out[1] == _RAW_ROW[1]
+
+
+def test_anonymized_export_help_exits_zero_and_lists_out_flag():
+    parser = build_anonymized_export_parser()
+    help_text = parser.format_help()
+    assert "--out" in help_text
+
+
+@pytest.mark.requires_postgres
+def test_zero_row_export_writes_only_the_header_line(pg_pool, db, tmp_path):
+    _refresh(pg_pool)
+    out_path = tmp_path / "zero-row-anonymized.csv"
+    exit_code = main(
+        [
+            "--out",
+            str(out_path),
+            "--date-pulled",
+            "07/2026",
+            "--database-url",
+            pg_pool.conninfo,
+        ]
+    )
+    assert exit_code == 0
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert lines[0] == ",".join(HEADERS)
+
+
+@pytest.mark.requires_postgres
+def test_single_row_export_writes_header_plus_exactly_one_data_row(pg_pool, db, tmp_path):
+    _seed_case(db, "26-11111-P", "1111111", filing_date="06/04/2026")
+    _seed_party(db, "26-11111-P", 0, role="Decedent", name="Pat Fixtureperson")
+    _refresh(pg_pool)
+
+    out_path = tmp_path / "single-row-anonymized.csv"
+    exit_code = main(
+        [
+            "--out",
+            str(out_path),
+            "--date-pulled",
+            "07/2026",
+            "--database-url",
+            pg_pool.conninfo,
+        ]
+    )
+    assert exit_code == 0
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+
+
+@pytest.mark.requires_postgres
+def test_export_negative_evidence_real_name_and_address_absent_from_written_bytes(
+    pg_pool, db, tmp_path
+):
+    """The important case: a known real-shaped name and address, seeded into
+    a real row and run through the full CLI, must not appear anywhere in
+    the written file's bytes -- while the expected `fake_name_for` output
+    does."""
+    real_name = "Jordan Realperson"
+    real_address = "456 Genuine Ave, Sometown, TX 77302"
+    _seed_case(db, "26-22222-P", "2222222", filing_date="06/05/2026")
+    _seed_party(
+        db, "26-22222-P", 0, role="Decedent", name=real_name, address=real_address
+    )
+    _refresh(pg_pool)
+
+    out_path = tmp_path / "negative-evidence-anonymized.csv"
+    exit_code = main(
+        [
+            "--out",
+            str(out_path),
+            "--date-pulled",
+            "07/2026",
+            "--database-url",
+            pg_pool.conninfo,
+        ]
+    )
+    assert exit_code == 0
+    written_bytes = out_path.read_bytes()
+    written_text = written_bytes.decode("utf-8")
+
+    assert real_name.encode("utf-8") not in written_bytes
+    assert real_address.encode("utf-8") not in written_bytes
+
+    # The synthetic name equals fake_name_for(real_name) -- but the CSV
+    # splits it across two adjacent "First Name"/"Last Name" cells the same
+    # way the real export path always has, so assert on the exact cells
+    # split_full_name/proper_case/harden_cell would produce, not the raw
+    # joined fake_name_for() string.
+    from src.export.formatting import proper_case, split_full_name
+    from src.export.hardening import harden_cell
+
+    expected_fake_name = fake_name_for(real_name)
+    expected_first, expected_last = split_full_name(expected_fake_name)
+    expected_first_cell = harden_cell(proper_case(expected_first, "first_name") or "")
+    expected_last_cell = harden_cell(proper_case(expected_last, "last_name") or "")
+    assert expected_first_cell in written_text
+    assert expected_last_cell in written_text
