@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 from src.bench.evidence import (
     EvidenceResult,
@@ -22,10 +25,20 @@ from src.bench.evidence import (
     Ratio,
     _fmt_measured,
     build_evidence_artifact_dict,
+    build_evidence_result,
     render_markdown,
 )
 from src.bench.runner import NotMeasured
 from src.sources.odyssey.contract import CRM_LOAD_BEARING_FIELDS
+from tools.evidence_report import (
+    EvidenceReportArgError,
+    build_evidence_report_parser,
+    parse_job_ids,
+    read_friction_log,
+    resolve_csv_preview_path,
+)
+
+TOOL_MODULE_PATH = Path(__file__).resolve().parent.parent / "tools" / "evidence_report.py"
 
 EVIDENCE_MODULE_PATH = Path(__file__).resolve().parent.parent / "src" / "bench" / "evidence.py"
 
@@ -321,3 +334,302 @@ def test_no_number_is_a_literal_in_the_rendering_functions():
                 ):
                     offenders.append(f"{node.name}:{child.lineno} literal={child.value!r}")
     assert not offenders, f"numeric literal(s) found in rendering functions: {offenders}"
+
+
+# ---------------------------------------------------------------------------
+# Task 2: tools/evidence_report.py -- CLI parsing (pure, no database).
+# ---------------------------------------------------------------------------
+
+
+def test_job_ids_parses_comma_separated_integers():
+    assert parse_job_ids("1,2") == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["", "   ", None, "1,,2", "1,abc", "abc"],
+)
+def test_job_ids_rejects_empty_whitespace_and_non_integer_input(raw):
+    with pytest.raises(EvidenceReportArgError):
+        parse_job_ids(raw)
+
+
+def test_friction_file_missing_path_raises_named_error(tmp_path):
+    missing = tmp_path / "does-not-exist.md"
+    with pytest.raises(EvidenceReportArgError):
+        read_friction_log(missing)
+
+
+def test_friction_file_present_reads_verbatim(tmp_path):
+    friction_path = tmp_path / "friction.md"
+    friction_path.write_text("## Friction\n\n- 3 retries, HTTP 503 x2\n", encoding="utf-8")
+    assert read_friction_log(friction_path) == "## Friction\n\n- 3 retries, HTTP 503 x2\n"
+
+
+def test_csv_preview_path_resolves_to_newest_by_sorted_filename(tmp_path):
+    (tmp_path / "20260801T000000Z-anonymized.csv").write_text("a\n", encoding="utf-8")
+    newest = tmp_path / "20260803T000000Z-anonymized.csv"
+    newest.write_text("a\n", encoding="utf-8")
+    resolved = resolve_csv_preview_path(None, tmp_path)
+    assert resolved == newest
+
+
+def test_csv_preview_path_absent_when_none_present_and_none_given(tmp_path):
+    assert resolve_csv_preview_path(None, tmp_path) is None
+
+
+def test_csv_preview_path_explicit_wins_over_directory_scan(tmp_path):
+    explicit = tmp_path / "custom.csv"
+    assert resolve_csv_preview_path(explicit, tmp_path) == explicit
+
+
+def test_help_lists_every_required_flag():
+    parser = build_evidence_report_parser()
+    help_text = parser.format_help()
+    for flag in ("--job-ids", "--harvest-commit", "--friction-file", "--csv", "--out-dir"):
+        assert flag in help_text
+
+
+def test_missing_harvest_commit_exits_non_zero_naming_the_argument():
+    parser = build_evidence_report_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--job-ids", "1", "--friction-file", "x"])
+    assert exc_info.value.code != 0
+
+
+def test_module_docstring_documents_the_runbook_and_the_recovered_harvest_commit():
+    """D-15: the recovered harvest commit is documented prose, not a CLI
+    default -- a future operator must re-verify it, never trust a cached
+    value indefinitely."""
+    source = TOOL_MODULE_PATH.read_text(encoding="utf-8")
+    assert "Operator runbook" in source
+    assert "b9c62fd0e772d9d407d60e2b674a31d4aa256a26" in source
+    assert re.search(r"default\s*=\s*[\"']b9c62fd0", source) is None
+
+
+# ---------------------------------------------------------------------------
+# Task 2: D-17's seeded-Postgres generator test. Real SQL over real rows --
+# no monkeypatching, `build_evidence_result` takes its connection as a
+# parameter exactly like every other `requires_postgres` test in this suite.
+# Marked per-function (not a module-level `pytestmark`) so the pure-Python
+# tests above stay unmarked and keep running without a live Postgres.
+# ---------------------------------------------------------------------------
+
+_build_evidence_result = build_evidence_result
+
+
+def _seed_job(db, *, date_from, date_to):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO jobs (source, date_from, date_to) VALUES (%s, %s, %s) RETURNING id",
+            ("odyssey", date_from, date_to),
+        )
+        job_id = cur.fetchone()[0]
+    db.commit()
+    return job_id
+
+
+def _seed_job_run(db, job_id, *, engine="httpx", duration_seconds=None):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO job_runs (engine, started_at, finished_at, duration_seconds, job_id) "
+            "VALUES (%s, now(), now(), %s, %s)",
+            (engine, duration_seconds, job_id),
+        )
+    db.commit()
+
+
+def _seed_work_item(db, job_id, case_id, *, status="done"):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO work_items (job_id, case_id, status) VALUES (%s, %s, %s)",
+            (job_id, case_id, status),
+        )
+    db.commit()
+
+
+def _seed_case(db, case_number, case_id, *, filing_date=None, prop_street=None):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO cases (case_number, case_id, filing_date, prop_street) "
+            "VALUES (%s, %s, %s, %s)",
+            (case_number, case_id, filing_date, prop_street),
+        )
+    db.commit()
+
+
+def _seed_party(
+    db,
+    case_number,
+    ordinal,
+    *,
+    role="Applicant",
+    name="Seeded Party",
+    address=None,
+    is_confidential=False,
+):
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO parties (case_number, party_ordinal, role, name, address, "
+            "is_confidential) VALUES (%s, %s, %s, %s, %s, %s)",
+            (case_number, ordinal, role, name, address, is_confidential),
+        )
+    db.commit()
+
+
+@pytest.mark.requires_postgres
+def test_generator_matches_hand_computed_figures_over_a_seeded_two_job_harvest(db, pg_pool):
+    """D-17's core behavioral proof: two jobs with unequal done-item counts,
+    a decedent as the second matching party in ordinal order, a decedent
+    eligible for MCAD enrichment (NULL non-confidential address) both with
+    and without a resulting prop_street, and case numbers spanning
+    probate/civil/guardianship suffixes so the probate predicate
+    discriminates for real.
+    """
+    job1 = _seed_job(db, date_from="06/01/2026", date_to="06/15/2026")
+    job2 = _seed_job(db, date_from="06/16/2026", date_to="06/30/2026")
+    _seed_job_run(db, job1, duration_seconds="60.000")
+    _seed_job_run(db, job2, duration_seconds="45.000")
+
+    # Job 1: three done cases (unequal to job 2's two).
+    _seed_case(db, "26-11101-P", "11101", filing_date="06/01/2026", prop_street=None)
+    _seed_party(db, "26-11101-P", 0, role="Applicant", name="App One", address="10 Test Ave")
+    _seed_party(
+        db, "26-11101-P", 1, role="Decedent", name="Dec One", address=None, is_confidential=False
+    )
+    _seed_work_item(db, job1, "11101", status="done")
+
+    _seed_case(db, "26-11102-C", "11102", filing_date="06/02/2026", prop_street="123 Elm St")
+    _seed_party(db, "26-11102-C", 0, role="Applicant", name="App Two", address=None)
+    _seed_party(
+        db, "26-11102-C", 1, role="Decedent", name="Dec Two", address=None, is_confidential=False
+    )
+    _seed_work_item(db, job1, "11102", status="done")
+
+    # Single-party case: decedent-only, confidential address literal --
+    # counts as address-PRESENT (D-09), and is_confidential=true excludes
+    # it from the enrichment denominator (already "handled", not eligible).
+    _seed_case(db, "26-11103-P", "11103", filing_date=None, prop_street=None)
+    _seed_party(
+        db,
+        "26-11103-P",
+        0,
+        role="Decedent",
+        name="Dec Three",
+        address="** Confidential Address **",
+        is_confidential=True,
+    )
+    _seed_work_item(db, job1, "11103", status="done")
+
+    # Job 2: two done cases.
+    _seed_case(db, "26-11104-G", "11104", filing_date="06/16/2026", prop_street=None)
+    _seed_party(db, "26-11104-G", 0, role="Applicant", name="App Four", address=None)
+    _seed_party(
+        db, "26-11104-G", 1, role="Decedent", name="Dec Four", address=None, is_confidential=False
+    )
+    _seed_work_item(db, job2, "11104", status="done")
+
+    # Decedent already has a real (non-NULL, non-confidential) address --
+    # NOT eligible for enrichment (nothing to enrich).
+    _seed_case(db, "26-11105-P", "11105", filing_date="06/17/2026", prop_street=None)
+    _seed_party(db, "26-11105-P", 0, role="Applicant", name="App Five", address=None)
+    _seed_party(
+        db,
+        "26-11105-P",
+        1,
+        role="Decedent",
+        name="Dec Five",
+        address="500 Real St",
+        is_confidential=False,
+    )
+    _seed_work_item(db, job2, "11105", status="done")
+
+    # An orphaned done work item -- no matching cases row. Must be excluded
+    # from both the completeness denominator and the probate count.
+    _seed_work_item(db, job1, "99999", status="done")
+
+    result = _build_evidence_result(
+        db,
+        [job1, job2],
+        harvest_commit="b9c62fd0e772d9d407d60e2b674a31d4aa256a26",
+        report_commit="deadbeefcafefeed00000000000000000000000",
+    )
+
+    # total_cases: 5 real cases, NOT 6 -- the orphaned work item excluded.
+    assert result.total_cases == 5
+    # Probate: 11101 (-P), 11103 (-P), 11105 (-P) = 3 of 5.
+    assert result.probate_count == 3
+
+    # Enrichment: eligible decedents (address NULL, not confidential) are
+    # 11101, 11102, 11104 = 3. Of those, only 11102 has a resulting
+    # prop_street -- numerator 1.
+    assert result.enrichment_hit_rate.numerator == 1
+    assert result.enrichment_hit_rate.denominator == 3
+
+    ratios = result.completeness_ratios
+    assert ratios["case_number"].numerator == 5
+    assert ratios["case_number"].denominator == 5
+    # filing_date: 11103 has none -- 4 of 5.
+    assert ratios["filing_date"].numerator == 4
+    assert ratios["filing_date"].denominator == 5
+    assert ratios["name"].numerator == 5
+    assert ratios["role"].numerator == 5
+    # address (any-party, IS NOT NULL): 11101 (via Applicant), 11103 (via
+    # confidential literal), 11105 (via Decedent's real address) = 3 of 5.
+    assert ratios["address"].numerator == 3
+    assert ratios["address"].denominator == 5
+
+    breakdowns = {jb.job_id: jb for jb in result.job_breakdowns}
+    assert breakdowns[job1].done == 4  # 3 real + 1 orphaned work item
+    assert breakdowns[job2].done == 2
+    assert breakdowns[job1].date_from == "06/01/2026"
+    assert breakdowns[job1].date_to == "06/15/2026"
+
+    markdown = render_markdown(result, csv_preview_path=None, friction_log_text="none")
+    assert "5" in markdown  # total cases discovered
+    assert "1/3 = 0.3333" in markdown  # enrichment hit-rate
+
+
+@pytest.mark.requires_postgres
+def test_confidential_address_literal_counts_as_address_present(db, pg_pool):
+    """D-09's own rule, exercised against real Postgres: a party whose
+    address is the confidential-marker literal counts as address-PRESENT,
+    never absent -- the completeness query reads `address IS NOT NULL`,
+    never `<> ''` or a marker-string exclusion."""
+    job = _seed_job(db, date_from="06/01/2026", date_to="06/01/2026")
+    _seed_case(db, "26-22201-P", "22201", filing_date="06/01/2026")
+    _seed_party(
+        db,
+        "26-22201-P",
+        0,
+        role="Decedent",
+        name="Confidential Decedent",
+        address="** Confidential Address **",
+        is_confidential=True,
+    )
+    _seed_work_item(db, job, "22201", status="done")
+
+    result = _build_evidence_result(
+        db, [job], harvest_commit="abc", report_commit="def"
+    )
+    assert result.completeness_ratios["address"].numerator == 1
+    assert result.completeness_ratios["address"].denominator == 1
+
+
+@pytest.mark.requires_postgres
+def test_orphaned_done_work_item_excluded_from_completeness_numerator_and_denominator(db, pg_pool):
+    """A `done` work item whose `case_id` has no matching `cases` row must
+    never inflate any completeness ratio -- the INNER JOIN to `cases`
+    (never LEFT JOIN) is what excludes it structurally."""
+    job = _seed_job(db, date_from="06/01/2026", date_to="06/01/2026")
+    _seed_case(db, "26-33301-P", "33301", filing_date="06/01/2026")
+    _seed_party(db, "26-33301-P", 0, role="Decedent", name="Real Case", address="1 Real St")
+    _seed_work_item(db, job, "33301", status="done")
+    # The orphan: a done work item with no matching cases row at all.
+    _seed_work_item(db, job, "orphan-case-id", status="done")
+
+    result = _build_evidence_result(db, [job], harvest_commit="abc", report_commit="def")
+
+    assert result.total_cases == 1
+    for field in CRM_LOAD_BEARING_FIELDS:
+        assert result.completeness_ratios[field].denominator == 1
