@@ -67,6 +67,9 @@ class _FakeCursor:
     def fetchall(self) -> list[tuple]:
         return self._rows
 
+    def fetchone(self) -> tuple | None:
+        return self._rows[0] if self._rows else None
+
 
 class _FakeConnection:
     """The minimal shape `run_scalar_aggregate` needs: a `cursor()` factory."""
@@ -283,17 +286,26 @@ def test_completeness_numerator_sql_constants_follow_contract_order():
 def test_allowlisted_functions_never_touch_cases_or_parties():
     """D-01: the job_runs/work_items-only functions in the AST gate's own
     allowlist must never reference the two PII-bearing tables -- otherwise
-    the allowlist itself would be the bypass."""
-    import inspect
-
+    the allowlist itself would be the bypass. Checks each function's own
+    SQL constant (via a real call against a fake connection that records the
+    executed text), not the function's source/docstring prose."""
     import src.bench.evidence as evidence_module
 
     for name in JOB_RUNS_WORK_ITEMS_QUERY_FUNCTIONS:
         func = getattr(evidence_module, name, None)
         assert func is not None, f"allowlisted function {name!r} does not exist in the module"
-        source = inspect.getsource(func).lower()
-        assert "cases" not in source, f"{name} touches 'cases' but is in the job_runs/work_items allowlist"
-        assert "parties" not in source, f"{name} touches 'parties' but is in the job_runs/work_items allowlist"
+        # `_fetch_scoped_done_work_item_count` calls `fetchone()` (a single
+        # scalar row); the other three call `fetchall()`. One row of one
+        # column satisfies both.
+        conn = _FakeConnection([(0,)])
+        func(conn, [1, 2])
+        executed_sql = conn.last_cursor.executed[0].lower()
+        assert "from cases" not in executed_sql and "join cases" not in executed_sql, (
+            f"{name}'s SQL references the 'cases' table but is in the job_runs/work_items allowlist"
+        )
+        assert "from parties" not in executed_sql and "join parties" not in executed_sql, (
+            f"{name}'s SQL references the 'parties' table but is in the job_runs/work_items allowlist"
+        )
 
 
 # ---------------------------------------------------------------------------
