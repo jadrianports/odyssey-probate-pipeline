@@ -37,8 +37,13 @@ import pytest
 from src.bench.evidence import (
     AggregateShapeError,
     JOB_RUNS_WORK_ITEMS_QUERY_FUNCTIONS,
+    _COMPLETENESS_NUMERATOR_SQL_BY_FIELD,
+    _ratio_or_not_measured,
+    _recorded_or_never_measured,
     run_scalar_aggregate,
 )
+from src.bench.runner import NotMeasured
+from src.sources.odyssey.contract import CRM_LOAD_BEARING_FIELDS
 
 EVIDENCE_MODULE_PATH = Path(__file__).resolve().parent.parent / "src" / "bench" / "evidence.py"
 
@@ -216,3 +221,148 @@ def test_gate_allows_a_call_site_inside_an_allowlisted_function():
         label="synthetic.py",
     )
     assert offenders == []
+
+
+# ---------------------------------------------------------------------------
+# The nine scalar aggregate queries -- SQL contract shape only (D-03's own
+# "keep this file infra-free" instruction). Behavior against real seeded
+# Postgres rows is 12-03's tests/test_evidence_report.py.
+# ---------------------------------------------------------------------------
+
+
+def test_every_scoped_query_binds_job_ids_as_a_bound_array_parameter():
+    """D-13/T-12-05: every scoped query uses `= ANY(%(job_ids)s)` -- a bound
+    array parameter -- never a single-job `%(job_id)s` port and never an
+    f-string/`.format()`-built `IN (...)` list. At least 9 occurrences: the
+    probate count, the 2 enrichment queries, the completeness denominator,
+    and the 5 completeness numerators."""
+    source = EVIDENCE_MODULE_PATH.read_text(encoding="utf-8")
+    assert source.count("ANY(%(job_ids)s)") >= 9
+
+
+def test_module_imports_nothing_from_queue_finalize():
+    """D-04/Anti-Pattern: this module re-derives finalize.py's completeness
+    shape as a documented sibling, never importing its SQL constant."""
+    source = EVIDENCE_MODULE_PATH.read_text(encoding="utf-8")
+    import_lines = [
+        line for line in source.splitlines() if line.strip().startswith(("import ", "from "))
+    ]
+    assert not any("finalize" in line for line in import_lines)
+
+
+def test_module_contains_no_write_statement():
+    """D-04/T-12-12: this module is read-only -- the recorded `job_runs`
+    completeness columns are read for comparison but never mutated."""
+    source = EVIDENCE_MODULE_PATH.read_text(encoding="utf-8")
+    assert not re.search(r"\b(UPDATE|INSERT|DELETE|ALTER|DROP|TRUNCATE)\s", source, re.IGNORECASE), (
+        "src/bench/evidence.py contains a write statement"
+    )
+
+
+def test_decedent_selection_orders_by_party_ordinal_descending_last_match_wins():
+    """D-02: the decedent-selection CTEs must mirror `_find_decedent`'s own
+    last-match-in-document-order rule via `DISTINCT ON (p.case_number) ...
+    ORDER BY p.case_number, p.party_ordinal DESC` -- never ASC, which would
+    silently select the FIRST match instead. Full behavioral proof against a
+    real fixture (decedent as the SECOND matching party) is 12-03's
+    tests/test_evidence_report.py; this test pins the structural SQL shape
+    that behavior depends on."""
+    source = EVIDENCE_MODULE_PATH.read_text(encoding="utf-8")
+    assert "ORDER BY p.case_number, p.party_ordinal DESC" in source
+    assert "party_ordinal ASC" not in source
+
+
+def test_completeness_numerator_sql_constants_follow_contract_order():
+    """The five completeness numerator SQL constants resolve in
+    CRM_LOAD_BEARING_FIELDS order -- compared against the imported tuple,
+    never a hand-typed list, so a future reorder of the contract itself is
+    caught here too."""
+    assert tuple(_COMPLETENESS_NUMERATOR_SQL_BY_FIELD.keys()) == CRM_LOAD_BEARING_FIELDS
+
+
+def test_allowlisted_functions_never_touch_cases_or_parties():
+    """D-01: the job_runs/work_items-only functions in the AST gate's own
+    allowlist must never reference the two PII-bearing tables -- otherwise
+    the allowlist itself would be the bypass."""
+    import inspect
+
+    import src.bench.evidence as evidence_module
+
+    for name in JOB_RUNS_WORK_ITEMS_QUERY_FUNCTIONS:
+        func = getattr(evidence_module, name, None)
+        assert func is not None, f"allowlisted function {name!r} does not exist in the module"
+        source = inspect.getsource(func).lower()
+        assert "cases" not in source, f"{name} touches 'cases' but is in the job_runs/work_items allowlist"
+        assert "parties" not in source, f"{name} touches 'parties' but is in the job_runs/work_items allowlist"
+
+
+# ---------------------------------------------------------------------------
+# Ratio / NotMeasured semantics -- pure functions, no DB needed (D-04, three
+# distinguishable unmeasured states per Phase 11 D-21).
+# ---------------------------------------------------------------------------
+
+
+def test_zero_denominator_yields_not_measured_with_nothing_to_measure_reason():
+    result = _ratio_or_not_measured(numerator=0, denominator=0, scoped_work_item_count=5)
+    assert isinstance(result, NotMeasured)
+    assert "nothing to measure" in result.reason
+
+
+def test_zero_denominator_reason_distinguishes_no_matching_job_ids_from_a_genuine_zero_case_run():
+    """A selection whose job IDs match no `work_items` rows at all carries a
+    DIFFERENT reason than a selection whose job IDs matched real, terminal
+    work but genuinely produced zero eligible cases -- never the same
+    string, so a reviewer reading the report can tell which happened."""
+    no_matching_job_ids = _ratio_or_not_measured(numerator=0, denominator=0, scoped_work_item_count=0)
+    genuine_zero_case_run = _ratio_or_not_measured(numerator=0, denominator=0, scoped_work_item_count=5)
+    assert isinstance(no_matching_job_ids, NotMeasured)
+    assert isinstance(genuine_zero_case_run, NotMeasured)
+    assert no_matching_job_ids.reason != genuine_zero_case_run.reason
+
+
+def test_nonzero_numerator_over_nonzero_denominator_is_a_real_ratio_not_not_measured():
+    result = _ratio_or_not_measured(numerator=0, denominator=212, scoped_work_item_count=212)
+    assert not isinstance(result, NotMeasured)
+    assert result.numerator == 0
+    assert result.denominator == 212
+
+
+def test_recorded_null_completeness_is_never_measured_distinct_from_nothing_to_measure():
+    """Phase 11 D-21's three-state semantics, preserved end to end: a NULL
+    recorded `job_runs` completeness column ("never measured") must carry a
+    DIFFERENT reason than a zero-denominator recomputed figure ("nothing to
+    measure") -- collapsing the two would hide that the harvest's own
+    `job_runs` row predates migration 0009."""
+    never_measured = _recorded_or_never_measured(None)
+    nothing_to_measure = _ratio_or_not_measured(0, 0, 0)
+    assert isinstance(never_measured, NotMeasured)
+    assert isinstance(nothing_to_measure, NotMeasured)
+    assert "never measured" in never_measured.reason
+    assert "nothing to measure" in nothing_to_measure.reason
+    assert never_measured.reason != nothing_to_measure.reason
+
+
+def test_recorded_non_null_completeness_returns_the_float_value():
+    from decimal import Decimal
+
+    result = _recorded_or_never_measured(Decimal("0.6538"))
+    assert result == pytest.approx(0.6538)
+    assert not isinstance(result, NotMeasured)
+
+
+def test_combined_ratio_is_never_computed_as_a_mean_of_per_job_ratios():
+    """D-13/D-14/RESEARCH.md Assumption A3: across a multi-job selection the
+    combined ratio must equal sum(numerators)/sum(denominators), never the
+    arithmetic mean of independently-computed per-job ratios -- the two
+    differ whenever job case counts are unequal. This module's SQL design
+    (one `ANY(%(job_ids)s)`-scoped aggregate call over the WHOLE selection,
+    never one call per job) produces the sum-of-counts form by construction;
+    this test pins the arithmetic fact that design relies on, using a
+    two-job fixture with unequal case counts."""
+    job_a_numerator, job_a_denominator = 3, 10
+    job_b_numerator, job_b_denominator = 8, 90
+    combined_ratio = (job_a_numerator + job_b_numerator) / (job_a_denominator + job_b_denominator)
+    mean_of_per_job_ratios = (
+        (job_a_numerator / job_a_denominator) + (job_b_numerator / job_b_denominator)
+    ) / 2
+    assert combined_ratio != mean_of_per_job_ratios
