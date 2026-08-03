@@ -214,6 +214,23 @@ def build_rows(
     return [_build_row(row, date_pulled) for row in rows]
 
 
+def _write_csv(out_path: str | Path, rows: list[list[str]]) -> None:
+    """The one write sequence every CSV-producing caller in this project
+    shares (WR-01 fix): `mkdir` + `open(..., newline="")` + `csv.writer` +
+    header row + data rows. Extracted so `export_crm_csv` below and
+    `tools/anonymized_export.py`'s `main()` -- which needs `build_rows`'s
+    `row_transform` seam `export_crm_csv` does not expose -- write through
+    the SAME code path rather than two independently-maintained copies of
+    it that could silently drift (e.g. a changed line terminator, a BOM, an
+    added post-write log line)."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(HEADERS)
+        writer.writerows(rows)
+
+
 def export_crm_csv(
     pool: ConnectionPool,
     out_path: str | Path,
@@ -228,11 +245,5 @@ def export_crm_csv(
     """
     resolved_date_pulled = date_pulled or datetime.now(timezone.utc).strftime("%m/%Y")
     rows = build_rows(pool, resolved_date_pulled)
-
-    out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(HEADERS)
-        writer.writerows(rows)
+    _write_csv(out_path, rows)
     return len(rows)

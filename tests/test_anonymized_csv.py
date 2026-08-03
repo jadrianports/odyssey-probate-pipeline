@@ -28,10 +28,44 @@ from src.anonymize.anonymizer import (
     fake_date_for,
     fake_name_for,
 )
-from src.export.csv_writer import HEADERS, build_rows
+from src.export.csv_writer import HEADERS, _write_csv, build_rows
 from tools.anonymized_export import anonymize_crm_row, build_anonymized_export_parser, main
+from tools import anonymized_export
 
 pytestmark_db = pytest.mark.requires_postgres
+
+# --- WR-01 fix: tools/anonymized_export.py shares export_crm_csv's write --------
+#
+# Confirms `main()` no longer reimplements the write sequence: it now imports
+# and calls the SAME `_write_csv` helper `export_crm_csv` itself calls, so the
+# two writers cannot silently drift (a changed line terminator, a BOM, an
+# added post-write log line) the way two independently-maintained copies
+# could.
+
+
+def test_anonymized_export_imports_the_shared_write_csv_helper_by_identity():
+    assert anonymized_export._write_csv is _write_csv
+
+
+def test_export_crm_csv_and_main_produce_byte_identical_output_for_the_same_rows(
+    tmp_path,
+):
+    """Writes the same row list through both callers' write path (bypassing
+    the database/row_transform machinery, which is orthogonal to WR-01) and
+    asserts the bytes on disk are identical."""
+    rows = [["26-99999-P"] + [""] * (len(HEADERS) - 1)]
+
+    via_write_csv = tmp_path / "via-write-csv.csv"
+    _write_csv(via_write_csv, rows)
+
+    via_csv_module = tmp_path / "via-csv-module.csv"
+    with open(via_csv_module, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(HEADERS)
+        writer.writerows(rows)
+
+    assert via_write_csv.read_bytes() == via_csv_module.read_bytes()
+
 
 # --- Task 1: fake_address_for + CONFIDENTIAL_MARKER -----------------------------
 

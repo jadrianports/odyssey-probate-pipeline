@@ -77,7 +77,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import csv
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -97,7 +96,7 @@ from src.anonymize.anonymizer import (  # noqa: E402
     fake_name_for,
 )
 from src.data.pool import build_pool  # noqa: E402
-from src.export.csv_writer import HEADERS, build_rows  # noqa: E402
+from src.export.csv_writer import _write_csv, build_rows  # noqa: E402
 
 
 def _fake_name_preserving_none(value: str | None) -> str | None:
@@ -244,11 +243,7 @@ def main(argv: list[str] | None = None) -> int:
         pool.close()
 
     out_path = args.out
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(HEADERS)
-        writer.writerows(rows)
+    _write_csv(out_path, rows)
 
     sys.stdout.write(f"{len(rows)} rows written to {out_path}\n")
     return 0
