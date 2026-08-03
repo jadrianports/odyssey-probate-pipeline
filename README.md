@@ -17,6 +17,16 @@ Wall-clock and ms/case figures are quoted, unchanged, from the committed live-po
 
 **What this table does and does not show.** The wall-clock delta between the two engines is small — 1.1x, not the headline. The real claim this project makes is about *footprint*, not speed: removing the browser dependency shrinks the shipped image by 7.7x and its peak memory by a proportional margin. The live wall-clock comparison was run once, on a specific date, on a specific machine — it is not re-run on demand (see the Methodology section below for why).
 
+## Live Evidence
+
+A real run against the live county portal on 2026-07-27 — not a fixture replay — discovered **212 cases** across two dashboard jobs (`06/01/2026`–`06/15/2026` and `06/16/2026`–`06/30/2026`, a session-authorization finding the report below explains). **212/212 work items done, 0 failed. 147/212 probate.** MCAD enrichment hit-rate **61/100 = 0.6100** — a floor on lookup success, not a measurement of true MCAD coverage, since a failed MCAD call and a genuine no-match are indistinguishable after the fact. Total wall-clock across both jobs: **127.692s**.
+
+- The full run report — headline figures, per-job breakdown, recomputed field completeness, and the lifted friction log: [`benchmarks/20260803T202311Z-evidence.md`](benchmarks/20260803T202311Z-evidence.md)
+- The anonymized harvest CSV — all 212 rows of the run above, with names, addresses, and dates of death replaced by this project's own anonymizer; the 212 cases themselves are real, public probate cases: [`benchmarks/20260803T201139Z-anonymized.csv`](benchmarks/20260803T201139Z-anonymized.csv)
+- The live session-topology benchmark leg: [`benchmarks/20260728T002806Z-session-topology-live.md`](benchmarks/20260728T002806Z-session-topology-live.md) — at `n=13` this measured **1.15x** against the same **2.0x** modeled floor the Methodology note below discusses; a first attempt at `n=8` measured **0.77x** (shared faster) because it ran exactly one item per worker, capturing session-establishment cost rather than concurrent throughput, not throughput itself — both are committed, and the artifact's own sizing rationale explains the gap in full.
+
+Where the real, un-anonymized data behind these numbers lives is covered in [Data & privacy](#data--privacy) below.
+
 ## Quickstart
 
 ```bash
