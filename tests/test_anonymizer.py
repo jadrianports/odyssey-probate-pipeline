@@ -149,6 +149,56 @@ def test_anonymize_html_maps_repeated_name_to_same_synthetic_value_in_one_docume
     assert cells[0] == cells[1]
 
 
+def test_anonymize_html_does_not_corrupt_a_replacement_that_contains_a_shorter_pending_finds_pool_word():
+    """WR-02 regression: a synthetic replacement can itself contain a
+    substring identical to a DIFFERENT, unrelated, shorter real value's
+    `find` string queued elsewhere on the same page. Repeated whole-string
+    `.replace()` re-scans its own already-mutated output on every call and
+    cannot tell "the real occurrence I meant to redact" apart from "an
+    occurrence my own earlier replacement just inserted" -- corrupting the
+    longer replacement's own text. A single pass over the ORIGINAL text
+    must not exhibit this: the longer party's fully-formed synthetic name
+    must appear byte-identical to `fake_name_for`'s own output, and the
+    shorter party's real value must still be independently redacted.
+
+    Constructed deterministically: "MIDNAME6" is the one real middle-name
+    seed (of this test's own choosing) whose `pools.pick(MIDDLE_NAMES, ...)`
+    resolves to "ALDER" -- so party A's synthetic name ends in the literal
+    text " ALDER". Party B's REAL name is the literal text "ALDER" (a
+    single-token given-name-shaped value, per `_fake_primary_name`'s
+    len(tokens)==1 branch) -- a different, unrelated real value that
+    happens to share that exact substring with what party A's own
+    replacement will insert.
+    """
+    name_a = "SMITH, JOHN MIDNAME6"
+    name_b = "ALDER"
+    expected_fake_a = fake_name_for(name_a)
+    expected_fake_b = fake_name_for(name_b)
+    assert expected_fake_a.endswith(" ALDER"), (
+        "test setup assumption broken: MIDNAME6 must map to the MIDDLE_NAMES "
+        "pool entry ALDER for this regression to exercise the bug"
+    )
+    assert expected_fake_b != "ALDER"
+
+    html = NAME_CELL_TEMPLATE.format(name=name_a, address="") + NAME_CELL_TEMPLATE.format(
+        name=name_b, address=""
+    ).replace('id="PIr01"', 'id="PIr02"').replace('id="PIr11"', 'id="PIr12"')
+
+    out = anonymize_html(html)
+    cells = re.findall(r'id="PIr1[12]">([^<]*)</th>', out)
+    assert len(cells) == 2
+
+    # Party A's synthetic name must be exactly fake_name_for(name_a) --
+    # NOT that string with its own trailing " ALDER" further mangled into
+    # party B's synthetic replacement by a self-matching later pass.
+    assert cells[0] == expected_fake_a
+    # Party B's real value must still be independently redacted to its own
+    # synthetic value, not left as a leftover fragment of party A's text.
+    assert cells[1] == expected_fake_b
+    assert "SMITH" not in out
+    assert "MIDNAME6" not in out
+
+
 def test_anonymize_html_deterministic_across_two_calls():
     html = NAME_CELL_TEMPLATE.format(name="SMITH, JOHN", address="")
     assert anonymize_html(html) == anonymize_html(html)

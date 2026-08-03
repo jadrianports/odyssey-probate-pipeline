@@ -83,14 +83,40 @@ def anonymize_html(html: str) -> str:
     Descending-length ordering guarantees the most specific match for any given
     location is always applied before a shorter, broader one that could
     partially overlap it.
+
+    Applied in a **single left-to-right pass over the ORIGINAL `html`**, not a
+    sequence of whole-string `.replace()` calls (WR-02). A synthetic
+    replacement value (drawn from the small, fixed `pools.SURNAMES`/
+    `GIVEN_NAMES`/`MIDDLE_NAMES`/`STREETS` pools) can itself contain a
+    substring identical to a still-pending, shorter `find` queued for a
+    different, unrelated real value elsewhere on the page -- a repeated
+    whole-string `.replace()` re-scans the already-mutated string on every
+    call and cannot distinguish "the occurrence I meant to redact" from "an
+    occurrence that only exists because an earlier replacement put it
+    there", and would replace inside the already-anonymized text too. A
+    single `re.sub` over one compiled alternation (still longest-`find`-first,
+    so the same "most specific match wins" ordering above still holds --
+    `|`-alternation tries each alternative in listed order at a given
+    position and commits to the first that matches) scans the untouched
+    original text exactly once; it can never see, and therefore never
+    re-match, a byte it has already written earlier in this same pass.
     """
     replacements = _collect_replacements(html)
-    ordered = sorted(replacements, key=lambda pair: len(pair[0]), reverse=True)
-    out = html
-    for find, replace in ordered:
-        if find:
-            out = out.replace(find, replace)
-    return out
+    return _apply_replacements(html, replacements)
+
+
+def _apply_replacements(html: str, replacements: list[tuple[str, str]]) -> str:
+    pairs = [(find, replace) for find, replace in replacements if find]
+    if not pairs:
+        return html
+    ordered = sorted(pairs, key=lambda pair: len(pair[0]), reverse=True)
+    # Duplicate `find` strings are only ever produced by this module's own
+    # deterministic queue functions re-deriving the identical replacement for
+    # the identical real value (e.g. the same address text split across two
+    # cells) -- so which duplicate "wins" in this dict is never observable.
+    replace_by_find = dict(ordered)
+    pattern = "|".join(re.escape(find) for find, _replace in ordered)
+    return re.sub(pattern, lambda m: replace_by_find[m.group(0)], html)
 
 
 def fake_name_for(real_name: str) -> str:
