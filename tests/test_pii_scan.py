@@ -6,6 +6,8 @@ here is hand-authored and fictional -- realistic *shape*, never real *data*.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 from pathlib import Path
 
@@ -14,6 +16,7 @@ import pytest
 from src.anonymize import pools
 from src.anonymize.anonymizer import anonymize_html
 from src.anonymize.ci_scan import Finding, ScanDecodeError, main, scan_path, scan_text
+from src.export.csv_writer import HEADERS
 
 NAME_CELL_TEMPLATE = (
     "<table><tr>"
@@ -397,3 +400,158 @@ def test_scan_text_does_not_flag_state_of_texas_or_boilerplate_style_cells():
     )
     findings = scan_text(boilerplate_page, source="<t>")
     assert [f for f in findings if f.pattern == "search-result-style"] == []
+
+
+# --- *.csv scanning (D-09, this plan) -------------------------------------------------
+#
+# `_scan_names`/`_scan_addresses` above are HTML-anchored (a `th.ssTableHeader[...]`
+# id) and return zero findings on a CSV no matter what it contains -- these tests
+# cover the new column-anchored CSV check that gives the scanner a genuine failure
+# mode on this artifact type, without breaking the positive-allowlist design or the
+# no-matched-value Finding convention. Every "real" name/address here is
+# hand-authored and fictional, matching this file's own module docstring.
+
+
+def _csv_text(*data_rows: dict[str, str]) -> str:
+    """Build CSV text over HEADERS via csv.writer, exactly the encoding
+    `build_rows`'s own file-write path produces (so quoting of embedded commas
+    matches real output), with unlisted columns defaulting to "".
+    """
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(HEADERS)
+    for row in data_rows:
+        writer.writerow([row.get(header, "") for header in HEADERS])
+    return buf.getvalue()
+
+
+_REAL_SHAPED_CSV_NAME_ROW = {
+    "Case Number": "26-99999-P",
+    "First Name": "Tabitha",
+    "Last Name": "Whitmore-Brackett",
+}
+
+_REAL_SHAPED_CSV_ADDRESS_ROW = {
+    "Case Number": "26-99999-P",
+    "Property Street": "4471 Larkspur Hollow Dr",
+}
+
+
+def test_scan_path_walks_csv_files(tmp_path: Path):
+    (tmp_path / "leak.csv").write_text(
+        _csv_text(_REAL_SHAPED_CSV_NAME_ROW), encoding="utf-8"
+    )
+    findings = scan_path(tmp_path)
+    assert any(f.file.endswith("leak.csv") for f in findings)
+
+
+def test_scan_text_flags_real_shaped_csv_name_column():
+    findings = scan_text(_csv_text(_REAL_SHAPED_CSV_NAME_ROW), source="<csv>")
+    assert len(findings) > 0
+
+
+def test_scan_text_flags_real_shaped_csv_address_column():
+    findings = scan_text(_csv_text(_REAL_SHAPED_CSV_ADDRESS_ROW), source="<csv>")
+    assert len(findings) > 0
+
+
+def test_scan_text_passes_golden_csv_fixture():
+    """The committed golden fixture (byte-parity DATA-08 golden) must keep
+    scanning clean under the widened glob and the new check."""
+    golden_path = Path(__file__).parent / "fixtures" / "golden" / "crm_export_golden.csv"
+    findings = scan_text(golden_path.read_text(encoding="utf-8"), source="<golden>")
+    assert findings == []
+
+
+@pytest.mark.requires_postgres
+def test_scan_text_passes_real_anonymized_export_output(pg_pool, db, tmp_path):
+    """The must-pass side, proven against the REAL output of
+    tools/anonymized_export.py -- a seeded real-shaped row run through the actual
+    CLI -- not a hand-typed synthetic CSV."""
+    from src.data.refresh import refresh_crm_export
+    from tools.anonymized_export import main as anonymized_export_main
+
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO cases (case_number, case_id, filing_date) VALUES (%s,%s,%s)",
+            ("26-77733-P", "7773333", "06/06/2026"),
+        )
+        cur.execute(
+            "INSERT INTO parties (case_number, party_ordinal, role, name, address) "
+            "VALUES (%s,%s,%s,%s,%s)",
+            (
+                "26-77733-P",
+                0,
+                "Decedent",
+                "Jordan Realperson",
+                "456 Genuine Ave, Sometown, TX 77302",
+            ),
+        )
+    db.commit()
+    assert refresh_crm_export(pg_pool) is True
+
+    out_path = tmp_path / "real-anonymized.csv"
+    exit_code = anonymized_export_main(
+        [
+            "--out",
+            str(out_path),
+            "--date-pulled",
+            "07/2026",
+            "--database-url",
+            pg_pool.conninfo,
+        ]
+    )
+    assert exit_code == 0
+
+    findings = scan_text(out_path.read_text(encoding="utf-8"), source=str(out_path))
+    assert findings == []
+
+
+def test_scan_text_ignores_markdown_comma_separated_header_lookalike_not_on_first_line():
+    """The CSV check's content-sniff reads the text's FIRST line only (RESEARCH.md
+    Pitfall 2) -- a header-lookalike line further down must not trip it."""
+    body = (
+        "# Report\n\n"
+        "Example row shape: " + ",".join(HEADERS) + "\n"
+        "26-99999-P,Tabitha,Whitmore-Brackett,"
+        + ",".join([""] * (len(HEADERS) - 3))
+        + "\n"
+    )
+    findings = scan_text(body, source="<md>")
+    assert [f for f in findings if f.pattern.startswith("csv-")] == []
+
+
+def test_scan_text_ignores_csv_whose_first_line_does_not_match_headers():
+    text = "Name,Address\nTabitha Whitmore-Brackett,4471 Larkspur Hollow Dr\n"
+    findings = scan_text(text, source="<csv>")
+    assert [f for f in findings if f.pattern.startswith("csv-")] == []
+
+
+def test_csv_check_finding_carries_no_matched_value():
+    findings = scan_text(_csv_text(_REAL_SHAPED_CSV_NAME_ROW), source="<csv>")
+    csv_findings = [f for f in findings if f.pattern.startswith("csv-")]
+    assert csv_findings
+    for finding in csv_findings:
+        for value in vars(finding).values():
+            if isinstance(value, str):
+                assert "Whitmore" not in value
+                assert "Tabitha" not in value
+
+
+def test_scan_text_csv_empty_name_and_address_cells_produce_no_finding():
+    empty_row = {"Case Number": "26-99999-P"}
+    findings = scan_text(_csv_text(empty_row), source="<csv>")
+    assert findings == []
+
+
+def test_scan_text_csv_confidential_marker_in_address_column_produces_no_finding():
+    """The golden fixture carries `** Confidential Address **` under a Relation 1
+    Mailing Street cell -- mirrors _scan_addresses's own confidential-marker skip."""
+    from src.anonymize.anonymizer import CONFIDENTIAL_MARKER
+
+    row = {
+        "Case Number": "26-99999-P",
+        "Relation 1 Mailing Street": CONFIDENTIAL_MARKER,
+    }
+    findings = scan_text(_csv_text(row), source="<csv>")
+    assert findings == []
