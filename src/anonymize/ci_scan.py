@@ -104,6 +104,19 @@ _CASE_ID_PROSE_RE = re.compile(r"CaseID\s+$")
 _CASE_ID_ARRAY_KEY_RE = re.compile(r'"(?:case_ids?|CaseIDs?)":\s*\[')
 _CAUSE_NUMBER_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}-$")
 
+# Widened again (12-06): the Phase 10 friction log, lifted verbatim into the
+# evidence report's committed "Friction Log" section (D-16), uses a
+# lowercase, underscore-joined "case_id=NNNNNN" prose convention -- distinct
+# from the capitalized "CaseID=" URL-query-string shape _CASE_ID_QUERY_RE
+# already covers, and from the quoted-JSON-key shape _CASE_ID_JSON_KEY_RE
+# covers. This exact gap was already named and deferred to Phase 13
+# (STATE.md, recorded during Phase 10) because until this plan it was only
+# a theoretical risk -- the friction log itself was git-excluded, never
+# scanned as committed content. Phase 12 is the first time this prose lands
+# in a committed artifact, so the gap now genuinely blocks this plan's own
+# pre-commit PII gate rather than remaining a deferred, non-blocking item.
+_CASE_ID_PROSE_LOWERCASE_EQ_RE = re.compile(r"case_id=$")
+
 # Search-results-page "Style/Defendant Info" column -- mirrors anonymizer.py's
 # `_fake_case_style_for` classification exactly (same regexes, same structural
 # anchor) so this scanner flags precisely what the anonymizer would otherwise
@@ -308,6 +321,7 @@ def _is_structural_identifier_context(text: str, start: int) -> bool:
         _CASE_ID_QUERY_RE.search(context)
         or _CASE_ID_JSON_KEY_RE.search(context)
         or _CASE_ID_PROSE_RE.search(context)
+        or _CASE_ID_PROSE_LOWERCASE_EQ_RE.search(context)
         or _CAUSE_NUMBER_YEAR_RE.search(context)
         or _in_case_id_array(text, start)
     )

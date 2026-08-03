@@ -110,6 +110,27 @@ def test_scan_text_does_not_flag_reserved_range_phone():
     assert findings == []
 
 
+def test_scan_text_does_not_flag_lowercase_case_id_eq_prose_convention():
+    """12-06: the Phase 10 friction log, lifted verbatim into the committed
+    evidence report, cites CaseIDs via a lowercase 'case_id=NNNNNN' prose
+    convention -- distinct from the capitalized 'CaseID=' URL-query-string
+    shape already covered. Widened `_is_structural_identifier_context` to
+    recognize it (a real 7-digit CaseID, not a phone number)."""
+    findings = scan_text(
+        "settled=True severity=abort rows=42 case_id=2876734 -- "
+        "blank_load_bearing_fields=['case_number']",
+        source="<t>",
+    )
+    assert findings == []
+
+
+def test_scan_text_still_flags_a_real_phone_immediately_after_unrelated_text():
+    """The case_id= widening must not become a blanket exemption -- a real
+    phone-shaped number NOT immediately preceded by 'case_id=' still flags."""
+    findings = scan_text("Attorney phone: case_i=2876734", source="<t>")
+    assert any(f.pattern == "phone" for f in findings)
+
+
 def test_scan_text_does_not_flag_any_pool_entry():
     corpus = "\n".join(
         entry
