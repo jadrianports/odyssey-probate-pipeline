@@ -29,6 +29,20 @@ exception to classify. `bucket.acquire("odyssey")` runs at the top of every
 attempt -- attempt 1 through attempt N -- so even a retry storm cannot
 exceed the polite per-host ceiling (prohibition, T-03-03).
 
+**Error mapping, extended (Phase 13, D-01/D-02/D-03, 2026-08-06).**
+`SessionUnauthorizedError` -- a direct `OdysseyError` sibling, not a subclass
+of any of the three above -- previously escaped this except chain entirely,
+propagating out of `_run_worker_thread` and permanently costing the pool one
+worker (see `_log_worker_thread_result`'s docstring). It now classifies
+TERMINAL, alongside `ParserDriftError`/`IncompleteCaseError`: the session
+*is* authenticated, so re-minting cannot fix an authorization-scope problem,
+and treating it as terminal spends zero extra requests against the public
+county server (this project's politeness constraint). A final `except
+OdysseyError` catch-all closes the *class* of bug, not just this one
+instance: any future unmapped `OdysseyError` sibling fails the item
+terminally AND logs loudly with its own `error_code` -- never silently, and
+never collapsed to a generic string.
+
 **MCAD enrichment (D-03/D-16) never fails an otherwise-good item.** The
 decedent slot is found using the SAME role-substring rule
 `crm_export` uses (`ILIKE '%decedent%' OR '%deceased%'`, last match in
@@ -94,6 +108,7 @@ from src.sources.odyssey.errors import (
     IncompleteCaseError,
     OdysseyError,
     ParserDriftError,
+    SessionUnauthorizedError,
 )
 from src.sources.odyssey.factory import DEFAULT_ENGINE, build_source
 from src.sources.odyssey.parser import parse_case_detail
@@ -240,12 +255,28 @@ def _process_item(
                 _apply_mcad_enrichment(conn, case.case_number, enrichment)
 
         complete_item(pool, item.id, item.lease_token)
-    except (ParserDriftError, IncompleteCaseError) as exc:
+    except (ParserDriftError, IncompleteCaseError, SessionUnauthorizedError) as exc:
         fail_item_terminal(pool, item.id, item.lease_token, exc)
     except BlockedError as exc:
         fail_item_retryable(pool, item.id, item.lease_token, exc)
     # AuthExpiredError is handled INSIDE source.fetch_detail (Phase 1 D-28,
     # httpx_source.py) -- transparent re-auth + retry once, never surfaces here.
+    #
+    # D-03 (Phase 13): a final catch-all for any future OdysseyError sibling
+    # this except chain does not yet name. This closes the CLASS of bug, not
+    # just SessionUnauthorizedError's one instance -- an unmapped error_code
+    # silently killing a worker thread is exactly how the SessionUnauthorized
+    # gap survived Phase 11 undetected. MUST remain the last clause: every
+    # specific error type above is itself an OdysseyError subclass, and
+    # Python matches except clauses top-to-bottom -- placed any earlier, this
+    # would silently shadow every clause after it (pinned structurally by
+    # tests/test_worker_pool.py::test_catch_all_is_the_last_except_clause_in_process_item).
+    except OdysseyError as exc:
+        logger.error(
+            "unmapped OdysseyError reached the worker's terminal guard",
+            extra={"job_id": item.job_id, "case_id": exc.case_id, "error_code": exc.error_code},
+        )
+        fail_item_terminal(pool, item.id, item.lease_token, exc)
 
 
 def _publish_finalize_events(
