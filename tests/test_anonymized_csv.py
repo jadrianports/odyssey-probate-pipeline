@@ -486,6 +486,26 @@ def test_evidence_json_records_a_csv_preview_path_that_resolves_to_a_real_file()
     assert csv_path.is_file()
 
 
+def test_evidence_json_csv_preview_path_is_posix_form_not_a_windows_backslash():
+    """13-07 CI regression test: the committed evidence JSON's
+    `csv_preview_path` must never contain a native Windows `\\` separator.
+    A backslash-separated value authored on a Windows dev machine (via
+    `str(Path(...))`) round-trips fine on Windows -- Windows' own
+    `pathlib.Path` treats `\\` as a separator -- but a Linux CI runner's
+    `pathlib.Path` treats `\\` as a literal filename character, so the
+    path silently fails to resolve there. This is exactly the regression
+    that broke `backend-tests` on the real GitHub Actions runner for
+    `benchmarks/20260803T202311Z-evidence.json`; see
+    `src/bench/evidence.py::build_evidence_artifact_dict`'s `.as_posix()`
+    fix."""
+    evidence = _load_evidence_json()
+    raw = evidence.get("csv_preview_path")
+    assert raw, "csv_preview_path field must be present"
+    assert "\\" not in raw, (
+        f"csv_preview_path must be POSIX-form (forward slashes only), got: {raw!r}"
+    )
+
+
 def test_committed_csv_header_byte_matches_golden_header():
     """D-12: the committed anonymized CSV's header row must byte-match
     tests/fixtures/golden/crm_export_golden.csv's header row -- the same

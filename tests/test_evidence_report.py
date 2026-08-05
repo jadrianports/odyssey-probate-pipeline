@@ -15,7 +15,7 @@ import ast
 import json
 import re
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -248,7 +248,36 @@ def test_csv_preview_present_renders_from_the_committed_file(tmp_path):
     assert "## Anonymized CSV Preview" in markdown
     assert "Case Number" in markdown
     assert "John" in markdown
-    assert str(csv_path) in markdown
+    # .as_posix(), not str(csv_path): see the POSIX-form regression test
+    # below for why -- str(Path(...)) is platform-native (backslash on
+    # Windows) and this repository's evidence artifacts are committed and
+    # read back cross-platform (authored on Windows, read on Linux CI).
+    assert csv_path.as_posix() in markdown
+
+
+def test_csv_preview_path_recorded_in_json_as_posix_never_native_str():
+    """13-07 CI regression test: `build_evidence_artifact_dict`'s
+    `csv_preview_path` field must be written via `.as_posix()`, never
+    `str(path)`. `PureWindowsPath` deterministically reproduces the
+    native-backslash `str()` form regardless of which OS actually runs
+    this test, so this assertion is meaningful on Linux CI too, not just
+    on a Windows dev box.
+
+    This is the exact defect a real committed artifact hit:
+    `benchmarks/20260803T202311Z-evidence.json`'s `csv_preview_path` was
+    written as `benchmarks\\20260803T201139Z-anonymized.csv` (Windows
+    `str(Path(...))`), which `tests/test_anonymized_csv.py`'s
+    `_resolve_csv_preview_path_from_json` could never resolve on the
+    Linux CI runner -- `pathlib.Path` there treats `\\` as a literal
+    filename character, not a separator.
+    """
+    result = _make_result()
+    windows_style_path = PureWindowsPath("benchmarks", "20260803T201139Z-anonymized.csv")
+    assert "\\" in str(windows_style_path)  # sanity: this fixture IS Windows-shaped
+
+    artifact = build_evidence_artifact_dict(result, csv_preview_path=windows_style_path)
+    assert artifact["csv_preview_path"] == "benchmarks/20260803T201139Z-anonymized.csv"
+    assert "\\" not in artifact["csv_preview_path"]
 
 
 def test_markdown_contains_d02_and_d04_disclosure_sentences():

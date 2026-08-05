@@ -7,7 +7,7 @@
   ],
   "harvest_commit": "b9c62fd0e772d9d407d60e2b674a31d4aa256a26",
   "report_commit": "9ede8ddab42d97d19790d42d88f8e28d719acc6c",
-  "csv_preview_path": "benchmarks\\20260803T201139Z-anonymized.csv",
+  "csv_preview_path": "benchmarks/20260803T201139Z-anonymized.csv",
   "job_breakdowns": [
     {
       "job_id": 1,

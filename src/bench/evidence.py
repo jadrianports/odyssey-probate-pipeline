@@ -906,7 +906,12 @@ def _render_csv_preview_section(csv_path: Path | None) -> str:
         return "\n".join(lines) + "\n"
     header, data_rows = preview
     lines.append(_CSV_PREVIEW_NOTE)
-    lines.append(f"Full artifact: `{csv_path}`.")
+    # .as_posix(), not an f-string over the Path directly, for the same
+    # portability reason as build_evidence_artifact_dict's csv_preview_path
+    # field just above in this module -- str(Path(...)) emits a native '\'
+    # on Windows, which a reader following this link on any other OS would
+    # not be able to resolve.
+    lines.append(f"Full artifact: `{csv_path.as_posix()}`.")
     lines.append("")
     lines.append("| " + " | ".join(header) + " |")
     lines.append("|" + "|".join(["---"] * len(header)) + "|")
@@ -990,7 +995,16 @@ def build_evidence_artifact_dict(result: "EvidenceResult", *, csv_preview_path: 
         "job_ids": list(result.job_ids),
         "harvest_commit": result.harvest_commit,
         "report_commit": result.report_commit,
-        "csv_preview_path": str(csv_preview_path) if csv_preview_path is not None else None,
+        # .as_posix(), never str(): str(Path(...)) emits a native '\' on
+        # Windows, and Path() on Linux treats '\' as a literal filename
+        # character rather than a separator -- a path recorded on this
+        # Windows dev machine would never resolve on the Linux CI runner
+        # that reads it back (see tests/test_anonymized_csv.py's
+        # _resolve_csv_preview_path_from_json cross-check). .as_posix()
+        # emits '/' on both platforms and Path() parses that correctly
+        # everywhere, so the recorded value is portable regardless of
+        # which OS generated it.
+        "csv_preview_path": csv_preview_path.as_posix() if csv_preview_path is not None else None,
         "job_breakdowns": [_job_breakdown_to_dict(jb) for jb in result.job_breakdowns],
         "total_duration_seconds": _measured_to_jsonable(
             _total_duration_seconds(result.job_breakdowns)
