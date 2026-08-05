@@ -298,6 +298,162 @@ def test_build_drift_alert_payload_is_a_pure_function_of_the_verdict():
     assert build_drift_alert_payload(verdict) == build_drift_alert_payload(dict(verdict))
 
 
+# ---------------------------------------------------------------------------
+# _safe_case_id / the CaseID shape guard at the drift-payload seam
+# (13-02-PLAN.md Task 1, D-04 -- 11-VERIFICATION.md finding (c))
+# ---------------------------------------------------------------------------
+
+
+def test_drift_payload_replaces_a_malformed_case_id_with_the_sentinel():
+    """A value with a space (or any character outside the accepted set)
+    never crosses the wire -- the decoded `affected_case_ids` carries the
+    sentinel at that position, and the raw value appears nowhere in the
+    serialized payload."""
+    verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {
+            "pinned": 1,
+            "checked": 1,
+            "anchor_absent": ["SMITH, JOHN <b>"],
+            "absent_by_field": {},
+        },
+    }
+
+    payload = build_drift_alert_payload(verdict)
+
+    decoded = json.loads(payload["affected_case_ids"])
+    assert decoded == ["malformed-case-id"]
+    rendered = json.dumps(payload)
+    assert "SMITH, JOHN <b>" not in rendered
+
+
+def test_drift_payload_preserves_affected_count_when_ids_are_replaced():
+    """Two distinct malformed ids yield two sentinel entries -- the count
+    stays truthful about how many cases were implicated even though their
+    identifiers are suppressed."""
+    verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {
+            "pinned": 2,
+            "checked": 2,
+            "anchor_absent": ["a b", "c d"],
+            "absent_by_field": {},
+        },
+    }
+
+    payload = build_drift_alert_payload(verdict)
+
+    decoded = json.loads(payload["affected_case_ids"])
+    assert decoded == ["malformed-case-id", "malformed-case-id"]
+    assert payload["affected_count"] == 2
+
+    well_formed_verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {
+            "pinned": 2,
+            "checked": 2,
+            "anchor_absent": ["1001", "1002"],
+            "absent_by_field": {},
+        },
+    }
+    well_formed_payload = build_drift_alert_payload(well_formed_verdict)
+    assert well_formed_payload["affected_count"] == payload["affected_count"]
+
+
+def test_drift_payload_passes_a_fixture_stem_case_id_through_unchanged(caplog):
+    """The offline `--detail-fixture` path's pseudo-CaseID is a fixture
+    filename stem (non-numeric) -- it must still pass through unchanged,
+    with no sentinel and no warning."""
+    verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {
+            "pinned": 1,
+            "checked": 1,
+            "anchor_absent": ["parser_drift_detail"],
+            "absent_by_field": {},
+        },
+    }
+
+    with caplog.at_level("WARNING"):
+        payload = build_drift_alert_payload(verdict)
+
+    decoded = json.loads(payload["affected_case_ids"])
+    assert decoded == ["parser_drift_detail"]
+    assert caplog.records == []
+
+
+def test_drift_payload_warning_never_contains_the_rejected_value(caplog):
+    """Exactly one `logger.warning` fires per payload build that performed
+    at least one replacement, carrying only the replacement count -- the
+    rejected value must never appear in the record's message or any of its
+    `extra` fields (whole reason it was rejected: it may carry PII)."""
+    rejected_value = "SMITH, JOHN <b>onclick=alert(1)</b>"
+    verdict = {
+        "run_at": "x",
+        "exit_code": 2,
+        "search_form": {"failed_fields": []},
+        "pinned_details": {
+            "pinned": 1,
+            "checked": 1,
+            "anchor_absent": [rejected_value],
+            "absent_by_field": {},
+        },
+    }
+
+    with caplog.at_level("WARNING"):
+        build_drift_alert_payload(verdict)
+
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert rejected_value not in record.getMessage()
+    for value in record.__dict__.values():
+        assert rejected_value not in str(value)
+    assert record.__dict__.get("replaced_count") == 1
+
+
+def test_drift_payload_key_set_and_wire_shape_are_unchanged_by_the_guard():
+    """For an all-well-formed verdict, the guard changes nothing: the eight
+    keys in their original order, and the three `json.dumps`-encoded field
+    types are identical to the pre-guard behaviour."""
+    verdict = {
+        "run_at": "2026-08-01T00:00:00Z",
+        "exit_code": 2,
+        "search_form": {"failed_fields": ["SortBy"]},
+        "pinned_details": {
+            "pinned": 3,
+            "checked": 3,
+            "anchor_absent": ["1001"],
+            "absent_by_field": {"address": ["1002"]},
+        },
+    }
+
+    payload = build_drift_alert_payload(verdict)
+
+    assert list(payload.keys()) == [
+        "event",
+        "run_at",
+        "exit_code",
+        "failed_checks",
+        "absent_fields",
+        "affected_count",
+        "pinned_count",
+        "affected_case_ids",
+    ]
+    assert json.loads(payload["failed_checks"]) == ["SortBy"]
+    assert json.loads(payload["absent_fields"]) == ["address"]
+    assert json.loads(payload["affected_case_ids"]) == ["1001", "1002"]
+    assert payload["affected_count"] == 2
+
+
 def test_build_drift_alert_payload_never_leaks_a_real_party_name_or_address():
     """Content test (D-10) built from a REAL parsed happy-path fixture --
     negative evidence, not inspection: extracts a real party name and
