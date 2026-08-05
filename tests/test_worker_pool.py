@@ -18,17 +18,20 @@ the live speedup.
 
 from __future__ import annotations
 
+import ast
 import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
+import src.queue.worker as worker_module
 from src.queue.finalize import count_by_status
 from src.queue.worker import _select_next_pending_job, _wait_for_job_terminal, run_pool
 from src.replay.transport import FixtureReplayTransport
-from src.sources.odyssey.errors import BlockedError
+from src.sources.odyssey.errors import BlockedError, OdysseyError, ParserDriftError, SessionUnauthorizedError
 from src.sources.odyssey.factory import build_source
 from tests.test_replay_mode import PRIMARY_CASE_ID, build_full_flow_fixtures, fast_replay_throttle
 
@@ -123,6 +126,42 @@ class _FakeBlockedSource:
 
     def fetch_detail(self, case_id: str) -> str:
         raise BlockedError("stub source -- structural test only", case_id=case_id)
+
+
+class _FakeSessionUnauthorizedSource:
+    """Every `fetch_detail` call raises `SessionUnauthorizedError` immediately
+    -- a structural proof (D-01/D-02) needing no real HTML fixture, mirroring
+    `_FakeBlockedSource`'s shape exactly."""
+
+    def fetch_detail(self, case_id: str) -> str:
+        raise SessionUnauthorizedError("stub source -- structural test only", case_id=case_id)
+
+
+class _FakeParserDriftSource:
+    """Every `fetch_detail` call raises `ParserDriftError` immediately -- used
+    to prove the D-03 catch-all's distinctive log line is NOT emitted for an
+    error type that already has its own specific clause (Pitfall-4 ordering
+    guard, expressed behaviourally)."""
+
+    def fetch_detail(self, case_id: str) -> str:
+        raise ParserDriftError("stub source -- structural test only", case_id=case_id)
+
+
+class _UnmappedProbeError(OdysseyError):
+    """A module-local `OdysseyError` subclass `_process_item` has never heard
+    of, standing in for "any future unmapped `OdysseyError` sibling" (D-03).
+    Constructed with `case_id=None` to also probe the empty-case_id edge."""
+
+    error_code = "unmapped-probe"
+
+
+class _FakeUnmappedOdysseySource:
+    """Every `fetch_detail` call raises `_UnmappedProbeError` immediately,
+    with `case_id=None` -- exercises the D-03 catch-all's null-case_id path
+    (the base class explicitly permits `case_id=None`)."""
+
+    def fetch_detail(self, case_id: str) -> str:
+        raise _UnmappedProbeError("stub source -- structural test only", case_id=None)
 
 
 class _SpySourceBuilder:
@@ -343,22 +382,29 @@ def test_daemon_selects_oldest_job_with_pending_work_and_skips_all_terminal(db, 
     assert _select_next_pending_job(pg_pool) is None
 
 
-# -- 05-REVIEW.md WR-03: a worker thread raising anything outside the three --
-# -- handled exception types must not die silently with no operator visibility.
+# -- 05-REVIEW.md WR-03: a worker thread raising anything outside the full --
+# -- OdysseyError taxonomy (mapped by _process_item's except chain, D-01/
+# -- D-02/D-03) must not die silently with no operator visibility.
 
 
 def test_run_pool_logs_when_a_worker_thread_raises_an_unexpected_exception(db, pg_pool, caplog):
-    """`_process_item` only maps `(ParserDriftError, IncompleteCaseError)`
-    and `BlockedError` -- anything else (simulated here via a `source_builder`
-    that raises a plain `RuntimeError`, the same call site every real worker
-    thread uses exactly once, QUEUE-05) propagates out of `_run_worker_thread`
-    and is captured by its `ThreadPoolExecutor` Future. Before WR-03's fix,
-    nothing ever inspected that Future, so the pool silently lost a worker
-    with zero operator-visible signal. The fix (an `add_done_callback` on
-    each submitted Future, not a bare `except Exception` in
-    `_run_worker_thread`'s own body -- see `_log_worker_thread_result`'s
-    docstring for why) must log an ERROR record carrying worker_id/job_id/
-    error_code.
+    """`_process_item` now maps the FULL `OdysseyError` taxonomy -- the
+    terminal tuple `(ParserDriftError, IncompleteCaseError,
+    SessionUnauthorizedError)`, the retryable `BlockedError` clause, and a
+    final `except OdysseyError` catch-all for any future unmapped sibling
+    (D-01/D-02/D-03; see `tests/test_worker_pool.py`'s own
+    `test_unmapped_odyssey_error_hits_the_loud_catch_all_and_keeps_the_worker_alive`
+    for that path). The surviving escape route this test still guards is a
+    NON-`OdysseyError` failure -- simulated here via a `source_builder` that
+    raises a plain `RuntimeError`, the same call site every real worker
+    thread uses exactly once (QUEUE-05) -- which propagates out of
+    `_run_worker_thread` and is captured by its `ThreadPoolExecutor` Future.
+    Before WR-03's fix, nothing ever inspected that Future, so the pool
+    silently lost a worker with zero operator-visible signal. The fix (an
+    `add_done_callback` on each submitted Future, not a bare `except
+    Exception` in `_run_worker_thread`'s own body -- see
+    `_log_worker_thread_result`'s docstring for why) must log an ERROR
+    record carrying worker_id/job_id/error_code.
     """
     job_id = _seed_job(db)
 
@@ -392,6 +438,173 @@ def test_run_pool_logs_when_a_worker_thread_raises_an_unexpected_exception(db, p
     assert record.worker_id.startswith("worker-")
     assert record.job_id == job_id
     assert record.error_code == "RuntimeError"
+
+
+# -- Phase 13 D-01/D-02/D-03: SessionUnauthorizedError (a direct OdysseyError --
+# -- sibling, not a ParserDriftError/IncompleteCaseError/BlockedError) must --
+# -- fail terminally with its own error_code and never kill the worker thread. --
+
+
+def _fetch_work_item_row(db, item_id):
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT status, retry_count, last_error FROM work_items WHERE id = %s",
+            (item_id,),
+        )
+        return cur.fetchone()
+
+
+def test_session_unauthorized_error_fails_the_item_terminally(db, pg_pool, caplog):
+    """D-01/D-02: a `SessionUnauthorizedError` drives the item straight to a
+    terminal (non-retryable) state -- `last_error` carries the distinct
+    `session-unauthorized` error code (never lumped with `parser-drift`),
+    `retry_count` never grows past its zero starting value (D-02's
+    zero-extra-requests property -- `fail_item_terminal` skips the retry
+    budget check entirely), and the worker thread survives (no "worker
+    thread died unexpectedly" record)."""
+    job_id = _seed_job(db)
+    item_id = _seed_work_item(db, job_id, "9600")
+
+    stop_event = threading.Event()
+    with caplog.at_level(logging.ERROR, logger="src.queue.worker"):
+        handle = run_pool(
+            pg_pool,
+            _NoOpBucket(),
+            _StubEnricher(),
+            job_id,
+            concurrency=1,
+            source_builder=lambda: _FakeSessionUnauthorizedSource(),
+            poll_interval=_POLL_INTERVAL,
+            stop_event=stop_event,
+        )
+        try:
+            assert _wait_until(
+                lambda: _fetch_work_item_row(db, item_id)[0] == "failed"
+            ), f"item never went terminal: {_fetch_work_item_row(db, item_id)}"
+            # Give any (incorrect) worker-death log a moment to land before
+            # asserting its absence.
+            time.sleep(_POLL_INTERVAL * 3)
+        finally:
+            handle.shutdown(wait=True)
+
+    status, retry_count, last_error = _fetch_work_item_row(db, item_id)
+    assert status == "failed"
+    assert retry_count == 0
+    assert "session-unauthorized" in last_error
+    assert "parser-drift" not in last_error
+    assert not any("worker thread died unexpectedly" in r.getMessage() for r in caplog.records)
+
+
+def test_unmapped_odyssey_error_hits_the_loud_catch_all_and_keeps_the_worker_alive(
+    db, pg_pool, caplog
+):
+    """D-03: a locally-defined `OdysseyError` subclass with its own
+    `error_code` and `case_id=None` (the base class explicitly permits it)
+    reaches the catch-all -- exactly one `logger.error` record naming an
+    unmapped `OdysseyError`, carrying that subclass's own `error_code` and a
+    null `case_id`; the item goes terminal; the worker thread survives."""
+    job_id = _seed_job(db)
+    item_id = _seed_work_item(db, job_id, "9601")
+
+    stop_event = threading.Event()
+    with caplog.at_level(logging.ERROR, logger="src.queue.worker"):
+        handle = run_pool(
+            pg_pool,
+            _NoOpBucket(),
+            _StubEnricher(),
+            job_id,
+            concurrency=1,
+            source_builder=lambda: _FakeUnmappedOdysseySource(),
+            poll_interval=_POLL_INTERVAL,
+            stop_event=stop_event,
+        )
+        try:
+            assert _wait_until(
+                lambda: _fetch_work_item_row(db, item_id)[0] == "failed"
+            ), f"item never went terminal: {_fetch_work_item_row(db, item_id)}"
+            time.sleep(_POLL_INTERVAL * 3)
+        finally:
+            handle.shutdown(wait=True)
+
+    catch_all_records = [
+        r for r in caplog.records if "unmapped OdysseyError" in r.getMessage()
+    ]
+    assert len(catch_all_records) == 1
+    record = catch_all_records[0]
+    assert record.error_code == "unmapped-probe"
+    assert record.case_id is None
+    assert not any("worker thread died unexpectedly" in r.getMessage() for r in caplog.records)
+
+    status, retry_count, last_error = _fetch_work_item_row(db, item_id)
+    assert status == "failed"
+    assert retry_count == 0
+    assert "unmapped-probe" in last_error
+
+
+def test_specific_clause_errors_do_not_emit_the_catch_all_log_line(db, pg_pool, caplog):
+    """Pitfall-4 ordering guard, expressed behaviourally: a `ParserDriftError`
+    fails terminally through its OWN specific clause -- the catch-all's
+    distinctive message must NOT appear in captured records."""
+    job_id = _seed_job(db)
+    item_id = _seed_work_item(db, job_id, "9602")
+
+    stop_event = threading.Event()
+    with caplog.at_level(logging.ERROR, logger="src.queue.worker"):
+        handle = run_pool(
+            pg_pool,
+            _NoOpBucket(),
+            _StubEnricher(),
+            job_id,
+            concurrency=1,
+            source_builder=lambda: _FakeParserDriftSource(),
+            poll_interval=_POLL_INTERVAL,
+            stop_event=stop_event,
+        )
+        try:
+            assert _wait_until(
+                lambda: _fetch_work_item_row(db, item_id)[0] == "failed"
+            ), f"item never went terminal: {_fetch_work_item_row(db, item_id)}"
+            time.sleep(_POLL_INTERVAL * 3)
+        finally:
+            handle.shutdown(wait=True)
+
+    assert not any("unmapped OdysseyError" in r.getMessage() for r in caplog.records)
+    status, _retry_count, last_error = _fetch_work_item_row(db, item_id)
+    assert status == "failed"
+    assert "parser-drift" in last_error
+
+
+def test_catch_all_is_the_last_except_clause_in_process_item():
+    """Structural (AST) assertion: among `_process_item`'s handlers, the one
+    catching the `OdysseyError` taxonomy root must be the FINAL element of
+    the handler list -- Python matches `except` clauses top-to-bottom, so a
+    catch-all placed earlier would silently shadow every specific clause
+    after it (D-03)."""
+    source = Path(worker_module.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=worker_module.__file__)
+    process_item_fns = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_process_item"
+    ]
+    assert len(process_item_fns) == 1
+    try_nodes = [node for node in ast.walk(process_item_fns[0]) if isinstance(node, ast.Try)]
+    assert len(try_nodes) == 1
+    handlers = try_nodes[0].handlers
+    assert handlers, "_process_item's try block has no except handlers at all"
+
+    def _handler_type_name(handler: ast.ExceptHandler) -> str:
+        if handler.type is None:
+            return "<bare except>"
+        return ast.unparse(handler.type)
+
+    final_handler_name = _handler_type_name(handlers[-1])
+    assert final_handler_name == "OdysseyError", (
+        f"expected the last except clause in _process_item to catch "
+        f"'OdysseyError' (the taxonomy root, D-03's catch-all) -- found "
+        f"'{final_handler_name}' instead. A future misordering would "
+        f"silently shadow every specific clause above it."
+    )
 
 
 # -- 06-REVIEW.md WR-04: a fully-dead worker pool must not hang the daemon -- --
