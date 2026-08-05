@@ -61,15 +61,14 @@ jobs:
   # are one gate, not two independent ones that could silently drift apart.
   # D-08's fifth required status check points at this job's YAML key, "lint".
   #
-  # This job intentionally has only four steps today. A later phase (13-04,
-  # D-12) adds the stale-default-branch grep gate as a FIFTH STEP inside this
-  # same job rather than as a sixth CI job, because D-08 locks the
-  # required-status-check list to exactly five job-level contexts -- adding a
-  # sixth job would either need adding to that locked list or would sit
-  # outside it as a merely advisory gate. Hosting the grep gate as a step here
-  # keeps D-08's five names exactly as decided AND makes the gate enforced.
-  # Consequently, tests/test_ci_lint_job.py locates the ruff step by what it
-  # RUNS, never by index and never by asserting this job's total step count.
+  # This job hosts a second gate below the ruff step (D-12): a stale
+  # default-branch reference check, added as a step here rather than as a
+  # sixth CI job, because D-08 locks the required-status-check list to
+  # exactly five job-level contexts -- adding a sixth job would either need
+  # widening that locked list or would sit outside it as a merely advisory
+  # gate. Consequently, tests/test_ci_lint_job.py locates the ruff step by
+  # what it RUNS, never by index and never by asserting this job's total
+  # step count -- it keeps passing unchanged with a fifth step now present.
   lint:
     needs: pii-scan
     runs-on: ubuntu-latest
@@ -83,6 +82,26 @@ jobs:
       - run: pip install -e ".[dev]"
       - name: Lint with ruff
         run: ruff check .
+      - name: Assert zero stale default-branch references
+        run: |
+          # D-12: enforces REPO-01's "zero hits" claim on every push,
+          # rather than a claim measured once and never re-checked. The
+          # search pattern just below is split across two adjacent
+          # double-quoted string tokens, which the shell concatenates into
+          # one word at runtime -- an unsplit copy of the legacy branch
+          # name would match this very line the instant it was committed,
+          # and the gate would stay permanently red on its own source
+          # forever. `git grep`, not a plain recursive search, is what
+          # scopes this to tracked content with no manual exclude flags:
+          # .git/ internals, gitignored paths, and git-excluded planning
+          # directories are already out of scope by construction.
+          PATTERN="mas""ter"
+          if git grep -n -i -w "$PATTERN"; then
+            echo "::error::D-12 stale default-branch reference(s) found above -- the matched file(s)/line(s) are printed directly above this annotation"
+            exit 1
+          else
+            echo "clean: no stale default-branch references found in tracked content"
+          fi
 
   # D-16/D-17: real Postgres and Redis service containers, mirroring
   # docker-compose.yml's image pins, so the ~27 infrastructure-marked test files
