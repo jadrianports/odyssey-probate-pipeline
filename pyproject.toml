@@ -27,7 +27,20 @@ dependencies = [
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=1.4",
-    "ruff>=0.9",
+    # Upper bound is load-bearing, not cosmetic (13-07 CI fix): ruff 0.16.1
+    # broadened its default rule selection relative to the 0.15.x line this
+    # [tool.ruff] block was authored against, and an unbounded ruff means
+    # CI and a developer's own machine can silently resolve two different
+    # linters -- exactly what happened one day after 13-03 declared "the
+    # lint claim holds": the GitHub runner resolved 0.16.1 and failed with
+    # 274 new findings (B008/UP017/DTZ007/I001/RUF100/UP035/UP037/RUF059)
+    # that never fired under the 0.15.20 resolved locally, none of them a
+    # real defect (the B008 hits are FastAPI's own canonical `Depends()`
+    # parameter-default pattern). Pinning `<0.16` makes "clean" mean one
+    # fixed, reproducible thing again, in both places. Revisit this bound
+    # deliberately -- by opting into the specific new rule families wanted,
+    # not by chasing the newest ruff -- rather than just widening it.
+    "ruff>=0.9,<0.16",
     "playwright>=1.60",
     "pyyaml>=6",
 ]
