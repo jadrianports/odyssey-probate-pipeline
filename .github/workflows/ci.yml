@@ -1,5 +1,6 @@
-# CI (OPS-08). Four jobs, in the order D-18 requires: pii-scan blocks first, then
-# backend-tests, then frontend-tests, then compose-smoke.
+# CI (OPS-08). Five jobs, in the order D-18/D-08 require: pii-scan blocks first,
+# then lint (D-11), backend-tests, and frontend-tests at the same dependency
+# depth, then compose-smoke.
 #
 # "No network" guarantee (D-21): marker-based, not enforced by a socket blocker.
 # `-m "not live"` (below, backend-tests) is what keeps every portal-touching test out
@@ -48,6 +49,40 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: pip install -e .
       - run: python -m src.anonymize.ci_scan tests/fixtures/ benchmarks/
+
+  # D-11/D-13: no lint reference existed anywhere in this workflow before this
+  # job -- which is exactly how the E731 lambda-assignment on
+  # src/queue/worker.py::main landed and how its replacement would, silently,
+  # forever. `needs: pii-scan` places this job at the same dependency depth
+  # as backend-tests/frontend-tests (D-08), so the PII gate still blocks
+  # first; this job never widens that ordering. Its scope is defined entirely
+  # by pyproject.toml's [tool.ruff] extend-exclude (D-13) -- the preserved
+  # baseline scraper is skipped there, not here, so this job and that table
+  # are one gate, not two independent ones that could silently drift apart.
+  # D-08's fifth required status check points at this job's YAML key, "lint".
+  #
+  # This job intentionally has only four steps today. A later phase (13-04,
+  # D-12) adds the stale-default-branch grep gate as a FIFTH STEP inside this
+  # same job rather than as a sixth CI job, because D-08 locks the
+  # required-status-check list to exactly five job-level contexts -- adding a
+  # sixth job would either need adding to that locked list or would sit
+  # outside it as a merely advisory gate. Hosting the grep gate as a step here
+  # keeps D-08's five names exactly as decided AND makes the gate enforced.
+  # Consequently, tests/test_ci_lint_job.py locates the ruff step by what it
+  # RUNS, never by index and never by asserting this job's total step count.
+  lint:
+    needs: pii-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
+      - name: Lint with ruff
+        run: ruff check .
 
   # D-16/D-17: real Postgres and Redis service containers, mirroring
   # docker-compose.yml's image pins, so the ~27 infrastructure-marked test files
