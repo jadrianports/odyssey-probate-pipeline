@@ -40,6 +40,7 @@ every existing completion-event expression keeps resolving unchanged.
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
 
 import redis
@@ -106,6 +107,37 @@ def build_webhook_payload(pool: "ConnectionPool", job_id: int) -> dict:
     }
 
 
+# D-04 (11-VERIFICATION.md finding (c)): the CaseID seam at this payload's
+# boundary is unguarded -- today's two callers happen to validate upstream
+# (numeric CaseIDs from `tools/canary_pins.py`'s own `^\d+$` check, or the
+# offline `--detail-fixture` path's filename stem), but that is a property
+# of today's callers, not of the seam. `_CASE_ID_PATTERN` makes it a
+# property of the seam itself: the accepted set is exactly the union of
+# those two legitimate shapes (numeric CaseIDs, and a filename-stem-shaped
+# identifier) and nothing else. Every character class this rejects --
+# whitespace, commas, periods, angle brackets, quotes, slashes -- is a
+# character class a party name, an address, a case caption, or an HTML
+# excerpt would carry, which is the whole point: none of those may ever
+# leave the repo boundary over the wire.
+_CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# The sentinel deliberately satisfies `_CASE_ID_PATTERN` itself, so the
+# guard is idempotent (replacing an already-replaced value is a no-op).
+# It contains no angle brackets or other markup metacharacters, so it
+# stays inert if a downstream consumer (the n8n Set node, 11-10) ever
+# renders it into markup.
+_MALFORMED_CASE_ID = "malformed-case-id"
+
+
+def _safe_case_id(case_id: str) -> str:
+    """Returns `case_id` unchanged when it matches `_CASE_ID_PATTERN`,
+    otherwise returns `_MALFORMED_CASE_ID`. Pure -- no logging, no I/O.
+    """
+    if _CASE_ID_PATTERN.match(case_id):
+        return case_id
+    return _MALFORMED_CASE_ID
+
+
 def build_drift_alert_payload(verdict: dict) -> dict:
     """The D-09/D-10 drift-alert payload: a flat dict of exactly eight keys
     -- `event`, `run_at`, `exit_code`, `failed_checks`, `absent_fields`,
@@ -167,17 +199,40 @@ def build_drift_alert_payload(verdict: dict) -> dict:
     absent_by_field = details_result.get("absent_by_field") or {}
     absent_fields = [name for name in contract.CRM_LOAD_BEARING_FIELDS if name in absent_by_field]
 
+    # Dedupe is keyed on the RAW value, not the guarded one -- deliberate
+    # (D-04): two distinct malformed ids must emit two sentinels rather than
+    # collapsing into one, so `affected_count` keeps telling the truth about
+    # how many cases were implicated even when their identifiers are
+    # suppressed. Dropping instead of replacing would silently shrink the
+    # count and hide a real drift signal.
     affected_case_ids: list[str] = []
     seen: set[str] = set()
+    replaced_count = 0
     for case_id in details_result.get("anchor_absent") or []:
         if case_id not in seen:
             seen.add(case_id)
-            affected_case_ids.append(case_id)
+            safe_case_id = _safe_case_id(case_id)
+            if safe_case_id != case_id:
+                replaced_count += 1
+            affected_case_ids.append(safe_case_id)
     for field_name in absent_fields:
         for case_id in absent_by_field.get(field_name, []):
             if case_id not in seen:
                 seen.add(case_id)
-                affected_case_ids.append(case_id)
+                safe_case_id = _safe_case_id(case_id)
+                if safe_case_id != case_id:
+                    replaced_count += 1
+                affected_case_ids.append(safe_case_id)
+
+    if replaced_count:
+        # Only the count travels into the log -- never the rejected value,
+        # a metric label, or a hash of it. Logging the rejected value would
+        # move the exact PII risk this guard exists to close from the
+        # payload to the log, a lateral move, not a mitigation (D-04).
+        logger.warning(
+            "drift payload replaced malformed CaseID(s) before publication",
+            extra={"replaced_count": replaced_count},
+        )
 
     return {
         "event": "drift",
