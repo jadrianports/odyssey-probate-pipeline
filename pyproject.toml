@@ -43,6 +43,18 @@ markers = [
 
 [tool.ruff]
 line-length = 100
+# D-13: `montgomery_probate_odyssey_mctx_org.py` is the preserved single-file
+# "before" scraper -- the other half of this project's core before/after
+# benchmark claim (see README's Methodology note) -- and is deliberately not
+# modernized. This entry excludes it from a directory-wide scan only: `ruff
+# check .` skips it, but naming the file directly on the command line (e.g.
+# `ruff check montgomery_probate_odyssey_mctx_org.py`) still reports its 3
+# real lint errors (F841/E741/F541), because only `extend-exclude` is set
+# here -- its forcing sibling, `force-exclude`, is deliberately left unset.
+# That asymmetry is the point: a reader curious about "the before file" who
+# lints it directly still sees its warts, so a blanket sweep can be clean
+# without the exclusion pretending the preserved artifact is clean too.
+extend-exclude = ["montgomery_probate_odyssey_mctx_org.py"]
 
 [build-system]
 requires = ["setuptools>=68"]
