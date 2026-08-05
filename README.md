@@ -246,3 +246,23 @@ The point of stating this here is that a reviewer who independently finds the 1.
 | Coverage beyond one county | One source (Odyssey) proven well beats two sources done shallowly |
 
 Where this genuinely falls short, in plain words: the session-topology benchmark above measured below its own declared floor and was not fixed by re-tuning. The **live** session-topology benchmark arm (the one that would measure the real portal's per-session lock directly, rather than a modeled reproduction of it) was never executed in any environment this project has run in, because none of them has US/VPN egress to the portal. Completion webhooks are delivered **signed** — every request carries an `X-Odyssey-Signature` HMAC-SHA256 header, dual-secret rotation included; see the copy-paste verification recipe and rotation runbook earlier in this README. And one benchmark-table cell above, Playwright's peak RSS, is recorded not-measured in `benchmarks/FOOTPRINT.md` for the two reasons stated there: the source factory rejects `engine="playwright"` combined with a replay transport by design, and this environment has no portal egress to measure it live either.
+
+## Repo Hygiene
+
+This section records what was swept before this milestone's close and what is knowingly carried, so a reader does not have to infer either.
+
+Gated automatically as of this milestone:
+
+- The linter (`ruff`) runs in CI over the whole repository.
+- A CI check fails the build if a stale reference to the project's old default branch reappears in tracked content.
+- A test bounds the synthetic name length in the committed anonymized fixtures, so a future fixture regeneration can't silently reintroduce unrealistically long synthetic names.
+- The queue worker now classifies every typed scraper error it can encounter, including a loud catch-all for any future one it doesn't yet know about — so an unmapped error can no longer silently reduce worker concurrency instead of failing the one work item it affects.
+
+One deliberate lint exclusion: the original single-file scraper (`montgomery_probate_odyssey_mctx_org.py`) is preserved unmodified as the "before" half of the benchmark comparison above, so the repository-wide lint skips it. Linting that file directly still reports its real findings — the exclusion preserves it as evidence, not as a problem being hidden.
+
+Knowingly carried, not fixed:
+
+- **A gap in the parse-drift canary's structural coverage.** One of five structural properties it pins has no real example anywhere in the harvest this project has run so far, so that pin can't be exercised yet — closing it needs a second live harvest, not a code change.
+- **Demo-environment configuration doesn't survive a stack recreate.** The webhook URL and the n8n workflow canvas are set up by hand against the running containers and are not currently persisted, so a fresh `docker compose up` needs that setup redone.
+
+See [Data & privacy](#data--privacy) above for how the committed fixtures are scrubbed before they ever reach this repository.
