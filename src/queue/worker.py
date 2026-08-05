@@ -747,7 +747,9 @@ def main(argv: list[str] | None = None) -> int:
     build_engine = "httpx" if args.replay else args.engine
     recorded_engine = "httpx-replay" if args.replay else args.engine
     transport = FixtureReplayTransport(load_replay_fixtures()) if args.replay else None
-    source_builder = lambda: build_source(engine=build_engine, throttle=bucket, transport=transport)
+
+    def source_builder() -> "OdysseySource":
+        return build_source(engine=build_engine, throttle=bucket, transport=transport)
 
     try:
         if args.job_id is not None:

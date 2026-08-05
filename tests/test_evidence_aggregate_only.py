@@ -28,7 +28,6 @@ checks for no `finalize` import and no write statements).
 from __future__ import annotations
 
 import ast
-import inspect
 import re
 from pathlib import Path
 
