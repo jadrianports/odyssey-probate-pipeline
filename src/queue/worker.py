@@ -89,7 +89,7 @@ import redis as redis_module
 from src.common.logging import get_logger, log_failure
 from src.data.migrate import run_migrations
 from src.data.pool import build_pool
-from src.data.upsert import upsert_case, upsert_parties
+from src.data.upsert import provenance_for_engine, upsert_case, upsert_parties
 from src.queue.claims import (
     WorkItem,
     claim_next,
@@ -166,6 +166,11 @@ _CASE_NUMBER_RE = re.compile(r"Case No\.\s*<span[^>]*>([^<]+)</span>")
 _DECEDENT_ROLE_RE = re.compile(r"decedent|deceased", re.IGNORECASE)
 
 # The eight MCAD columns (0001_create_cases.sql) -- populated only here.
+# 260807-vfx: guarded by the same provenance predicate the case/party
+# upserts use -- a replayed MCAD lookup resolves a SYNTHETIC decedent name
+# (the anonymized fixture's own party name, not the real one), so an
+# unguarded write here would put a fabricated address onto a real case row
+# even when the case/party upserts that preceded it were correctly refused.
 _MCAD_UPDATE_SQL = """
 UPDATE cases
 SET prop_street = %(prop_street)s, prop_city = %(prop_city)s,
@@ -173,6 +178,7 @@ SET prop_street = %(prop_street)s, prop_city = %(prop_city)s,
     mailing_street = %(mailing_street)s, mailing_city = %(mailing_city)s,
     mailing_state = %(mailing_state)s, mailing_zip = %(mailing_zip)s
 WHERE case_number = %(case_number)s
+    AND provenance_write_allowed(cases.provenance, %(provenance)s)
 """
 
 
@@ -195,11 +201,19 @@ def _find_decedent(parties: list[Party]) -> Party | None:
     return decedent
 
 
-def _apply_mcad_enrichment(conn, case_number: str, enrichment: dict) -> None:
+def _apply_mcad_enrichment(conn, case_number: str, enrichment: dict, *, provenance: str) -> None:
     """Persist a successful MCAD lookup's property/mailing fields onto the
     already-upserted `cases` row. Runs on the SAME connection/transaction as
     the case/party upsert it follows -- no extra `pool.connection()` round
-    trip, no separate commit."""
+    trip, no separate commit.
+
+    `provenance` (260807-vfx) is keyword-only with NO default -- this
+    function has exactly one caller (`_process_item`), so requiring it is
+    strictly better than defaulting it: a replayed MCAD lookup resolves a
+    SYNTHETIC decedent name, so an unguarded write here would put a
+    fabricated address on a real case row even when every case/party upsert
+    was correctly refused. See `_MCAD_UPDATE_SQL`'s own comment.
+    """
     conn.execute(
         _MCAD_UPDATE_SQL,
         {
@@ -212,6 +226,7 @@ def _apply_mcad_enrichment(conn, case_number: str, enrichment: dict) -> None:
             "mailing_city": enrichment.get("mailing_city") or "",
             "mailing_state": enrichment.get("mailing_state") or "",
             "mailing_zip": enrichment.get("mailing_zip") or "",
+            "provenance": provenance,
         },
     )
 
@@ -237,9 +252,18 @@ def _process_item(
     enricher: "McadEnricher",
     pool: "ConnectionPool",
     bucket: "RateLimiter",
+    *,
+    provenance: str,
 ) -> None:
     """Run one claimed item's fetch -> parse -> (MCAD) -> upsert -> complete
-    body, mapping errors per D-09 (see module docstring)."""
+    body, mapping errors per D-09 (see module docstring).
+
+    `provenance` (260807-vfx) is keyword-only with NO default -- `worker_loop`
+    derives it once per thread from its own `engine` argument and passes it
+    here; there is no code path into this function that leaves provenance
+    unnamed (pinned by the AST call-site gate,
+    `tests/test_upsert_provenance_guard.py`).
+    """
     try:
         bucket.acquire("odyssey")
         html = source.fetch_detail(item.case_id)
@@ -249,10 +273,10 @@ def _process_item(
         enrichment = _maybe_enrich(case, enricher, bucket)
 
         with pool.connection() as conn:
-            upsert_case(conn, case)
-            upsert_parties(conn, case)
+            upsert_case(conn, case, provenance=provenance)
+            upsert_parties(conn, case, provenance=provenance)
             if enrichment:
-                _apply_mcad_enrichment(conn, case.case_number, enrichment)
+                _apply_mcad_enrichment(conn, case.case_number, enrichment, provenance=provenance)
 
         complete_item(pool, item.id, item.lease_token)
     except (ParserDriftError, IncompleteCaseError, SessionUnauthorizedError) as exc:
@@ -338,16 +362,21 @@ def worker_loop(
     recorded `finalize.py`'s own default (`DEFAULT_ENGINE`, `"httpx"`)
     regardless of what `--engine`/`--replay` `main()` actually selected;
     `main()` now passes the same `engine` variable its `source_builder`
-    closure already captures.
+    closure already captures. 260807-vfx: that same `engine` value now ALSO
+    decides whether this worker's writes may overwrite a live row --
+    `provenance_for_engine(engine)` is derived exactly once here, before the
+    claim loop, so the honest `job_runs.engine` label and the write guard
+    can never disagree.
     """
     stop_event = stop_event or threading.Event()
+    provenance = provenance_for_engine(engine)
     while not stop_event.is_set():
         items = claim_next(pool, job_id, worker_id, batch_size=1)
         if not items:
             stop_event.wait(poll_interval)
             continue
         item = items[0]
-        _process_item(item, source, enricher, pool, bucket)
+        _process_item(item, source, enricher, pool, bucket, provenance=provenance)
         if redis_client is not None:
             publish_progress(redis_client, item.job_id)
         finalized = maybe_finalize(pool, item.job_id, engine=engine)

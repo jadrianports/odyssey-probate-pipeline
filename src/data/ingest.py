@@ -24,6 +24,10 @@ number (`26-NNNNN-P`) is visible in the CaseDetail page itself, in the
 HTML here rather than left blank -- a blank `case_number` for every
 fixture would collide every case onto the same `ON CONFLICT (case_number)`
 row and silently break the per-row tally this module exists to produce.
+This is precisely why the ingest path names its provenance (260807-vfx):
+these fixtures carry REAL case numbers, so a replay run over rows that
+came from a live harvest is refused rather than silently applied -- see
+`src/data/upsert.py`'s module docstring for the full guard mechanism.
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ from src.common.logging import get_logger, log_failure
 from src.data.migrate import run_migrations
 from src.data.pool import build_pool
 from src.data.refresh import refresh_crm_export
-from src.data.upsert import upsert_case, upsert_parties
+from src.data.upsert import provenance_for_engine, upsert_case, upsert_parties
 from src.sources.odyssey.errors import IncompleteCaseError, ParserDriftError
 from src.sources.odyssey.parser import parse_case_detail
 
@@ -120,6 +124,10 @@ def ingest_fixtures(
     """
     _now = now or (lambda: datetime.now(timezone.utc))
     fixture_dir = fixture_dir or _DEFAULT_FIXTURE_DIR
+    # 260807-vfx: named once, from the same `engine` value this run records
+    # on `job_runs.engine` below -- so the honest engine label and the write
+    # guard can never disagree (mirrors src/queue/worker.py::worker_loop).
+    provenance = provenance_for_engine(engine)
 
     started_at = _now()
 
@@ -143,13 +151,21 @@ def ingest_fixtures(
 
         cases_found += 1
         with pool.connection() as conn:
-            case_result = upsert_case(conn, case)
-            upsert_parties(conn, case)
+            case_result = upsert_case(conn, case, provenance=provenance)
+            upsert_parties(conn, case, provenance=provenance)
 
         if case_result.status == "inserted":
             cases_new += 1
         elif case_result.status == "updated":
             cases_changed += 1
+        elif case_result.status == "refused":
+            # 260807-vfx: a provenance-refused write is folded into
+            # cases_unchanged -- the honest bucket, since the stored row
+            # genuinely did not change. `JobRunSummary`'s column set stays
+            # untouched by design; the operator-visible signal for a
+            # refusal is the single case-level WARNING `upsert.py` emits
+            # where the actual decision is made, not a `job_runs` column.
+            cases_unchanged += 1
         else:
             cases_unchanged += 1
 
