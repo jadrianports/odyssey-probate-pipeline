@@ -22,6 +22,11 @@ import time
 
 REPLAY_WINDOW_SECONDS = 300  # D-21: plain constant, no env knob.
 
+# A real unix-seconds timestamp is 10 digits; 20 is generous headroom that still
+# keeps `int()` clear of CPython's 4300-digit `int(str)` conversion limit, which
+# raises ValueError rather than returning a number.
+_MAX_TIMESTAMP_DIGITS = 20
+
 _DEV_DEFAULT_SECRET = "dev-only-webhook-secret-change-me"  # D-07, mirrors JWT_SECRET's dev-default shape.
 
 
@@ -66,6 +71,31 @@ def _parse_header(header: str) -> tuple[str | None, list[str]]:
     return timestamp_value, candidates
 
 
+def _is_int_safe(value: str) -> bool:
+    """True only for strings `int()` is guaranteed to accept without raising.
+
+    `str.isdigit()` alone is NOT sufficient and was the original bug here: it
+    returns True for superscript ("²") and circled ("①") numerics that
+    `int()` rejects with ValueError, and it says nothing about length, so a
+    5000-digit `t=` also reached `int()` and raised. Both cases are
+    attacker-controlled header text, and `verify()` documents itself as never
+    raising -- so the guard has to be ASCII-only *and* length-bounded. A leading
+    `-` is tolerated so a negative timestamp still reaches the replay-window
+    check (which rejects it) instead of short-circuiting on a different branch.
+
+    This module carries no `except` clauses of any kind (see module docstring --
+    tests/test_no_silent_except.py pins that statically), so this is a guard,
+    not a caught exception.
+    """
+    digits = value[1:] if value.startswith("-") else value
+    return (
+        bool(digits)
+        and digits.isascii()
+        and digits.isdigit()
+        and len(digits) <= _MAX_TIMESTAMP_DIGITS
+    )
+
+
 def verify(header: str, body: bytes, secrets: list[str], *, now: int | None = None) -> bool:
     """The README recipe, verbatim (D-05/D-06). `secrets` is caller-
     supplied so a consumer holding only ONE secret (e.g. only the old one,
@@ -74,7 +104,7 @@ def verify(header: str, body: bytes, secrets: list[str], *, now: int | None = No
     malformed `t=`/`v1=` field (WBHK-01 empty)."""
     now = now if now is not None else int(time.time())
     timestamp_value, candidates = _parse_header(header)
-    if timestamp_value is None or not candidates or not timestamp_value.lstrip("-").isdigit():
+    if timestamp_value is None or not candidates or not _is_int_safe(timestamp_value):
         return False
     timestamp = int(timestamp_value)
     if abs(now - timestamp) > REPLAY_WINDOW_SECONDS:

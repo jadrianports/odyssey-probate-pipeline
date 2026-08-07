@@ -8,6 +8,12 @@ README's "Verifying webhook signatures" section.
 """
 from __future__ import annotations
 
+import pathlib
+import re
+import time
+
+import pytest
+
 from src.webhook.signing import build_signature_header, verify
 
 # D-06 worked test vector -- pinned as an exact digest literal, computed
@@ -99,3 +105,101 @@ def test_malformed_header_fails_closed(monkeypatch):
     assert verify(f"t={_TIMESTAMP}", _BODY, [_SECRET], now=_TIMESTAMP) is False
     # Completely empty header.
     assert verify("", _BODY, [_SECRET], now=_TIMESTAMP) is False
+
+
+# Every header below is attacker-controlled text that must produce `False`, not
+# an exception. The last three are regressions: `verify()` originally guarded
+# with `timestamp_value.lstrip("-").isdigit()`, and `str.isdigit()` returns True
+# for superscript/circled unicode numerics that `int()` rejects, and imposes no
+# length bound -- so `int()` also hit CPython's 4300-digit conversion limit.
+# Found 2026-08-07 by the retroactive Phase 8 security audit (T-08-06).
+_MALFORMED_HEADERS = [
+    ("empty_header", ""),
+    ("no_t_field", "v1=deadbeef"),
+    ("no_v1_field", f"t={_TIMESTAMP}"),
+    ("empty_t_value", "t=,v1=deadbeef"),
+    ("non_numeric_t", "t=abc,v1=deadbeef"),
+    ("whitespace_t", "t= ,v1=deadbeef"),
+    ("float_t", "t=1700000000.5,v1=deadbeef"),
+    ("negative_t", "t=-5,v1=deadbeef"),
+    ("no_equals_anywhere", "garbage"),
+    ("superscript_two_t", "t=²,v1=deadbeef"),
+    ("circled_one_t", "t=①,v1=deadbeef"),
+    ("arabic_indic_two_t", "t=٢,v1=deadbeef"),
+    ("t_exceeds_int_str_limit", "t=" + "9" * 5000 + ",v1=deadbeef"),
+]
+
+
+@pytest.mark.parametrize("label,header", _MALFORMED_HEADERS, ids=[c[0] for c in _MALFORMED_HEADERS])
+def test_verify_returns_false_and_never_raises(monkeypatch, label, header):
+    """`verify()`'s docstring promises it never raises. Pin that per-input."""
+    _clean_env(monkeypatch)
+    assert verify(header, _BODY, [_SECRET], now=_TIMESTAMP) is False
+
+
+def _readme_recipe():
+    """Extract the consumer recipe from README.md and exec it.
+
+    This is the test that was missing. The README asserts the snippet is
+    behaviourally equivalent to `verify()`; nothing executed the snippet, so it
+    drifted -- the published version raised KeyError/ValueError on five
+    trivially-reachable malformed headers while `verify()` correctly returned
+    False. Executing the real published bytes is the only way that claim stays
+    honest.
+    """
+    readme = pathlib.Path(__file__).resolve().parents[1] / "README.md"
+    text = readme.read_text(encoding="utf-8")
+
+    heading = "## Verifying webhook signatures"
+    assert heading in text, f"README.md no longer contains {heading!r}"
+    after = text.split(heading, 1)[1]
+
+    blocks = re.findall(r"```python\n(.*?)```", after, re.DOTALL)
+    assert blocks, "no ```python block found under the README's verification section"
+    snippet = blocks[0]
+    assert "def verify_webhook(" in snippet, "first python block is not the verify recipe"
+
+    namespace: dict = {}
+    exec(compile(snippet, "README.md::verify_webhook", "exec"), namespace)  # noqa: S102
+    return namespace["verify_webhook"]
+
+
+def test_readme_recipe_matches_verify_on_the_worked_vector(monkeypatch):
+    _clean_env(monkeypatch)
+    verify_webhook = _readme_recipe()
+    header = build_signature_header(_TIMESTAMP, _BODY)
+    # The recipe reads the wall clock, so freeze it onto the pinned vector.
+    monkeypatch.setattr(time, "time", lambda: float(_TIMESTAMP))
+    assert verify_webhook(header, _BODY, _SECRET) is True
+    assert verify(header, _BODY, [_SECRET], now=_TIMESTAMP) is True
+
+
+@pytest.mark.parametrize("label,header", _MALFORMED_HEADERS, ids=[c[0] for c in _MALFORMED_HEADERS])
+def test_readme_recipe_fails_closed_exactly_like_verify(monkeypatch, label, header):
+    """Doc/code parity on the property that matters: the fail-closed answer.
+
+    A consumer copy-pastes this snippet into an unauthenticated HTTP endpoint.
+    If it raises instead of returning False, that is a remote 500 on their
+    endpoint, reachable by anyone who can POST a header.
+    """
+    _clean_env(monkeypatch)
+    verify_webhook = _readme_recipe()
+    monkeypatch.setattr(time, "time", lambda: float(_TIMESTAMP))
+    assert verify_webhook(header, _BODY, _SECRET) is False
+    assert verify(header, _BODY, [_SECRET], now=_TIMESTAMP) is False
+
+
+def test_readme_recipe_rejects_a_tampered_body(monkeypatch):
+    _clean_env(monkeypatch)
+    verify_webhook = _readme_recipe()
+    header = build_signature_header(_TIMESTAMP, _BODY)
+    monkeypatch.setattr(time, "time", lambda: float(_TIMESTAMP))
+    assert verify_webhook(header, _BODY + b" ", _SECRET) is False
+
+
+def test_readme_recipe_rejects_a_stale_timestamp(monkeypatch):
+    _clean_env(monkeypatch)
+    verify_webhook = _readme_recipe()
+    header = build_signature_header(_TIMESTAMP, _BODY)
+    monkeypatch.setattr(time, "time", lambda: float(_TIMESTAMP + 301))
+    assert verify_webhook(header, _BODY, _SECRET) is False

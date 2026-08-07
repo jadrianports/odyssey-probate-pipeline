@@ -126,7 +126,9 @@ CI stays default-profile-only — no n8n container runs in the CI gate. The loop
 
 Every completion webhook carries an `X-Odyssey-Signature` header shaped like `t=<unix-seconds>,v1=<hex-hmac-sha256>`. During a secret rotation window (see below) a second `v1=` entry appears, signed with the previous secret, so a consumer holding either secret verifies.
 
-The recipe below is stdlib-only Python (`hmac`/`hashlib`/`time`, zero dependencies) and is byte-for-byte the same logic `src/webhook/signing.py::verify()` implements -- this repo's own unit tests (`tests/test_webhook_signing.py`) assert against the exact same worked test vector shown here, so docs and code provably agree:
+The recipe below is stdlib-only Python (`hmac`/`hashlib`/`time`, zero dependencies) and is behaviourally equivalent to `src/webhook/signing.py::verify()` -- same header shape, same signed string, same 300s window, same constant-time compare, and the same fail-closed answer on every malformed header. That equivalence is not a claim you have to take on trust: `tests/test_webhook_signing.py` extracts this exact code block out of this README, executes it, and asserts it returns the same value as `verify()` across a table of well-formed *and* malformed inputs -- so if the snippet and the implementation ever diverge, CI fails. It also asserts against the same worked test vector shown below.
+
+(The two are not byte-identical: `verify()` additionally takes a caller-supplied secret list, to verify a dual-signed header during a rotation window, and an injectable `now` for testing. The snippet is the single-secret consumer case.)
 
 ```python
 import hmac
@@ -135,14 +137,33 @@ import time
 
 REPLAY_WINDOW_SECONDS = 300
 
+MAX_TIMESTAMP_DIGITS = 20  # keeps int() clear of CPython's 4300-digit limit
+
 def verify_webhook(header: str, raw_body: bytes, secret: str) -> bool:
-    fields = dict(p.split("=", 1) for p in header.split(",") if "=" in p)
-    timestamp = int(fields["t"])
+    timestamp_value = None
+    candidates = []
+    for part in header.split(","):
+        key, _, value = part.partition("=")
+        if key == "t" and timestamp_value is None:
+            timestamp_value = value
+        elif key == "v1":
+            candidates.append(value)
+
+    # Fail closed on anything malformed -- this endpoint is unauthenticated, so
+    # a bad header must return False, never raise. str.isdigit() alone is not
+    # enough: it accepts "2"/"(1)"-style unicode numerics that int() rejects.
+    if timestamp_value is None or not candidates:
+        return False
+    if not (timestamp_value.isascii() and timestamp_value.isdigit()):
+        return False
+    if len(timestamp_value) > MAX_TIMESTAMP_DIGITS:
+        return False
+
+    timestamp = int(timestamp_value)
     if abs(int(time.time()) - timestamp) > REPLAY_WINDOW_SECONDS:
         return False
     signed_string = f"{timestamp}.".encode() + raw_body
     expected = hmac.new(secret.encode(), signed_string, hashlib.sha256).hexdigest()
-    candidates = [p.split("=", 1)[1] for p in header.split(",") if p.startswith("v1=")]
     return any(hmac.compare_digest(expected, candidate) for candidate in candidates)
 ```
 
