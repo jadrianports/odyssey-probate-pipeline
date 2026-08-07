@@ -677,3 +677,54 @@ def test_wait_for_job_terminal_marks_job_degraded_when_every_worker_dies(db, pg_
     # The item was never claimed -- it stays `pending`, proving the job was
     # marked degraded because the pool died, not because work completed.
     assert item_status == "pending"
+
+
+# -- 13-REVIEW.md WR-02: main() must not leak resources opened before the -- --
+# -- try/finally block that used to guard them --
+
+
+def test_main_closes_every_opened_resource_when_replay_fixture_load_fails(monkeypatch):
+    """WR-02 (13-REVIEW.md): before the fix, the only `try/finally` in
+    `main()` wrapped job execution -- everything opened during resource
+    construction (`pool`, `redis_client`, `mcad_client`) ran *before* that
+    `try:`, so a failure raised during construction (here, a corrupted or
+    missing replay fixture set surfacing from `load_replay_fixtures()`)
+    propagated straight past every `.close()` call. This simulates exactly
+    that: the fixture loader raises after `pool`, `redis_client`, and
+    `mcad_client` are all already open, and asserts all three still get
+    closed."""
+    closed = {"pool": False, "redis": False, "mcad": False}
+
+    class _FakePool:
+        def close(self):
+            closed["pool"] = True
+
+    class _FakeRedisClient:
+        def register_script(self, _script):
+            return lambda *a, **k: 0.0
+
+        def close(self):
+            closed["redis"] = True
+
+    class _FakeHttpxClient:
+        def close(self):
+            closed["mcad"] = True
+
+    monkeypatch.setattr(worker_module, "run_migrations", lambda dsn=None: None)
+    monkeypatch.setattr(worker_module, "build_pool", lambda dsn=None: _FakePool())
+    monkeypatch.setattr(
+        worker_module.redis_module.Redis,
+        "from_url",
+        staticmethod(lambda *a, **k: _FakeRedisClient()),
+    )
+    monkeypatch.setattr(worker_module.httpx, "Client", lambda *a, **k: _FakeHttpxClient())
+
+    def _raise_missing_fixtures():
+        raise FileNotFoundError("replay fixtures missing")
+
+    monkeypatch.setattr(worker_module, "load_replay_fixtures", _raise_missing_fixtures)
+
+    with pytest.raises(FileNotFoundError):
+        worker_module.main(["--replay", "--job-id", "1"])
+
+    assert closed == {"pool": True, "redis": True, "mcad": True}

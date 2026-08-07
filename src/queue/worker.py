@@ -723,86 +723,105 @@ def main(argv: list[str] | None = None) -> int:
     dsn = os.environ.get("DATABASE_URL")
     run_migrations(dsn=dsn)
 
+    # WR-02 (13-REVIEW.md): every resource opened below must get a matching
+    # close even if a *later* construction step raises -- e.g. a malformed
+    # REDIS_URL raising inside `Redis.from_url`, or `load_replay_fixtures()`
+    # raising when the replay fixture set is missing/corrupted. Each
+    # try/finally below is scoped to close only the resource(s) already
+    # open at that nesting level, so a failure at any point unwinds cleanly
+    # instead of leaking connections past `pool.close()`/`redis_client.close()`
+    # /`mcad_client.close()`.
     pool = build_pool(dsn=dsn)
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-    redis_client = redis_module.Redis.from_url(redis_url, decode_responses=True)
-    bucket = RedisTokenBucket(redis_client, ODYSSEY_RATE_PER_SEC, ODYSSEY_BURST)
-    mcad_bucket = RedisTokenBucket(redis_client, MCAD_RATE_PER_SEC, MCAD_BURST)
-
-    mcad_client = httpx.Client()
-    accessor = McadTokenAccessor(mcad_client, mcad_bucket)
-    enricher = McadEnricher(mcad_client, accessor, mcad_bucket)
-
-    # `build_engine` is what `build_source` actually constructs a transport
-    # for -- factory.py's own accepted-engines tuple only names the two real
-    # engines, so this value must stay the bare engine name regardless of
-    # replay. `recorded_engine`
-    # (D-39/D-40, 06-05-PLAN.md) is the separate, honest value written to
-    # `job_runs.engine` at finalize time: a replayed run's sub-second
-    # duration attributed to a bare "httpx" engine would, once a reviewer
-    # understood it was a fixture replay, discount every other number in
-    # the repo, so this diverges from `build_engine` on the replay branch --
-    # RunHistory.tsx renders whatever GET /jobs reports verbatim (D-41), so
-    # this recorded value is the whole fix.
-    build_engine = "httpx" if args.replay else args.engine
-    recorded_engine = "httpx-replay" if args.replay else args.engine
-    transport = FixtureReplayTransport(load_replay_fixtures()) if args.replay else None
-
-    def source_builder() -> "OdysseySource":
-        return build_source(engine=build_engine, throttle=bucket, transport=transport)
-
     try:
-        if args.job_id is not None:
-            logger.info(
-                "worker pool starting (one-job mode)",
-                extra={
-                    "job_id": args.job_id,
-                    "concurrency": args.concurrency,
-                    "engine": recorded_engine,
-                    "replay": args.replay,
-                },
-            )
-            _run_one_job_to_terminal(
-                pool,
-                bucket,
-                enricher,
-                args.job_id,
-                concurrency=args.concurrency,
-                source_builder=source_builder,
-                redis_client=redis_client,
-                engine=recorded_engine,
-            )
-            logger.info("worker pool finished", extra={"job_id": args.job_id})
-        else:
-            logger.info(
-                "worker daemon starting (poll mode)",
-                extra={
-                    "concurrency": args.concurrency,
-                    "engine": recorded_engine,
-                    "replay": args.replay,
-                    "poll_interval": args.poll_interval,
-                },
-            )
-            while True:
-                job_id = _select_next_pending_job(pool)
-                if job_id is None:
-                    time.sleep(args.poll_interval)
-                    continue
-                logger.info("daemon selected next pending job", extra={"job_id": job_id})
-                _run_one_job_to_terminal(
-                    pool,
-                    bucket,
-                    enricher,
-                    job_id,
-                    concurrency=args.concurrency,
-                    source_builder=source_builder,
-                    redis_client=redis_client,
-                    engine=recorded_engine,
+        redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+        redis_client = redis_module.Redis.from_url(redis_url, decode_responses=True)
+        try:
+            bucket = RedisTokenBucket(redis_client, ODYSSEY_RATE_PER_SEC, ODYSSEY_BURST)
+            mcad_bucket = RedisTokenBucket(redis_client, MCAD_RATE_PER_SEC, MCAD_BURST)
+
+            mcad_client = httpx.Client()
+            try:
+                accessor = McadTokenAccessor(mcad_client, mcad_bucket)
+                enricher = McadEnricher(mcad_client, accessor, mcad_bucket)
+
+                # `build_engine` is what `build_source` actually constructs a
+                # transport for -- factory.py's own accepted-engines tuple
+                # only names the two real engines, so this value must stay
+                # the bare engine name regardless of replay. `recorded_engine`
+                # (D-39/D-40, 06-05-PLAN.md) is the separate, honest value
+                # written to `job_runs.engine` at finalize time: a replayed
+                # run's sub-second duration attributed to a bare "httpx"
+                # engine would, once a reviewer understood it was a fixture
+                # replay, discount every other number in the repo, so this
+                # diverges from `build_engine` on the replay branch --
+                # RunHistory.tsx renders whatever GET /jobs reports verbatim
+                # (D-41), so this recorded value is the whole fix.
+                build_engine = "httpx" if args.replay else args.engine
+                recorded_engine = "httpx-replay" if args.replay else args.engine
+                transport = (
+                    FixtureReplayTransport(load_replay_fixtures()) if args.replay else None
                 )
-                logger.info("daemon finished job, resuming poll", extra={"job_id": job_id})
+
+                def source_builder() -> "OdysseySource":
+                    return build_source(engine=build_engine, throttle=bucket, transport=transport)
+
+                if args.job_id is not None:
+                    logger.info(
+                        "worker pool starting (one-job mode)",
+                        extra={
+                            "job_id": args.job_id,
+                            "concurrency": args.concurrency,
+                            "engine": recorded_engine,
+                            "replay": args.replay,
+                        },
+                    )
+                    _run_one_job_to_terminal(
+                        pool,
+                        bucket,
+                        enricher,
+                        args.job_id,
+                        concurrency=args.concurrency,
+                        source_builder=source_builder,
+                        redis_client=redis_client,
+                        engine=recorded_engine,
+                    )
+                    logger.info("worker pool finished", extra={"job_id": args.job_id})
+                else:
+                    logger.info(
+                        "worker daemon starting (poll mode)",
+                        extra={
+                            "concurrency": args.concurrency,
+                            "engine": recorded_engine,
+                            "replay": args.replay,
+                            "poll_interval": args.poll_interval,
+                        },
+                    )
+                    while True:
+                        job_id = _select_next_pending_job(pool)
+                        if job_id is None:
+                            time.sleep(args.poll_interval)
+                            continue
+                        logger.info(
+                            "daemon selected next pending job", extra={"job_id": job_id}
+                        )
+                        _run_one_job_to_terminal(
+                            pool,
+                            bucket,
+                            enricher,
+                            job_id,
+                            concurrency=args.concurrency,
+                            source_builder=source_builder,
+                            redis_client=redis_client,
+                            engine=recorded_engine,
+                        )
+                        logger.info(
+                            "daemon finished job, resuming poll", extra={"job_id": job_id}
+                        )
+            finally:
+                mcad_client.close()
+        finally:
+            redis_client.close()
     finally:
-        mcad_client.close()
-        redis_client.close()
         pool.close()
 
     return 0
