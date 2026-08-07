@@ -63,7 +63,23 @@ _PHONE_CANDIDATE_RE = re.compile(r"\b(?:\d{3}[-.]?)?\d{3}[-.]?\d{4}\b")
 
 # Same DOD/DOB label + MM/DD/YYYY value shape as the legacy regex
 # (montgomery_probate_odyssey_mctx_org.py:638, :748).
-_DATE_LABEL_RE = re.compile(r"(?:DOD|DOB):\s*(\d{2}/\d{2}/\d{4})")
+#
+# Widened (2026-08-07, retroactive Phase 10/12 security audit): the abbreviated
+# `DOD:`/`DOB:` labels are the *portal HTML* shape. This repo's own CRM export
+# writes the spelled-out form instead -- `src/export/csv_writer.py` fills the
+# `Notes` column with `"Date of Death: MM/DD/YYYY"` -- so every date of death in
+# the committed anonymized CSV (EVID-03) sat outside this gate entirely: an
+# unsynthetic date injected into that column produced zero findings while the
+# identical value labelled `DOD:` was caught. A date of death is PII the phase's
+# own threat register names explicitly (T-10-27/T-10-32: "no name, address,
+# caption, phone or date of death appears"), and this module is layer 2 of a
+# two-layer defence, so a surface layer 1 substitutes but layer 2 cannot see is
+# "defense in depth in name only" -- the exact failure this module's docstring
+# warns against. IGNORECASE so a lowercased prose variant cannot reopen the gap.
+_DATE_LABEL_RE = re.compile(
+    r"(?:DOD|DOB|Date\s+of\s+Death|Date\s+of\s+Birth):\s*(\d{2}/\d{2}/\d{4})",
+    re.IGNORECASE,
+)
 
 _AKA_SPLIT_RE = re.compile(r"\s+[Aa]lso\s+[Kk]nown\s+[Aa]s\b")
 

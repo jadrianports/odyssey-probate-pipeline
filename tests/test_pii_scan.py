@@ -643,3 +643,97 @@ def test_scan_text_csv_confidential_marker_in_address_column_produces_no_finding
     }
     findings = scan_text(_csv_text(row), source="<csv>")
     assert findings == []
+
+
+# A date `fake_date_for` structurally cannot emit: day 31 (its range stops at 28)
+# and year 1975 (its range starts at 1990). So a finding here can only come from
+# the date scanner recognising the label, never from the value coincidentally
+# looking unsynthetic.
+_UNSYNTHETIC_DOD = "10/31/1975"
+
+
+def test_unsynthetic_date_is_outside_the_synthetic_output_space():
+    """Guard the guard: if fake_date_for's range ever widens to include this
+    value, every assertion below would pass vacuously."""
+    from src.anonymize.ci_scan import _date_in_synthetic_output_space
+
+    assert _date_in_synthetic_output_space(_UNSYNTHETIC_DOD) is False
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "DOD",
+        "DOB",
+        "Date of Death",
+        "Date of Birth",
+        "date of death",
+        "Date  of   Death",
+    ],
+)
+def test_scan_dates_catches_every_date_of_death_label_shape(label):
+    """Regression: `_DATE_LABEL_RE` originally matched only the abbreviated
+    `DOD:`/`DOB:` portal-HTML labels, so the spelled-out form this repo's own CSV
+    exporter writes was invisible to the gate. Found 2026-08-07 by the retroactive
+    Phase 10/12 security audit (T-10-42 class).
+    """
+    findings = scan_text(f"prose {label}: {_UNSYNTHETIC_DOD} more prose", source="<text>")
+    assert [f.pattern for f in findings] == ["dod"]
+
+
+def test_scan_text_csv_notes_column_date_of_death_is_scanned():
+    """The live surface the label gap actually exposed.
+
+    `src/export/csv_writer.py` fills the `Notes` column with
+    `"Date of Death: MM/DD/YYYY"`. `Notes` is not in `_CSV_NAME_COLUMNS` or
+    `_CSV_ADDRESS_COLUMNS`, so the column-anchored CSV scanner never inspects it --
+    the text-global date scanner is the only thing standing between a real date of
+    death and a committed artifact. Before the fix this produced zero findings.
+    """
+    row = {
+        "Case Number": "26-99999-P",
+        "Notes": f"Date of Death: {_UNSYNTHETIC_DOD}",
+    }
+    findings = scan_text(_csv_text(row), source="<csv>")
+    assert [f.pattern for f in findings] == ["dod"]
+
+
+def test_scan_text_csv_notes_column_synthetic_date_of_death_is_clean():
+    """The other half: a date inside fake_date_for's output space must NOT trip the
+    widened label, or the whole committed 212-row CSV would fail CI. (Its 144
+    `Date of Death:` values are all synthetic -- verified during the audit.)
+    """
+    row = {
+        "Case Number": "26-99999-P",
+        "Notes": "Date of Death: 05/10/2021",
+    }
+    findings = scan_text(_csv_text(row), source="<csv>")
+    assert findings == []
+
+
+def test_committed_anonymized_csv_notes_dates_are_all_synthetic():
+    """Fixture-level: assert the artifact actually on disk is clean, not merely
+    that the scanner would catch it if it weren't. Non-vacuity guarded -- a CSV
+    that stopped carrying Notes dates would fail rather than silently pass.
+    """
+    from src.anonymize.ci_scan import _date_in_synthetic_output_space
+
+    csv_paths = sorted(Path("benchmarks").glob("*-anonymized.csv"))
+    assert csv_paths, "no committed anonymized CSV found under benchmarks/"
+
+    prefix = "Date of Death: "
+    total = 0
+    offenders = []
+    for path in csv_paths:
+        rows = list(csv.reader(io.StringIO(path.read_text(encoding="utf-8"))))
+        notes_index = rows[0].index("Notes")
+        for line_no, row in enumerate(rows[1:], start=2):
+            value = row[notes_index] if len(row) > notes_index else ""
+            if not value.startswith(prefix):
+                continue
+            total += 1
+            if not _date_in_synthetic_output_space(value[len(prefix) :]):
+                offenders.append(f"{path}:{line_no}")
+
+    assert total > 0, "no `Date of Death:` values found -- non-vacuity guard tripped"
+    assert offenders == [], f"unsynthetic date(s) of death committed: {offenders}"
