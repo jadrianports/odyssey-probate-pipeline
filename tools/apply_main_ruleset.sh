@@ -62,9 +62,26 @@ echo "Ruleset name:       $RULESET_NAME"
 echo
 
 # --- Step 2: look up any existing ruleset with this name --------------------
+# WR-03 (13-REVIEW.md): don't blanket-swallow the exit code with `|| true` --
+# that would convert a transient network failure, an expired/insufficiently
+# -scoped token, or GitHub API rate limiting into the same empty-EXISTING_ID
+# outcome as "no ruleset with this name exists yet", defeating this script's
+# own idempotency guarantee (D-09) by falling through to a duplicate POST.
 echo "Resolving any existing ruleset named '$RULESET_NAME'..."
-EXISTING_ID="$(gh api "repos/${OWNER_REPO}/rulesets" \
-  --jq ".[] | select(.name==\"${RULESET_NAME}\") | .id" || true)"
+if ! EXISTING_ID="$(gh api "repos/${OWNER_REPO}/rulesets" \
+  --jq ".[] | select(.name==\"${RULESET_NAME}\") | .id")"; then
+  echo "FATAL: could not list existing rulesets for ${OWNER_REPO} -- aborting rather than risking a duplicate create." >&2
+  exit 1
+fi
+
+# Guard against more than one existing ruleset of the same name (e.g. from a
+# prior run of the exact `|| true` bug this fixes): a multi-line EXISTING_ID
+# would otherwise build a malformed `rulesets/<id1>\n<id2>` PUT URL below.
+if [ "$(printf '%s\n' "$EXISTING_ID" | grep -c '^[0-9]\+$' || true)" -gt 1 ]; then
+  echo "FATAL: found more than one existing ruleset named '$RULESET_NAME' -- resolve the duplicate by hand before re-running." >&2
+  echo "$EXISTING_ID" >&2
+  exit 1
+fi
 
 # --- Step 3: create (POST) if none exists, update (PUT) if one does --------
 # `--method` is stated explicitly on both calls: sending a request body from
