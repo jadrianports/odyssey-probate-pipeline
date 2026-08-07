@@ -119,7 +119,7 @@ def build_webhook_payload(pool: "ConnectionPool", job_id: int) -> dict:
 # character class a party name, an address, a case caption, or an HTML
 # excerpt would carry, which is the whole point: none of those may ever
 # leave the repo boundary over the wire.
-_CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 # The sentinel deliberately satisfies `_CASE_ID_PATTERN` itself, so the
 # guard is idempotent (replacing an already-replaced value is a no-op).

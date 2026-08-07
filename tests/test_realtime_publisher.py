@@ -329,6 +329,17 @@ def test_drift_payload_replaces_a_malformed_case_id_with_the_sentinel():
     assert "SMITH, JOHN <b>" not in rendered
 
 
+def test_safe_case_id_rejects_a_trailing_newline_suffixed_value():
+    """WR-01 regression: Python's `$` anchor (without `re.MULTILINE`) matches
+    immediately before a trailing newline, not only at the true end of
+    string -- so a naive `^...$` pattern would let `"1234\n"` pass through
+    unsanitized. `_CASE_ID_PATTERN` must use `\\Z` instead, which anchors
+    only at the true end of string."""
+    from src.realtime.publisher import _MALFORMED_CASE_ID, _safe_case_id
+
+    assert _safe_case_id("1234\n") == _MALFORMED_CASE_ID
+
+
 def test_drift_payload_preserves_affected_count_when_ids_are_replaced():
     """Two distinct malformed ids yield two sentinel entries -- the count
     stays truthful about how many cases were implicated even though their
