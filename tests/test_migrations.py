@@ -57,7 +57,9 @@ def test_all_migrations_applied_and_recorded(db):
     on disk -- proven by exactly those rows in `schema_migrations`. Phase 3
     Plan 01 adds 0005/0006/0007 to the original four; Phase 4 Plan 01 adds
     0008 (users table, D-01); Phase 11 Plan 04 adds 0009 (`job_runs`
-    completeness snapshot columns, D-21) (DATA-02 apply-once).
+    completeness snapshot columns, D-21) (DATA-02 apply-once); quick task
+    260807-vfx adds 0010 (`cases.provenance` + the two SQL write-guard
+    functions that stop a replay job from overwriting a live-harvested row).
     """
     with db.cursor() as cur:
         cur.execute("SELECT filename FROM schema_migrations ORDER BY filename")
@@ -72,6 +74,7 @@ def test_all_migrations_applied_and_recorded(db):
         "0007_alter_job_runs.sql",
         "0008_create_users.sql",
         "0009_alter_job_runs_completeness.sql",
+        "0010_alter_cases_provenance.sql",
     ]
 
 
