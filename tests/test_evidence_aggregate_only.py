@@ -282,6 +282,60 @@ def test_completeness_numerator_sql_constants_follow_contract_order():
     assert tuple(_COMPLETENESS_NUMERATOR_SQL_BY_FIELD.keys()) == CRM_LOAD_BEARING_FIELDS
 
 
+def _references_table(sql: str, table: str) -> bool:
+    """True if `sql` references `table` as a table, however it is spelled.
+
+    Hardened 2026-08-07 (retroactive Phase 10/12 security audit). This check
+    previously asked `"from cases" not in sql.lower()` and `"join cases" not in
+    ...`, which five real SQL shapes evade while still reading the table:
+
+        FROM job_runs, cases c    -- old-style comma/implicit join
+        FROM  cases               -- any extra whitespace
+        FROM\\ncases               -- a newline between keyword and table
+        FROM public.cases         -- schema-qualified
+        FROM work_items, parties  -- same comma form, other table
+
+    No allowlisted function was exploiting any of them -- the four current SQL
+    constants are clean -- but this assertion is the guard on the allowlist that
+    is itself the AST gate's sanctioned bypass, so a future edit slipping through
+    on whitespace would be a silent PII regression. `\\b` handles the CTE name
+    `scoped_cases` correctly: `_` is a word character, so `\\bcases\\b` does not
+    match inside it.
+    """
+    pattern = rf"\b{table}\b"
+    return re.search(pattern, sql, re.IGNORECASE) is not None
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*) FROM cases WHERE id = 1",
+        "SELECT c.name FROM job_runs, cases c WHERE c.id = 1",
+        "SELECT name FROM  cases",
+        "SELECT name FROM\ncases",
+        "SELECT name FROM public.cases",
+        "SELECT c.x FROM job_runs JOIN cases c ON c.id = job_runs.id",
+    ],
+)
+def test_references_table_catches_every_evasion_shape(sql):
+    """Pin the hardening itself -- each of these evaded the old substring form."""
+    assert _references_table(sql, "cases") is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*) FROM scoped_cases",
+        "SELECT COUNT(*) FROM work_items WHERE job_id = ANY(%(job_ids)s)",
+        "SELECT engine FROM job_runs",
+    ],
+)
+def test_references_table_does_not_false_positive(sql):
+    """`scoped_cases` is a real CTE name in this module and must not trip it."""
+    assert _references_table(sql, "cases") is False
+    assert _references_table(sql, "parties") is False
+
+
 def test_allowlisted_functions_never_touch_cases_or_parties():
     """D-01: the job_runs/work_items-only functions in the AST gate's own
     allowlist must never reference the two PII-bearing tables -- otherwise
@@ -298,13 +352,12 @@ def test_allowlisted_functions_never_touch_cases_or_parties():
         # column satisfies both.
         conn = _FakeConnection([(0,)])
         func(conn, [1, 2])
-        executed_sql = conn.last_cursor.executed[0].lower()
-        assert "from cases" not in executed_sql and "join cases" not in executed_sql, (
-            f"{name}'s SQL references the 'cases' table but is in the job_runs/work_items allowlist"
-        )
-        assert "from parties" not in executed_sql and "join parties" not in executed_sql, (
-            f"{name}'s SQL references the 'parties' table but is in the job_runs/work_items allowlist"
-        )
+        executed_sql = conn.last_cursor.executed[0]
+        for table in ("cases", "parties"):
+            assert not _references_table(executed_sql, table), (
+                f"{name}'s SQL references the {table!r} table but is in the "
+                "job_runs/work_items allowlist"
+            )
 
 
 # ---------------------------------------------------------------------------
