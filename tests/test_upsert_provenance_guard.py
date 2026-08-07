@@ -21,11 +21,17 @@ make the refusal a property of the SQL itself, not of Python discipline.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import inspect
+import re
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
+import src.queue.worker as worker_module
 from src.data.upsert import (
     LIVE_ENGINE_LABELS,
     LIVE_PROVENANCE,
@@ -34,12 +40,15 @@ from src.data.upsert import (
     upsert_case,
     upsert_parties,
 )
+from src.queue.worker import _apply_mcad_enrichment, _process_item
 from src.sources.odyssey.factory import ACCEPTED_ENGINES
 from src.sources.odyssey.parser import parse_case_detail
 from src.validation.completeness import ValidatedCase
 from tests.conftest import load_fixture
 
 pytestmark = pytest.mark.requires_postgres
+
+SRC_ROOT = Path(__file__).resolve().parent.parent / "src"
 
 CASE_INFO = {
     "case_id": "CID-3001",
@@ -346,3 +355,262 @@ def test_provenance_for_engine_empty_or_none_label_falls_to_replay_with_one_warn
 
 def test_live_engine_labels_matches_accepted_engines():
     assert LIVE_ENGINE_LABELS == ACCEPTED_ENGINES
+
+
+# ---------------------------------------------------------------------------
+# Task 3: the MCAD write guard, the two AST call-site gates, and
+# worker_loop's provenance derivation
+# ---------------------------------------------------------------------------
+
+
+def _fetch_mcad_columns(db, case_number):
+    return db.execute(
+        "SELECT prop_street, prop_city, prop_state, prop_zip, "
+        "mailing_street, mailing_city, mailing_state, mailing_zip "
+        "FROM cases WHERE case_number = %s",
+        (case_number,),
+    ).fetchone()
+
+
+_REAL_MCAD_COLUMNS = (
+    "1 REAL ST",
+    "REAL CITY",
+    "TX",
+    "77301",
+    "1 REAL ST",
+    "REAL CITY",
+    "TX",
+    "77301",
+)
+
+_FAKE_REPLAY_ENRICHMENT = {
+    "prop_street": "999 FAKE REPLAY ST",
+    "prop_city": "FAKE CITY",
+    "prop_state": "TX",
+    "prop_zip": "00000",
+    "mailing_street": "999 FAKE REPLAY ST",
+    "mailing_city": "FAKE CITY",
+    "mailing_state": "TX",
+    "mailing_zip": "00000",
+}
+
+
+def test_replay_mcad_enrichment_against_live_case_leaves_columns_byte_identical(db):
+    case = _load_three_party_case()
+    upsert_case(db, case, provenance=LIVE_PROVENANCE)
+    with db.cursor() as cur:
+        cur.execute(
+            "UPDATE cases SET prop_street=%s, prop_city=%s, prop_state=%s, prop_zip=%s, "
+            "mailing_street=%s, mailing_city=%s, mailing_state=%s, mailing_zip=%s "
+            "WHERE case_number=%s",
+            (*_REAL_MCAD_COLUMNS, case.case_number),
+        )
+    db.commit()
+    before = _fetch_mcad_columns(db, case.case_number)
+    assert before == _REAL_MCAD_COLUMNS
+
+    _apply_mcad_enrichment(
+        db, case.case_number, _FAKE_REPLAY_ENRICHMENT, provenance=REPLAY_PROVENANCE
+    )
+    db.commit()
+
+    after = _fetch_mcad_columns(db, case.case_number)
+    assert after == before
+
+
+def test_live_mcad_enrichment_against_live_case_applies(db):
+    case = _load_three_party_case()
+    upsert_case(db, case, provenance=LIVE_PROVENANCE)
+
+    enrichment = dict(
+        zip(
+            (
+                "prop_street",
+                "prop_city",
+                "prop_state",
+                "prop_zip",
+                "mailing_street",
+                "mailing_city",
+                "mailing_state",
+                "mailing_zip",
+            ),
+            _REAL_MCAD_COLUMNS,
+        )
+    )
+    _apply_mcad_enrichment(db, case.case_number, enrichment, provenance=LIVE_PROVENANCE)
+    db.commit()
+
+    after = _fetch_mcad_columns(db, case.case_number)
+    assert after == _REAL_MCAD_COLUMNS
+
+
+def test_process_item_requires_provenance_keyword_only_with_no_default():
+    sig = inspect.signature(_process_item)
+    param = sig.parameters["provenance"]
+    assert param.kind == inspect.Parameter.KEYWORD_ONLY
+    assert param.default is inspect.Parameter.empty
+
+
+def test_apply_mcad_enrichment_requires_provenance_keyword_only_with_no_default():
+    sig = inspect.signature(_apply_mcad_enrichment)
+    param = sig.parameters["provenance"]
+    assert param.kind == inspect.Parameter.KEYWORD_ONLY
+    assert param.default is inspect.Parameter.empty
+
+
+class _NoOpBucket:
+    def acquire(self, host_key: str) -> None:
+        return None
+
+
+def test_worker_loop_derives_provenance_once_from_engine_and_passes_to_process_item(monkeypatch):
+    """worker_loop must derive provenance from its OWN `engine` argument --
+    the same value main() records on job_runs.engine -- and hand it to
+    _process_item, never leaving _process_item to guess or default."""
+
+    class _Item:
+        job_id = 1
+
+    captured: list[str] = []
+
+    def _fake_process_item(item, source, enricher, pool, bucket, *, provenance):
+        captured.append(provenance)
+        stop_event.set()
+
+    monkeypatch.setattr(worker_module, "_process_item", _fake_process_item)
+    monkeypatch.setattr(worker_module, "claim_next", lambda *a, **k: [_Item()])
+    monkeypatch.setattr(worker_module, "maybe_finalize", lambda *a, **k: False)
+
+    stop_event = threading.Event()
+    worker_module.worker_loop(
+        "worker-1",
+        1,
+        object(),
+        object(),
+        None,
+        _NoOpBucket(),
+        stop_event=stop_event,
+        engine="httpx-replay",
+    )
+    assert captured == ["replay"]
+
+    captured.clear()
+    stop_event = threading.Event()
+    worker_module.worker_loop(
+        "worker-1",
+        1,
+        object(),
+        object(),
+        None,
+        _NoOpBucket(),
+        stop_event=stop_event,
+        engine="httpx",
+    )
+    assert captured == ["live"]
+
+
+# --- Static gate 1: every cases/parties write statement in src/ is guarded --
+
+
+_WRITE_STATEMENT_RE = re.compile(
+    r"(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(cases|parties)\b", re.IGNORECASE
+)
+_GUARD_CALL_NAMES = ("provenance_write_allowed(", "case_provenance_write_allowed(")
+
+# Nothing belongs here today. A pure INSERT with no ON CONFLICT/UPDATE/DELETE
+# branch has nothing to overwrite, so it would legitimately need no guard --
+# but none of the four current cases/parties write statements has that
+# shape. A future exemption must be added here explicitly, never silently
+# absorbed by loosening the regex or the guard-name check above.
+_UNGUARDED_WRITE_ALLOWLIST: tuple[str, ...] = ()
+
+
+def _iter_src_files() -> list[Path]:
+    return sorted(SRC_ROOT.rglob("*.py"))
+
+
+def _find_unguarded_write_offenders(source: str, label: str) -> list[str]:
+    tree = ast.parse(source, filename=label)
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            match = _WRITE_STATEMENT_RE.search(node.value)
+            if match and not any(guard in node.value for guard in _GUARD_CALL_NAMES):
+                key = f"{label}:{node.lineno}"
+                if key in _UNGUARDED_WRITE_ALLOWLIST:
+                    continue
+                offenders.append(f"{key} ({match.group(2).lower()})")
+    return offenders
+
+
+def test_no_cases_or_parties_write_statement_in_src_is_unguarded():
+    """The real, permanent gate: run against every module in src/."""
+    offenders: list[str] = []
+    for path in _iter_src_files():
+        offenders.extend(
+            _find_unguarded_write_offenders(path.read_text(encoding="utf-8"), str(path))
+        )
+    assert offenders == [], f"unguarded cases/parties write statement(s): {offenders}"
+
+
+def test_unguarded_write_gate_fails_on_synthetic_input():
+    """Proves the gate can fail, without permanently breaking a real module."""
+    offending_source = (
+        "SOME_SQL = '''\n"
+        "UPDATE cases SET case_type = %(case_type)s WHERE case_number = %(case_number)s\n"
+        "'''\n"
+    )
+    offenders = _find_unguarded_write_offenders(offending_source, "synthetic.py")
+    assert len(offenders) == 1
+    assert "synthetic.py:1" in offenders[0]
+
+
+# --- Static gate 2: every call site of the guarded functions in src/ names
+#     provenance= explicitly ---------------------------------------------
+
+
+_GUARDED_CALL_NAMES = ("upsert_case", "upsert_parties", "_apply_mcad_enrichment")
+
+
+def _enclosing_function_name(tree: ast.AST, node: ast.AST) -> str:
+    best: ast.FunctionDef | None = None
+    for candidate in ast.walk(tree):
+        if isinstance(candidate, ast.FunctionDef):
+            end = getattr(candidate, "end_lineno", candidate.lineno)
+            if candidate.lineno <= node.lineno <= end:
+                if best is None or candidate.lineno > best.lineno:
+                    best = candidate
+    return best.name if best is not None else "<module>"
+
+
+def _find_missing_provenance_keyword_offenders(source: str, label: str) -> list[str]:
+    tree = ast.parse(source, filename=label)
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _GUARDED_CALL_NAMES
+        ):
+            if not any(kw.arg == "provenance" for kw in node.keywords):
+                enclosing = _enclosing_function_name(tree, node)
+                offenders.append(f"{label}:{node.lineno} (in {enclosing})")
+    return offenders
+
+
+def test_every_call_site_of_guarded_functions_in_src_names_provenance():
+    """The real, permanent gate: run against every module in src/."""
+    offenders: list[str] = []
+    for path in _iter_src_files():
+        offenders.extend(
+            _find_missing_provenance_keyword_offenders(path.read_text(encoding="utf-8"), str(path))
+        )
+    assert offenders == [], f"call site(s) missing explicit provenance= keyword: {offenders}"
+
+
+def test_missing_provenance_keyword_gate_fails_on_synthetic_input():
+    """Proves the gate can fail, without permanently breaking a real module."""
+    offending_source = "def some_caller(conn, case):\n    upsert_case(conn, case)\n"
+    offenders = _find_missing_provenance_keyword_offenders(offending_source, "synthetic.py")
+    assert len(offenders) == 1
+    assert "some_caller" in offenders[0]
