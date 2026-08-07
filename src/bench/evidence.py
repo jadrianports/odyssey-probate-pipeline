@@ -787,6 +787,17 @@ def _total_duration_seconds(job_breakdowns: tuple["JobBreakdown", ...]) -> Measu
     return sum(jb.duration_seconds for jb in job_breakdowns)
 
 
+def _escape_markdown_cell(value: str) -> str:
+    """WR-04 (13-REVIEW.md): a markdown table row is built by literally
+    splicing each cell between `" | "` separators -- a cell containing a
+    literal `|` (or an embedded newline that survived CSV quoting) would
+    silently shift every subsequent column in that row instead of raising
+    an error, corrupting the rendered table without any signal. Escape `|`
+    and normalize embedded newlines/carriage returns before any value is
+    joined into a table row."""
+    return value.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
 def _render_coverage_block(result: "EvidenceResult") -> str:
     lines = [f"## Evidence Report -- {EVIDENCE_LEG.upper()} leg -- {result.run_date}", ""]
     job_id_list = ", ".join(str(job_id) for job_id in result.job_ids)
@@ -805,7 +816,7 @@ def _render_coverage_block(result: "EvidenceResult") -> str:
 def _render_job_breakdown_table(result: "EvidenceResult") -> str:
     lines = ["## Per-Job Breakdown", "", _JOB_SPLIT_NOTE, ""]
     header = ["Job", "Date range", "Done", "Failed", "Retried", "Requeued", "Engine", "Duration"]
-    lines.append("| " + " | ".join(header) + " |")
+    lines.append("| " + " | ".join(_escape_markdown_cell(c) for c in header) + " |")
     lines.append("|" + "|".join(["---"] * len(header)) + "|")
     for jb in result.job_breakdowns:
         duration_cell = (
@@ -827,7 +838,7 @@ def _render_job_breakdown_table(result: "EvidenceResult") -> str:
             jb.engine or "n/a",
             duration_cell,
         ]
-        lines.append("| " + " | ".join(row) + " |")
+        lines.append("| " + " | ".join(_escape_markdown_cell(c) for c in row) + " |")
     total_row = [
         "**Total**",
         "--",
@@ -838,7 +849,7 @@ def _render_job_breakdown_table(result: "EvidenceResult") -> str:
         "--",
         _fmt_measured(_total_duration_seconds(result.job_breakdowns), unit=_DURATION_UNIT),
     ]
-    lines.append("| " + " | ".join(total_row) + " |")
+    lines.append("| " + " | ".join(_escape_markdown_cell(c) for c in total_row) + " |")
     lines.append("")
     return "\n".join(lines) + "\n"
 
@@ -913,10 +924,10 @@ def _render_csv_preview_section(csv_path: Path | None) -> str:
     # not be able to resolve.
     lines.append(f"Full artifact: `{csv_path.as_posix()}`.")
     lines.append("")
-    lines.append("| " + " | ".join(header) + " |")
+    lines.append("| " + " | ".join(_escape_markdown_cell(c) for c in header) + " |")
     lines.append("|" + "|".join(["---"] * len(header)) + "|")
     for data_row in data_rows:
-        lines.append("| " + " | ".join(data_row) + " |")
+        lines.append("| " + " | ".join(_escape_markdown_cell(c) for c in data_row) + " |")
     lines.append("")
     return "\n".join(lines) + "\n"
 

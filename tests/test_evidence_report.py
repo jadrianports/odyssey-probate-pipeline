@@ -23,6 +23,7 @@ from src.bench.evidence import (
     EvidenceResult,
     JobBreakdown,
     Ratio,
+    _escape_markdown_cell,
     _fmt_measured,
     _total_duration_seconds,
     build_evidence_artifact_dict,
@@ -253,6 +254,51 @@ def test_csv_preview_present_renders_from_the_committed_file(tmp_path):
     # Windows) and this repository's evidence artifacts are committed and
     # read back cross-platform (authored on Windows, read on Linux CI).
     assert csv_path.as_posix() in markdown
+
+
+# ---------------------------------------------------------------------------
+# WR-04 (13-REVIEW.md) regression: a table cell containing a literal '|'
+# (or an embedded newline) must not silently shift every subsequent column
+# in its markdown table row.
+# ---------------------------------------------------------------------------
+
+
+def test_escape_markdown_cell_neutralizes_pipes_and_newlines():
+    assert _escape_markdown_cell("a|b") == "a\\|b"
+    assert _escape_markdown_cell("a\nb") == "a b"
+    assert _escape_markdown_cell("a\r\nb") == "a b"
+    assert _escape_markdown_cell("plain") == "plain"
+
+
+def test_job_breakdown_table_escapes_a_pipe_in_the_engine_cell():
+    poisoned_job = (
+        _job_breakdown(
+            1, date_from="06/01/2026", date_to="06/02/2026", done=13, engine="httpx|evil"
+        ),
+    )
+    result = _make_result(
+        job_breakdowns=poisoned_job,
+        job_ids=(1,),
+        recorded_completeness={
+            1: {field: NotMeasured(_NEVER_MEASURED_REASON) for field in CRM_LOAD_BEARING_FIELDS}
+        },
+    )
+    markdown = render_markdown(result, csv_preview_path=None, friction_log_text="none")
+    assert "| httpx\\|evil |" in markdown
+    # The raw, unescaped pipe must never appear as a bare column separator.
+    assert "| httpx|evil |" not in markdown
+
+
+def test_csv_preview_table_escapes_a_pipe_in_a_data_cell(tmp_path):
+    csv_path = tmp_path / "20260804T000000Z-anonymized.csv"
+    csv_path.write_text(
+        "Case Number,First Name,Last Name\n26-00001-P,John|Evil,Smith\n",
+        encoding="utf-8",
+    )
+    result = _make_result()
+    markdown = render_markdown(result, csv_preview_path=csv_path, friction_log_text="none")
+    assert "John\\|Evil" in markdown
+    assert "| John|Evil |" not in markdown
 
 
 def test_csv_preview_path_recorded_in_json_as_posix_never_native_str():
